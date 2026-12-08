@@ -9,7 +9,12 @@ const Z_STATE = {
 /** Человеческое состояние запрета: заголовок, подпись, цвет лампы. */
 export function zapretView(z) {
   const on = z.service === "running" || z.winws_running;
-  if (!z.exists) return { label: "Не найден", lamp: "red", sub: `В ${z.dir} нет bin\\${z.exe} — проверьте «Настройки» или установите его во вкладке «Обновления»`, on };
+  if (!z.exists) {
+    const legacy = z.packs?.some((p) => p.legacy);
+    return legacy
+      ? { label: "Нужно обновление", lamp: "amber", sub: "В папке ещё zapret 1. Flowseal перешёл на zapret2 — обновите его во вкладке «Обновления»", on }
+      : { label: "Не найден", lamp: "red", sub: `Нет ни одного набора стратегий с bin\\${z.exe} — проверьте «Настройки» или установите во вкладке «Обновления»`, on };
+  }
   if (z.service === null && z.winws_running) return { label: "Работает (.bat)", lamp: "green", sub: "winws запущен из .bat-файла, не как служба", on };
   if (z.service === null) return { label: "Служба не установлена", lamp: "", sub: "Выберите стратегию и нажмите «Установить службу»", on };
   const [label, lamp] = Z_STATE[z.service] || [z.service, ""];

@@ -7,13 +7,14 @@ export const useStore = () => useContext(StoreCtx);
 
 export const JOB_TITLE = {
   zapret: "Обновление запрета",
-  zapret2: "Обновление zapret2",
+  kinlay0: "Обновление стратегий kinlay0",
   tg: "Обновление TG WS Proxy",
   ipset: "Обновление списков",
   asn: "Обновление подсетей игр",
   scan: "Подбор стратегии",
   evolve: "Эволюция стратегий",
   recover: "Возврат запрета",
+  migrate: "Перенос настроек",
 };
 
 /** Всё состояние UI: статус служб, сплит, обновления, текущая фоновая задача. */

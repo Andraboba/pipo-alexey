@@ -25,13 +25,20 @@ IPSET_URL = "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/r
 USER_AGENT = "pipo-alexey"
 
 # Файлы, которые при обновлении запрета не трогаем: пользовательские списки,
-# собранный нами ipset-all и переключатели service.bat.
+# собранный нами ipset-all, переключатели service.bat и выбранные в service.bat фейки.
 PRESERVE = [
     "lists/*-user.txt",
     "lists/ipset-all.txt",
     "lists/ipset-all.txt.backup",
     "utils/*.enabled",
+    "bin/ACTIVE_*_UDP.bin",
 ]
+
+# наборы стратегий: id → (репозиторий, файл версии для запасной проверки, папка из настроек)
+PACKS = {
+    "zapret": (zapret.FLOWSEAL_REPO, zapret.FLOWSEAL_VERSION_URL, settings.zapret_dir),
+    "kinlay0": (zapret.KINLAY_REPO, zapret.KINLAY_VERSION_URL, settings.kinlay0_dir),
+}
 
 
 class UpdateError(RuntimeError):
@@ -122,27 +129,28 @@ def _cached_release(repo: str, force: bool) -> dict:
     return rel
 
 
-def _check_engine(eng: zapret.Engine, force: bool) -> dict:
-    zdir = settings.engine_dir(eng.id)
-    zl = zapret.local_version(zdir)
-    installed = zapret.winws_exe_of(zdir, eng).is_file()
-    base = {"local": zl, "installed": installed, "dir": str(zdir), "repo": eng.repo}
+def _check_pack(pack: str, force: bool) -> dict:
+    repo, version_url, dir_of = PACKS[pack]
+    zdir = dir_of()
+    local = zapret.local_version(zdir)
+    installed = zapret.winws_exe(zdir).is_file()
+    legacy = zapret.is_legacy(zdir)
+    base = {"local": local, "installed": installed, "legacy": legacy, "dir": str(zdir), "repo": repo}
     try:
-        rel = _cached_release(eng.repo, force)
-        return base | {"latest": rel["version"], "newer": is_newer(rel["version"], zl),
+        rel = _cached_release(repo, force)
+        return base | {"latest": rel["version"], "newer": legacy or is_newer(rel["version"], local),
                        "published": rel["published"], "page": rel["page"], "notes": rel["notes"]}
     except Exception as e:  # noqa: BLE001
         try:  # запасной путь — тот же файл, что читает service.bat
-            v = http_get(eng.version_url, 8).decode().strip()
-            return base | {"latest": v, "newer": is_newer(v, zl)}
+            v = http_get(version_url, 8).decode().strip()
+            return base | {"latest": v, "newer": legacy or is_newer(v, local)}
         except Exception:  # noqa: BLE001
             return base | {"error": f"не удалось проверить: {e}"}
 
 
 def check(force: bool = False) -> dict:
-    """Версии обоих движков (ключи zapret и zapret2) и TG WS Proxy."""
-    out = {"zapret": _check_engine(zapret.ENGINES["flowseal"], force),
-           "zapret2": _check_engine(zapret.ENGINES["zapret2"], force)}
+    """Версии обоих наборов стратегий (Flowseal — ключ zapret, kinlay0) и TG WS Proxy."""
+    out = {"zapret": _check_pack("zapret", force), "kinlay0": _check_pack("kinlay0", force)}
     exe = tgproxy.find_exe()
     tl = tgproxy.local_version(exe)
     try:
@@ -162,7 +170,7 @@ def is_preserved(rel: str) -> bool:
     return any(fnmatch.fnmatch(rel.lower(), pat) for pat in PRESERVE)
 
 
-def safe_extract(zip_path: Path, dest: Path, exe: str = "winws.exe") -> Path:
+def safe_extract(zip_path: Path, dest: Path, exe: str = zapret.WINWS_EXE) -> Path:
     """Распаковка с защитой от путей ../ ; возвращает корневую папку релиза."""
     if dest.exists():
         shutil.rmtree(dest)
@@ -219,14 +227,49 @@ def install_files(new_root: Path, zdir: Path, files: list[str], backup_zip: Path
         raise
 
 
-def update_zapret(job: Job, zdir: Path, expected: str | None, engine: str = "flowseal") -> dict:
-    """Обновить или впервые установить сборку движка engine в zdir.
+def _drop_legacy(zdir: Path, new_root: Path, backup_zip: Path, job: Job) -> None:
+    """После перехода Flowseal на zapret2 убрать остатки zapret 1: .bat с winws.exe, которых нет
+    в новом релизе, и bin/winws.exe. Копии — в тот же бэкап."""
+    new_bats = {p.name.lower() for p in new_root.glob("*.bat")}
+    old: list[str] = []
+    for p in sorted(zdir.glob("*.bat")):
+        if p.name.lower().startswith("service") or p.name.lower() in new_bats:
+            continue
+        try:
+            low = p.read_text(encoding="utf-8", errors="replace").lower()
+        except OSError:
+            continue
+        if zapret.LEGACY_EXE in low and zapret.WINWS_EXE not in low:
+            old.append(p.name)
+    if (zdir / "bin" / zapret.LEGACY_EXE).is_file():
+        old.append(f"bin/{zapret.LEGACY_EXE}")
+    if not old:
+        return
+    with zipfile.ZipFile(backup_zip, "a" if backup_zip.is_file() else "w", zipfile.ZIP_DEFLATED) as bz:
+        for rel in old:
+            bz.write(zdir / rel, rel)
+    for rel in old:
+        (zdir / rel).unlink(missing_ok=True)
+    job.say(f"Убраны остатки zapret 1 (их копии — в бэкапе): {', '.join(old)}")
 
-    Неактивный движок обновляем без остановки запрета: его файлы сейчас никто не держит."""
-    eng = zapret.ENGINES[engine]
-    active = settings.engine() == eng.id
+
+def _seed_lists(src: Path, zdir: Path, job: Job) -> None:
+    """Набор kinlay0 берёт списки из основной папки: если основной ещё нет — кладём туда стартовые."""
+    if (zdir / "lists").is_dir() or not (src / "lists").is_dir():
+        return
+    shutil.copytree(src / "lists", zdir / "lists")
+    job.say(f"Основной папки запрета ещё нет — положил стартовые списки в {zdir / 'lists'}")
+
+
+def update_pack(job: Job, pack: str, expected: str | None) -> dict:
+    """Обновить или впервые установить набор стратегий pack (zapret — Flowseal, kinlay0) в его папку."""
+    repo, _, dir_of = PACKS[pack]
+    zdir = dir_of()
+    main = settings.zapret_dir()
+    if pack != "zapret" and zapret.kinlay0_dir(main) is None:
+        raise UpdateError("папка kinlay0 совпадает с основной папкой запрета — укажите для него отдельную в «Настройках»")
     old = zapret.local_version(zdir)
-    rel = _cached_release(eng.repo, force=True)
+    rel = _cached_release(repo, force=True)
     ver = rel["version"]
     if expected and ver != expected:
         raise UpdateError(f"на GitHub уже другая версия ({ver}), проверьте обновления ещё раз")
@@ -236,47 +279,44 @@ def update_zapret(job: Job, zdir: Path, expected: str | None, engine: str = "flo
     job.say(f"Скачиваю {asset['name']}")
     dl = DATA_DIR / "downloads"
     zip_path = download(asset["url"], dl / asset["name"], asset["sha256"], job)
-    new_root = safe_extract(zip_path, dl / f"{eng.id}-{ver}", eng.exe)
-    copy, keep = plan_files(new_root)
-    # первая установка: «ваших» файлов ещё нет — кладём стартовые из релиза
-    fresh = [k for k in keep if not (zdir / k).exists()]
-    copy, keep = copy + fresh, [k for k in keep if k not in fresh]
-    job.say(f"Файлов к установке: {len(copy)}; сохраняю ваши: {', '.join(keep) or '—'}")
+    new_root = safe_extract(zip_path, dl / f"{pack}-{ver}", zapret.WINWS_EXE)
+    try:
+        copy, keep = plan_files(new_root)
+        # первая установка: «ваших» файлов ещё нет — кладём стартовые из релиза
+        fresh = [k for k in keep if not (zdir / k).exists()]
+        copy, keep = copy + fresh, [k for k in keep if k not in fresh]
+        job.say(f"Файлов к установке: {len(copy)}; сохраняю ваши: {', '.join(keep) or '—'}")
 
-    backup = DATA_DIR / "backups" / f"{eng.id}-{old or 'unknown'}-{time.strftime('%Y%m%d-%H%M%S')}.zip"
-    if not active:
-        install_files(new_root, zdir, copy, backup, job)
-        write_text_atomic(zdir / "version.txt", ver)
-        job.say(f"Файлы {'обновлены' if old else 'установлены'} в {zdir}" + (f", бэкап прежних: {backup}" if old else ""))
-        job.say("Сейчас работает другой движок — включить этот можно на «Пульте»")
-        shutil.rmtree(new_root.parent if new_root.parent.name.startswith(eng.id + "-") else new_root, ignore_errors=True)
-        _cache.pop(eng.repo, None)
-        job.say(f"Готово: {old or '—'} → {ver}", "ok")
-        return {"from": old, "to": ver, "backup": str(backup)}
-
-    strategy = zapret.installed_strategy()
-    job.say("Останавливаю запрет и драйвер WinDivert")
-    # что бы ни случилось с файлами, запрет вернётся в прежнее состояние
-    with suspend.suspended(zdir, job.say, stop_driver=True) as was:
-        install_files(new_root, zdir, copy, backup, job)
-        write_text_atomic(zdir / "version.txt", ver)
-        job.say(f"Файлы обновлены, бэкап прежних: {backup}")
-
-        try:
-            split.apply(zdir)
-            job.say("Сплит-правила и игровые профили применены заново")
-        except Exception as e:  # noqa: BLE001
-            job.say(f"Не удалось применить сплит-правила: {e}", "warn")
-
-        if was.service is not None and strategy:
-            if strategy in zapret.list_strategies(zdir):
-                zapret.reconfigure_service(zdir)
-                job.say(f"Служба перенастроена на стратегию «{strategy}» из новой версии")
+        backup = DATA_DIR / "backups" / f"{pack}-{old or 'unknown'}-{time.strftime('%Y%m%d-%H%M%S')}.zip"
+        strategy = zapret.installed_strategy()
+        job.say("Останавливаю запрет и драйвер WinDivert")
+        # что бы ни случилось с файлами, запрет вернётся в прежнее состояние
+        with suspend.suspended(main, job.say, stop_driver=True) as was:
+            install_files(new_root, zdir, copy, backup, job)
+            write_text_atomic(zdir / "version.txt", ver)
+            if pack == "zapret":
+                _drop_legacy(zdir, new_root, backup, job)
             else:
-                job.say(f"Стратегии «{strategy}» нет в новой версии — выберите другую", "warn")
-    shutil.rmtree(new_root.parent if new_root.parent.name.startswith(eng.id + "-") else new_root, ignore_errors=True)
-    _cache.pop(eng.repo, None)
-    job.say(f"Готово: {old} → {ver}", "ok")
+                _seed_lists(new_root, main, job)
+            job.say(f"Файлы {'обновлены' if old else 'установлены'} в {zdir}" + (f", бэкап прежних: {backup}" if old else ""))
+
+            if pack == "zapret":
+                try:
+                    split.apply(zdir)
+                    job.say("Сплит-правила и игровые профили применены заново")
+                except Exception as e:  # noqa: BLE001
+                    job.say(f"Не удалось применить сплит-правила: {e}", "warn")
+
+            if was.service is not None and strategy:
+                if strategy in zapret.list_strategies(main):
+                    zapret.reconfigure_service(main)
+                    job.say(f"Служба перенастроена на стратегию «{strategy}»")
+                else:
+                    job.say(f"Стратегии «{strategy}» нет в новой версии — выберите другую на «Пульте»", "warn")
+    finally:
+        shutil.rmtree(new_root.parent if new_root.parent.name.startswith(pack + "-") else new_root, ignore_errors=True)
+    _cache.pop(repo, None)
+    job.say(f"Готово: {old or '—'} → {ver}", "ok")
     return {"from": old, "to": ver, "backup": str(backup)}
 
 

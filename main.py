@@ -121,12 +121,22 @@ def open_edge_app(url: str) -> subprocess.Popen | None:
 
 
 def recover_after_crash() -> None:
-    """Прошлый запуск закрыли посреди подбора/обновления — вернуть службу и IPSet.
+    """Прошлый запуск закрыли посреди подбора/обновления — вернуть службу и IPSet; затем, если
+    настройки ещё от схемы с двумя движками, — переезд на общий список стратегий (app/migrate.py).
 
-    Обычной задачей: пока идёт возврат, подбор или обновление не стартуют и не затрут журнал."""
-    from app import jobs, suspend
-    if suspend.pending():
-        jobs.start("recover", lambda job: suspend.recover(job.say))
+    Обычной задачей: пока она идёт, подбор или обновление не стартуют и не затрут журнал."""
+    from app import jobs, migrate, settings, suspend
+    pending, legacy = suspend.pending(), settings.legacy_engine() is not None
+    if not (pending or legacy):
+        return
+
+    def work(job) -> None:
+        if pending:
+            suspend.recover(job.say)
+        if legacy:
+            migrate.run(job.say)
+
+    jobs.start("recover" if pending else "migrate", work)
 
 
 def main() -> None:

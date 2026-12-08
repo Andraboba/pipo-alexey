@@ -47,13 +47,13 @@ def target(tid: str, name: str, kind: str, group: str, **kw) -> dict:
 
 
 def parse_targets_txt(zdir: Path) -> list[dict]:
-    """utils/targets.txt из сборки (Flowseal или zapret2): Name = "https://…" или "PING:1.2.3.4"."""
+    """utils/targets.txt из основной папки (сборка Flowseal): Name = "https://…" или "PING:1.2.3.4"."""
     out = []
     try:
         text = (zdir / "utils" / "targets.txt").read_text(encoding="utf-8-sig", errors="replace")
     except OSError:
         return out
-    group = zapret.engine_of(zdir).title
+    group = "Flowseal"
     for line in text.splitlines():
         if line.startswith("###"):
             group = line.strip("# ").strip() or group
@@ -277,20 +277,19 @@ def grade(res: dict) -> dict:
 
 # у каждого движка свой: стратегии у них разные, «применить лучшую» чужого движка не сработает
 
-def _last_file(engine: str) -> Path:
+def _last_file() -> Path:
     from .settings import DATA_DIR
-    # у Flowseal имя прежнее — результат, сохранённый до появления второго движка, не теряется
-    return DATA_DIR / ("scan-last.json" if engine == "flowseal" else f"scan-last-{engine}.json")
+    return DATA_DIR / "scan-last.json"
 
 
 def save_last(res: dict) -> None:
     from .settings import write_text_atomic
-    write_text_atomic(_last_file(res.get("engine") or "flowseal"), json.dumps(res, ensure_ascii=False))
+    write_text_atomic(_last_file(), json.dumps(res, ensure_ascii=False))
 
 
-def load_last(engine: str = "flowseal") -> dict | None:
+def load_last() -> dict | None:
     try:
-        return json.loads(_last_file(engine).read_text(encoding="utf-8"))
+        return json.loads(_last_file().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
 
@@ -298,18 +297,19 @@ def load_last(engine: str = "flowseal") -> dict | None:
 # ---------- запуск стратегии ----------
 
 def start_winws(zdir: Path, strategy: str) -> subprocess.Popen:
-    return launch(zdir, zapret.build_args(zdir, strategy, zapret.read_game_filter(zdir)))
+    pack = zapret.strategy_pack(zdir, strategy)  # winws2.exe того набора, чей это .bat
+    return launch(pack, zapret.build_args(zdir, strategy, zapret.read_game_filter(zdir)))
 
 
-def launch(zdir: Path, args: list[str]) -> subprocess.Popen:
-    """Запустить winws/winws2 папки zdir с аргументами в формате build_args и дождаться, пока он поднимется."""
+def launch(pack: Path, args: list[str]) -> subprocess.Popen:
+    """Запустить winws2.exe из папки набора pack с аргументами в формате build_args и дождаться, пока он поднимется."""
     args = [a.replace('"', "") for a in args]
-    proc = subprocess.Popen([str(zapret.winws_exe(zdir)), *args], cwd=str(zdir / "bin"),
+    proc = subprocess.Popen([str(zapret.winws_exe(pack)), *args], cwd=str(pack / "bin"),
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             creationflags=winutil.CREATE_NO_WINDOW)
     time.sleep(2.0)  # драйвер WinDivert и списки грузятся ~1–2 с
     if proc.poll() is not None:
-        raise ScanError(f"{zapret.engine_of(zdir).exe} завершился с кодом {proc.returncode}")
+        raise ScanError(f"{zapret.WINWS_EXE} завершился с кодом {proc.returncode}")
     return proc
 
 
@@ -332,12 +332,11 @@ def run_scan(job: Job, zdir: Path, strategies: list[str], targets: list[dict]) -
     all_strats = zapret.list_strategies(zdir)
     strategies = [s for s in strategies if s in all_strats] or all_strats
 
-    engine = zapret.engine_of(zdir)
-    res = {"engine": engine.id, "engine_title": engine.title, "targets": targets, "baseline": {}, "rows": [{"strategy": s, "state": "pending", "results": {}, "score": 0}
+    res = {"targets": targets, "baseline": {}, "rows": [{"strategy": s, "state": "pending", "results": {}, "score": 0}
                                                         for s in strategies], "best": None}
     job.result = res
 
-    job.say(f"Движок: {engine.title}. Стратегий: {len(strategies)}, целей: {len(targets)}")
+    job.say(f"Стратегий: {len(strategies)}, целей: {len(targets)}")
 
     payload = make_payload()
     proc = None

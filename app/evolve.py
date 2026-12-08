@@ -26,6 +26,7 @@ import json
 import os
 import random
 import re
+import statistics
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -41,9 +42,14 @@ class EvolveError(RuntimeError):
 
 # ---------- гены ----------
 
-# фейки из lua/blobs.lua сборки kinlay0 (fake_default_tls встроен в winws2)
-FAKE_BLOBS = ["fake_default_tls", "tls_google", "tls_sferum", "tls_4pda", "tls_onetrust", "tls_teamspeak",
-              "tls_5ka", "tls_mail", "tls_steamchat", "tls_retext", "tls_firpo", "stun", "stun2"]
+# фейки из lua/blobs.lua сборки kinlay0 (fake_default_tls встроен в winws2). При запуске список
+# сверяется с настоящим blobs.lua (available_blobs): фейк, которого там нет, ломает проверку варианта
+BUILTIN_BLOBS = ["fake_default_tls"]
+# фейк, заданный прямо в .bat (--blob=zero4:0x00000000), зовём по содержимому: hex_00000000. Имя само
+# себя описывает — объявление --blob= дописывается при проверке и в сохранённый .bat (inline_blob_args)
+HEX_BLOB = re.compile(r"^hex_[0-9a-f]{2,512}$")
+FAKE_BLOBS = BUILTIN_BLOBS + ["hex_00000000", "tls_google", "tls_google2", "tls_sferum", "tls_4pda", "tls_onetrust", "tls_teamspeak",
+                              "tls_5ka", "tls_steam_chat", "tls_retext", "tls_firpo", "stun", "stun2"]
 # как сделать, чтобы фейк увидел DPI, но не принял сервер
 FOOLS = ["", "tcp_md5", "tcp_seq=-10000", "tcp_ack=-66000", "tcp_ts=-600000", "badsum",
          "ip_autottl=-1,3-20", "ip_autottl=-2,3-20"]
@@ -134,20 +140,47 @@ def valid(g: Genome) -> bool:
     return bool(g) and len(fakes) <= MAX_FAKES and len(terms) <= 1 and (not terms or g[-1].func != "fake")
 
 
-def random_step(func: str, rng: random.Random) -> Step:
-    return Step(func, _norm({name: rng.choice(vals) for name, vals in SPACE[func].items()}))
+Space = dict[str, dict[str, list]]
 
 
-def random_genome(rng: random.Random) -> Genome:
+def space_for(blobs: set[str] | None) -> Space:
+    """SPACE, где фейки и узоры seqovl — только из blobs (None — без ограничений)."""
+    if blobs is None:
+        return SPACE
+    sp = {f: dict(genes) for f, genes in SPACE.items()}
+    sp["fake"]["blob"] = [b for b in FAKE_BLOBS if b in blobs or HEX_BLOB.match(b)]
+    sp["multisplit"]["seqovl_pattern"] = [b for b in PATTERNS if b in blobs] or [""]
+    return sp
+
+
+def blobs_of(g: "Genome") -> set[str]:
+    return {v for s in g for k, v in s.genes if k in ("blob", "seqovl_pattern")}
+
+
+def genome_ok(g: "Genome", blobs: set[str] | None) -> bool:
+    """Все фейки варианта есть в blobs.lua, встроены в winws2 или заданы своим содержимым (hex_…)."""
+    return blobs is None or all(b in blobs or HEX_BLOB.match(b) for b in blobs_of(g))
+
+
+def inline_blob_args(g: "Genome") -> list[str]:
+    """--blob=hex_…:0x… для фейков варианта, заданных содержимым."""
+    return [f"--blob={b}:0x{b[4:]}" for b in sorted(blobs_of(g)) if HEX_BLOB.match(b)]
+
+
+def random_step(func: str, rng: random.Random, space: Space = SPACE) -> Step:
+    return Step(func, _norm({name: rng.choice(vals) for name, vals in space[func].items()}))
+
+
+def random_genome(rng: random.Random, space: Space = SPACE) -> Genome:
     while True:
-        fakes = tuple(random_step("fake", rng) for _ in range(rng.choice([0, 1, 1, 2])))
-        term = (random_step(rng.choice(TERMINALS), rng),) if rng.random() < 0.85 else ()
+        fakes = tuple(random_step("fake", rng, space) for _ in range(rng.choice([0, 1, 1, 2])))
+        term = (random_step(rng.choice(TERMINALS), rng, space),) if rng.random() < 0.85 else ()
         g = fakes + term
         if valid(g):
             return g
 
 
-def mutate(g: Genome, rng: random.Random) -> Genome:
+def mutate(g: Genome, rng: random.Random, space: Space = SPACE) -> Genome:
     for _ in range(20):
         steps = list(g)
         op = rng.random()
@@ -155,15 +188,15 @@ def mutate(g: Genome, rng: random.Random) -> Genome:
         term = steps[-1] if steps and steps[-1].func != "fake" else None
         if op < 0.55 and steps:  # поменять один ген
             i = rng.randrange(len(steps))
-            names = list(SPACE[steps[i].func])
+            names = list(space[steps[i].func])
             name = rng.choice(names)
-            steps[i] = steps[i].with_gene(name, rng.choice(SPACE[steps[i].func][name]))
+            steps[i] = steps[i].with_gene(name, rng.choice(space[steps[i].func][name]))
         elif op < 0.7 and len(fakes) < MAX_FAKES:  # добавить фейк
-            steps.insert(rng.randint(0, len(fakes)), random_step("fake", rng))
+            steps.insert(rng.randint(0, len(fakes)), random_step("fake", rng, space))
         elif op < 0.8 and fakes:  # убрать фейк
             steps.pop(rng.choice(fakes))
         elif op < 0.92:  # сменить или добавить разрезатель
-            new = random_step(rng.choice(TERMINALS), rng)
+            new = random_step(rng.choice(TERMINALS), rng, space)
             steps = steps[:-1] + [new] if term else steps + [new]
         elif term:  # убрать разрезатель
             steps.pop()
@@ -210,6 +243,21 @@ def tls_chain(args: list[str]) -> list[str]:
     return chain(best)
 
 
+_INLINE_BLOB = re.compile(r"^--blob=([A-Za-z_][A-Za-z0-9_]*):0x([0-9A-Fa-f]{2,512})$")
+
+
+def inline_blobs(args: list[str]) -> dict[str, str]:
+    """Фейки, заданные в самой стратегии: {zero4: hex_00000000}. В разных .bat одно имя бывает с разным содержимым."""
+    return {m.group(1): "hex_" + m.group(2).lower() for a in args if (m := _INLINE_BLOB.match(a.replace('"', "")))}
+
+
+def _rename_blobs(step: Step | None, names: dict[str, str]) -> Step | None:
+    if step is None or not names:
+        return step
+    genes = {k: (names.get(v, v) if k in ("blob", "seqovl_pattern") else v) for k, v in step.genes}
+    return Step(step.func, _norm(genes), step.extra)
+
+
 def seeds_from(zdir: Path) -> dict[str, Genome]:
     """Имя стратегии → её TLS-цепочка (только те, что целиком из наших генов)."""
     out: dict[str, Genome] = {}
@@ -219,7 +267,8 @@ def seeds_from(zdir: Path) -> dict[str, Genome]:
             args = zapret.build_args(zdir, name, zapret.GameFilter())
         except zapret.StrategyError:
             continue
-        steps = [parse_step(s) for s in tls_chain(args)]
+        own = inline_blobs(args)
+        steps = [_rename_blobs(parse_step(s), own) for s in tls_chain(args)]
         g = tuple(steps)
         if steps and None not in steps and valid(g) and key(g) not in seen:
             seen.add(key(g))
@@ -239,7 +288,14 @@ class Cand:
     born: int = 0
 
     def mean(self, tid: str) -> float:
-        return sum(e.get(tid, 0) for e in self.evals) / len(self.evals) if self.evals else 0.0
+        """Балл цели по прогонам. С трёх прогонов — медиана: одна случайная неудача сети (или одна
+        случайная удача) не решает, а перепроверенный вариант не проигрывает тому, кому раз повезло."""
+        vals = [e.get(tid, 0) for e in self.evals]
+        if not vals:
+            return 0.0
+        if len(vals) >= RETESTS:
+            return statistics.median(vals)
+        return sum(vals) / len(vals)
 
 
 @dataclass
@@ -247,6 +303,7 @@ class Score:
     fitness: float
     fixed: int
     broke: int
+    helped: int = 0  # заблокированных, которые открываются хотя бы частично
 
 
 class Grader:
@@ -272,11 +329,12 @@ class Grader:
         part = {t: min(1.0, c.mean(t) / self.cap[t]) for t in self.cap if self.cap[t] > 0}
         b, ctl = self.blocked(), self.controls()
         fixed = sum(1 for t in b if part[t] >= 1 - 1e-9)
+        helped = sum(1 for t in b if part[t] > self.baseline[t] / self.cap[t] + 1e-9)
         broke = sum(1 for t in ctl if part[t] < 1 - 1e-9)
         ms = sum(c.ms) / len(c.ms) if c.ms else 0
         # сломать открытое так же плохо, как не починить закрытое; короче и быстрее — лучше при равенстве
         fit = sum(part[t] for t in b) - sum(1 - part[t] for t in ctl) - 0.02 * len(c.genome) - 0.00001 * ms
-        return Score(round(fit, 5), fixed, broke)
+        return Score(round(fit, 5), fixed, broke, helped)
 
 
 Evaluate = Callable[[Genome], tuple[dict[str, float], int] | None]  # None — winws2 не запустился
@@ -295,9 +353,17 @@ def evolve(job: Job, *, evaluate: Evaluate, baseline: dict[str, float], seeds: d
            save: Callable[[dict], None] | None = None, net_ok: Callable[[], bool] | None = None,
            rng: random.Random | None = None, now: Callable[[], float] = time.time,
            sleep: Callable[[float], None] = time.sleep, max_evals: int | None = None,
-           stop_when_ideal: bool = True, domains: list[str] | None = None) -> dict:
-    """Крутится до deadline (или max_evals, или job.cancelled). Возвращает сводку для UI."""
+           stop_when_ideal: bool = True, domains: list[str] | None = None,
+           blobs: set[str] | None = None) -> dict:
+    """Крутится до deadline (или max_evals, или job.cancelled). Возвращает сводку для UI.
+
+    blobs — фейки, которые есть в blobs.lua: варианты с другими не создаются и не проверяются."""
     rng = rng or random.Random()
+    space = space_for(blobs)
+    bad_seeds = [n for n, g in seeds.items() if not genome_ok(g, blobs)]
+    if bad_seeds:
+        job.say(f"Пропускаю стартовые варианты с фейками, которых нет в blobs.lua: {', '.join(bad_seeds)}", "warn")
+        seeds = {n: g for n, g in seeds.items() if genome_ok(g, blobs)}
     names = names or {}
     grader = Grader(baseline)
     pool: dict[str, Cand] = {}
@@ -305,7 +371,7 @@ def evolve(job: Job, *, evaluate: Evaluate, baseline: dict[str, float], seeds: d
     if state:  # продолжаем прошлый запуск
         for k, d in state["pool"].items():
             c = Cand(tuple(parse_step(s) for s in d["steps"]), d["evals"], d["ms"], d["invalid"], d["origin"], d["born"])
-            if None not in c.genome:
+            if None not in c.genome and genome_ok(c.genome, blobs):
                 pool[k] = c
         gen, history = state["generation"], state["history"]
         started = now() - state.get("elapsed", 0)
@@ -327,8 +393,11 @@ def evolve(job: Job, *, evaluate: Evaluate, baseline: dict[str, float], seeds: d
                 c.invalid = True
                 return
             res, ms = r
-            # всё по нулям, хотя раньше что-то открывалось, — сначала убедимся, что интернет есть
-            if net_ok and grader.controls() and not any(res.values()) and not net_ok():
+            # не открылся сайт, который без запрета открывается (или вообще ничего), — прежде чем
+            # записать варианту «ломает», убедимся, что это не мигнул интернет
+            ctl = grader.controls()
+            suspicious = not any(res.values()) or any(res.get(t, 0) == 0 for t in ctl)
+            if net_ok and ctl and suspicious and not net_ok():
                 job.say("Похоже, пропал интернет — жду и проверю этот вариант заново", "warn")
                 while not out_of_time() and not net_ok():
                     sleep(NET_WAIT)
@@ -356,7 +425,7 @@ def evolve(job: Job, *, evaluate: Evaluate, baseline: dict[str, float], seeds: d
             if c.invalid:
                 continue
             steps = [str(x) for x in c.genome]
-            top.append({"key": k, "steps": steps, "fitness": s.fitness, "fixed": s.fixed,
+            top.append({"key": k, "steps": steps, "fitness": s.fitness, "fixed": s.fixed, "helped": s.helped,
                         "code": share_code(steps, f"чинит {s.fixed} из {len(b)}, {time.strftime('%d.%m.%Y')}", domains),
                         "broke": s.broke, "evals": len(c.evals), "ms": round(sum(c.ms) / len(c.ms)) if c.ms else None,
                         "origin": c.origin, "born": c.born,
@@ -389,7 +458,7 @@ def evolve(job: Job, *, evaluate: Evaluate, baseline: dict[str, float], seeds: d
         for name, g in seeds.items():
             pool.setdefault(key(g), Cand(g, origin=name))
         while len(pool) < POP:
-            g = random_genome(rng)
+            g = random_genome(rng, space)
             pool.setdefault(key(g), Cand(g, origin="случайная"))
         job.say(f"Первое поколение: {len(seeds)} из готовых стратегий, {len(pool) - len(seeds)} случайных")
         for i, c in enumerate(list(pool.values())):
@@ -416,8 +485,8 @@ def evolve(job: Job, *, evaluate: Evaluate, baseline: dict[str, float], seeds: d
             best = min(rng.sample(parents, min(3, len(parents))), key=parents.index)
             return pool[best].genome
 
-        # лучшего, если он ещё мало проверен, — перепроверить: сеть шумит
-        for k in elite[:2]:
+        # лучших, пока они мало проверены, — перепроверить: сеть шумит
+        for k in elite:
             if len(pool[k].evals) < RETESTS and not out_of_time():
                 run_one(pool[k])
         born = 0
@@ -428,13 +497,13 @@ def evolve(job: Job, *, evaluate: Evaluate, baseline: dict[str, float], seeds: d
                 if rng.random() < 0.5 and len(parents) > 1:
                     g, origin = crossover(pick(), pick(), rng), "скрещивание"
                     if rng.random() < 0.5:
-                        g = mutate(g, rng)
+                        g = mutate(g, rng, space)
                 else:
-                    g, origin = mutate(pick(), rng), "мутация"
-                if key(g) not in pool:
+                    g, origin = mutate(pick(), rng, space), "мутация"
+                if key(g) not in pool and genome_ok(g, blobs):
                     break
             else:
-                g, origin = random_genome(rng), "случайная"
+                g, origin = random_genome(rng, space), "случайная"
                 if key(g) in pool:
                     continue
             c = Cand(g, origin=origin, born=gen)
@@ -477,11 +546,36 @@ def load_last() -> dict | None:
     return st.get("summary") if st else None
 
 
+def kinlay0_ready(zdir: Path) -> bool:
+    """Эволюция строится на lua и фейках набора kinlay0 (zapret-auto.lua, tls_retext и др.)."""
+    kdir = zapret.kinlay0_dir(zdir)
+    return kdir is not None and zapret.winws_exe(kdir).is_file()
+
+
+def _kinlay0(zdir: Path) -> Path:
+    if not kinlay0_ready(zdir):
+        raise EvolveError("эволюции нужен набор стратегий kinlay0 — установите его во вкладке «Обновления»")
+    return zapret.kinlay0_dir(zdir)
+
+
+_BLOB_ENTRY = re.compile(r'^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"([^"]+)"', re.M)
+
+
+def available_blobs(kdir: Path) -> set[str]:
+    """Имена фейков из lua/blobs.lua набора (только те, чей .bin лежит в bin) и встроенные в winws2."""
+    try:
+        text = (kdir / "lua" / "blobs.lua").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return set(BUILTIN_BLOBS)
+    return set(BUILTIN_BLOBS) | {m.group(1) for m in _BLOB_ENTRY.finditer(text) if (kdir / "bin" / m.group(2)).is_file()}
+
+
 def probe_args(zdir: Path, g: Genome) -> list[str]:
     """Отдельный winws2 только для TLS на 443: на время проверки — ко всем сайтам, без списков."""
     lua = str(zdir).rstrip("\\/") + "\\lua\\"
     args = ["--chdir", "--wf-tcp-empty=0", "--wf-tcp-in=443", "--wf-tcp-out=443"]
     args += [f"--lua-init=@{lua}{f}" for f in ("zapret-lib.lua", "zapret-antidpi.lua", "blobs.lua")]
+    args += inline_blob_args(g)
     args += ["--filter-tcp=443", "--payload=tls_client_hello"] + [f"--lua-desync={s}" for s in g]
     return args
 
@@ -491,10 +585,7 @@ CONTROLS = [("ctl-ya", "ya.ru"), ("ctl-vk", "vk.com")]
 
 
 def run_evolve(job: Job, zdir: Path, targets: list[dict], hours: float, resume: bool = False) -> dict:
-    if zapret.engine_of(zdir).id != "zapret2":
-        raise EvolveError("эволюция работает с zapret2 — переключите движок на «Пульте»")
-    if not zapret.winws_exe(zdir).exists():
-        raise EvolveError(f"нет {zapret.winws_exe(zdir)}")
+    kdir = _kinlay0(zdir)  # winws2.exe и lua набора kinlay0; списки и цели — из основной папки
     if not scan.CURL.exists():
         raise EvolveError(f"нет {scan.CURL}")
     state = load_state() if resume else None
@@ -512,14 +603,15 @@ def run_evolve(job: Job, zdir: Path, targets: list[dict], hours: float, resume: 
     payload = scan.make_payload()
 
     def evaluate(g: Genome):
-        for attempt in range(2):  # сбой запуска бывает и случайным (драйвер не успел выгрузиться)
+        for attempt in range(3):  # сбой запуска бывает и случайным (драйвер не успел выгрузиться)
             try:
-                proc = scan.launch(zdir, probe_args(zdir, g))
+                proc = scan.launch(kdir, probe_args(kdir, g))
                 break
             except (scan.ScanError, OSError):
                 scan.stop_winws(None)
+                time.sleep(1.5 * (attempt + 1))
         else:
-            return None  # дважды не запустился — winws2 не принимает эти аргументы
+            return None  # трижды не запустился — winws2 не принимает эти аргументы
         try:
             res = scan.check_all(targets, payload)
         finally:
@@ -560,7 +652,8 @@ def run_evolve(job: Job, zdir: Path, targets: list[dict], hours: float, resume: 
                 seeds = imported | seeds  # чужие — первыми
             job.say(f"Ищу до {time.strftime('%H:%M', time.localtime(deadline))}. Компьютер не уснёт, пока идёт поиск")
             return evolve(job, evaluate=evaluate, baseline=baseline, seeds=seeds, deadline=deadline, names=names,
-                          state=state, save=save, net_ok=net_ok, domains=custom_domains(targets))
+                          state=state, save=save, net_ok=net_ok, domains=custom_domains(targets),
+                          blobs=available_blobs(kdir))
     finally:
         payload.unlink(missing_ok=True)
 
@@ -684,7 +777,7 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-empty=0 --ctrack-disable=0 
 --lua-init=@"%LUA%zapret-antidpi.lua" ^
 --lua-init=@"%LUA%zapret-auto.lua" ^
 --lua-init=@"%LUA%blobs.lua" ^
---name="domain quic" --filter-udp=443 --hostlist="%LISTS%list-general.txt" --hostlist="%LISTS%list-general-user.txt" --hostlist-exclude="%LISTS%list-exclude.txt" --hostlist-exclude="%LISTS%list-exclude-user.txt" --ipset-exclude="%LISTS%ipset-exclude.txt" --ipset-exclude="%LISTS%ipset-exclude-user.txt" --payload=quic_initial --lua-desync=fake:blob=quic_google:repeats=6 --new ^
+{blobs}--name="domain quic" --filter-udp=443 --hostlist="%LISTS%list-general.txt" --hostlist="%LISTS%list-general-user.txt" --hostlist-exclude="%LISTS%list-exclude.txt" --hostlist-exclude="%LISTS%list-exclude-user.txt" --ipset-exclude="%LISTS%ipset-exclude.txt" --ipset-exclude="%LISTS%ipset-exclude-user.txt" --payload=quic_initial --lua-desync=fake:blob=quic_google:repeats=6 --new ^
 --name="discord voice" --filter-udp=19294-19344,50000-50100 --filter-l7=discord,stun --payload=discord_ip_discovery,stun --lua-desync=fake:blob=active_discord:repeats=6 --new ^
 --name="discord media" --filter-tcp=2053,2083,2087,2096,8443 --hostlist-domains=discord.media --payload=tls_client_hello --lua-desync=fake:blob=tls_google:repeats=6:tcp_ts=-600000 --new ^
 --name="youtube" --filter-tcp=443 --hostlist="%LISTS%list-google.txt" --payload=tls_client_hello {tls} --new ^
@@ -698,30 +791,39 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-empty=0 --ctrack-disable=0 
 
 def render_bat(steps: list[str], about: str = "") -> str:
     tls = " ".join(f"--lua-desync={s}" for s in steps)
-    return _TEMPLATE.replace("{tls}", tls).replace("{about}", about or " → ".join(steps))
+    # фейки, заданные содержимым, — глобальными опциями рядом с lua-init, как в .bat Flowseal
+    inline = inline_blob_args(tuple(st for x in steps if (st := parse_step(x))))
+    blobs = "".join(f"{a} ^\n" for a in inline)
+    return _TEMPLATE.replace("{tls}", tls).replace("{blobs}", blobs).replace("{about}", about or " → ".join(steps))
 
 
 _EVO_NAME = re.compile(r"^general \(PIPO EVO (\d+)\)$")
 
 
 def save_bat(zdir: Path, steps: list[str]) -> str:
-    """Записать найденную цепочку стратегией general (PIPO EVO N). Та же цепочка второй раз не пишется."""
+    """Записать найденную цепочку стратегией general (PIPO EVO N) в набор kinlay0 (в общем списке —
+    «general (PIPO EVO N) [kinlay0]»). Та же цепочка второй раз не пишется."""
+    kdir = _kinlay0(zdir)
     text = render_bat(steps)
     nums = []
-    for name in zapret.list_strategies(zdir):
-        m = _EVO_NAME.match(name)
+    for bat in kdir.glob("*.bat"):
+        m = _EVO_NAME.match(bat.stem)
         if m:
             nums.append(int(m.group(1)))
             try:
-                if (zdir / f"{name}.bat").read_text(encoding="utf-8") == text:
-                    return name
+                if bat.read_text(encoding="utf-8") == text:
+                    return bat.stem + zapret.KINLAY_TAG
             except OSError:
                 pass
     check_steps(steps)  # только знакомые функции и безопасные для cmd символы: без кавычек, %, ^, & и пробелов
+    have = available_blobs(kdir)
+    missing = {b for b in blobs_of(tuple(parse_step(x) for x in steps)) if b not in have and not HEX_BLOB.match(b)}
+    if missing:
+        raise EvolveError(f"в blobs.lua набора kinlay0 нет фейков: {', '.join(sorted(missing))} — стратегия не заработает")
     name = f"general (PIPO EVO {max(nums, default=0) + 1})"
     # CRLF, как у .bat сборки: cmd с одними LF ненадёжен. Через временный файл — без полуфайлов
-    path = zdir / f"{name}.bat"
+    path = kdir / f"{name}.bat"
     tmp = path.with_name(path.name + ".pipo-tmp")
     tmp.write_bytes(text.replace("\n", "\r\n").encode("utf-8"))
     os.replace(tmp, path)
-    return name
+    return name + zapret.KINLAY_TAG

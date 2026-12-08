@@ -1,11 +1,13 @@
-"""Работа с установленным запретом.
+"""Работа с установленным запретом. Ядро одно — zapret2 от bol-van (winws2.exe).
 
-Движков два, работает один из них:
-  * flowseal — сборка Flowseal zapret-discord-youtube (winws.exe, zapret от bol-van);
-  * zapret2 — сборка kinlay0 zapret2-discord-youtube-strats (winws2.exe, zapret2 от bol-van).
-Сборки устроены одинаково и совместимы с их service.bat: та же служба `zapret`, тот же
-ключ реестра со стратегией, тот же формат utils/game_filter.enabled и режимов ipset-all.txt.
-У zapret2 есть ещё папка lua и переменная %LUA%.
+Стратегии берутся из двух наборов, и в интерфейсе это один общий список:
+  * Flowseal (zapret-discord-youtube 2.x) — основная папка: в ней списки, игровой фильтр,
+    YouTube WS, сплит; её .bat показываются как есть («general (ALT)»);
+  * kinlay0 (zapret2-discord-youtube-strats) — своя папка со своими winws2.exe и lua
+    (сборки zapret2 у наборов разные, смешивать их файлы нельзя); её .bat показываются
+    с пометкой « [kinlay0]», а списки и настройки берут из основной папки.
+Служба `zapret` совместима с service.bat Flowseal: тот же ключ реестра со стратегией,
+те же utils/game_filter.enabled, utils/youtube_ws.enabled и режимы ipset-all.txt.
 """
 from __future__ import annotations
 
@@ -20,6 +22,15 @@ from .settings import write_text_atomic
 SERVICE = "zapret"
 STRATEGY_REG_KEY = r"SYSTEM\CurrentControlSet\Services\zapret"
 STRATEGY_REG_VALUE = "zapret-discord-youtube"
+WINWS_EXE = "winws2.exe"
+# winws.exe — zapret 1 из Flowseal до 2.0: пока папку не обновили, его ещё можно встретить запущенным
+LEGACY_EXE = "winws.exe"
+
+FLOWSEAL_REPO = "Flowseal/zapret-discord-youtube"
+FLOWSEAL_VERSION_URL = "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main/.service/version.txt"
+KINLAY_REPO = "kinlay0/zapret2-discord-youtube-strats"
+KINLAY_VERSION_URL = "https://raw.githubusercontent.com/kinlay0/zapret2-discord-youtube-strats/main/.service/version.txt"
+KINLAY_TAG = " [kinlay0]"
 
 PLACEHOLDER_IP = "203.0.113.113/32"
 PLACEHOLDER_DOMAIN = "domain.example.abc"
@@ -28,64 +39,49 @@ GAME_FILTER_OFF_PORT = "12"
 DEFAULT_GAME_RANGE = "1024-65535"
 
 
-# ---------- движки ----------
-
-@dataclass(frozen=True)
-class Engine:
-    id: str
-    title: str
-    exe: str  # имя файла в папке bin
-    repo: str  # GitHub-репозиторий сборки
-    version_url: str  # тот же файл версии, что читает service.bat сборки
-
-
-ENGINES = {
-    "flowseal": Engine("flowseal", "zapret · Flowseal", "winws.exe", "Flowseal/zapret-discord-youtube",
-                       "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main/.service/version.txt"),
-    "zapret2": Engine("zapret2", "zapret2 · kinlay0", "winws2.exe", "kinlay0/zapret2-discord-youtube-strats",
-                      "https://raw.githubusercontent.com/kinlay0/zapret2-discord-youtube-strats/main/.service/version.txt"),
-}
-EXES = tuple(e.exe for e in ENGINES.values())
-
-
-def engine_of(zdir: Path) -> Engine:
-    """Движок папки: по exe в bin\\, а если папка пуста — по тому, чья это папка в настройках."""
-    found = [e for e in ENGINES.values() if (zdir / "bin" / e.exe).is_file()]
-    if len(found) == 1:
-        return found[0]
-    for e in ENGINES.values():
-        try:
-            if settings.engine_dir(e.id).resolve() == zdir.resolve():
-                return e
-        except OSError:
-            pass
-    return ENGINES["flowseal"]
+def winws_exe(root: Path) -> Path:
+    return root / "bin" / WINWS_EXE
 
 
 def winws_running() -> bool:
-    """Работает winws.exe или winws2.exe — неважно, чей: WinDivert на двоих не делится."""
-    return any(winutil.process_running(exe) for exe in EXES)
+    return any(winutil.process_running(exe) for exe in (WINWS_EXE, LEGACY_EXE))
 
 
 def kill_winws() -> None:
-    for exe in EXES:
+    for exe in (WINWS_EXE, LEGACY_EXE):
         if winutil.process_running(exe):
             winutil.kill_process(exe)
 
 
-# ---------- версия и стратегии ----------
+# ---------- наборы стратегий ----------
 
-def local_version(zdir: Path) -> str | None:
+def kinlay0_dir(zdir: Path) -> Path | None:
+    """Папка набора kinlay0; None — если в настройках указана та же папка, что и основная."""
+    kdir = settings.kinlay0_dir()
     try:
-        m = re.search(r'set\s+"LOCAL_VERSION=([^"]+)"', (zdir / "service.bat").read_text(encoding="utf-8", errors="replace"))
+        if kdir.resolve() == zdir.resolve():
+            return None
+    except OSError:
+        pass
+    return kdir
+
+
+def local_version(root: Path) -> str | None:
+    try:
+        m = re.search(r'set\s+"LOCAL_VERSION=([^"]+)"', (root / "service.bat").read_text(encoding="utf-8", errors="replace"))
         if m:
             return m.group(1).strip()
     except OSError:
         pass
     try:
-        return (zdir / "version.txt").read_text(encoding="utf-8").strip() or None
+        return (root / "version.txt").read_text(encoding="utf-8").strip() or None
     except OSError:
         return None
+
+
+def is_legacy(root: Path) -> bool:
+    """В папке ещё zapret 1 (Flowseal до 2.0): winws.exe есть, winws2.exe нет."""
+    return (root / "bin" / LEGACY_EXE).is_file() and not winws_exe(root).is_file()
 
 
 def _natural_key(name: str):
@@ -93,10 +89,47 @@ def _natural_key(name: str):
     return re.sub(r"\d+", lambda m: m.group(0).zfill(8), name).lower()
 
 
-def list_strategies(zdir: Path) -> list[str]:
-    """Имена .bat-стратегий без расширения, как их показывает service.bat."""
-    names = [p.stem for p in zdir.glob("*.bat") if not p.name.lower().startswith("service")]
+def _pack_names(root: Path) -> list[str]:
+    """Имена .bat-стратегий набора без расширения, как их показывает service.bat."""
+    if not winws_exe(root).is_file():
+        return []
+    check = (root / "bin" / LEGACY_EXE).is_file()  # рядом могли остаться .bat от zapret 1 — их не показываем
+    names = []
+    for p in root.glob("*.bat"):
+        if p.name.lower().startswith("service"):
+            continue
+        if check:
+            try:
+                if WINWS_EXE not in p.read_text(encoding="utf-8", errors="replace").lower():
+                    continue
+            except OSError:
+                continue
+        names.append(p.stem)
     return sorted(names, key=_natural_key)
+
+
+def list_strategies(zdir: Path) -> list[str]:
+    """Общий список: сначала стратегии Flowseal, потом kinlay0 с пометкой « [kinlay0]»."""
+    names = _pack_names(zdir)
+    kdir = kinlay0_dir(zdir)
+    if kdir is not None:
+        names += [n + KINLAY_TAG for n in _pack_names(kdir)]
+    return names
+
+
+def strategy_pack(zdir: Path, strategy: str) -> Path:
+    """Папка набора, к которому относится стратегия (её winws2.exe, bin и lua)."""
+    if strategy.endswith(KINLAY_TAG):
+        kdir = kinlay0_dir(zdir)
+        if kdir is not None:
+            return kdir
+    return zdir
+
+
+def strategy_bat(zdir: Path, strategy: str) -> Path:
+    root = strategy_pack(zdir, strategy)
+    name = strategy[:-len(KINLAY_TAG)] if root != zdir else strategy
+    return root / f"{name}.bat"
 
 
 # ---------- игровой фильтр ----------
@@ -167,6 +200,65 @@ def write_game_filter(zdir: Path, gf: GameFilter) -> None:
     write_text_atomic(game_filter_file(zdir), f"mode={gf.mode}\ntcp={gf.tcp}\nudp={gf.udp}\n")
 
 
+# ---------- YouTube WS ----------
+
+YOUTUBE_WS_MODES = ("disabled", "ws-disorder", "ws-disorder2", "ws-fake")
+_YOUTUBE_WS_ACTIONS = {
+    "ws-fake": (
+        "--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 "
+        "--lua-desync=multidisorder:pos=1,midsld:ip_id=zero",
+        "--blob=gz:0x00000000",
+    ),
+    "ws-disorder": ("--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero", ""),
+    "ws-disorder2": ("--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero", ""),
+}
+
+
+def youtube_ws_file(zdir: Path) -> Path:
+    return zdir / "utils" / "youtube_ws.enabled"
+
+
+def read_youtube_ws(zdir: Path) -> str:
+    """Режим YouTube WS: если файла ещё нет — ws-disorder (как в service.bat)."""
+    p = youtube_ws_file(zdir)
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "ws-disorder"
+    for raw in text.splitlines():
+        key, _, val = raw.strip().partition("=")
+        if key.strip().lower() == "mode":
+            mode = val.strip().lower()
+            return mode if mode in YOUTUBE_WS_MODES else "disabled"
+    return "disabled"
+
+
+def write_youtube_ws(zdir: Path, mode: str) -> None:
+    if mode not in YOUTUBE_WS_MODES:
+        raise StrategyError(f"неизвестный режим YouTube WS: {mode}")
+    write_text_atomic(youtube_ws_file(zdir), f"mode={mode}\n")
+
+
+def youtube_ws_vars(zdir: Path, mode: str | None = None, pack: Path | None = None) -> tuple[str, str]:
+    """(YoutubeWSOptions, YoutubeWSProfile) — так же, как :youtube_ws_status в service.bat.
+    Режим — из основной папки zdir, lua-скрипты — из папки набора pack."""
+    mode = read_youtube_ws(zdir) if mode is None else mode
+    if mode not in _YOUTUBE_WS_ACTIONS:
+        return "", ""
+    lua = str(pack or zdir).rstrip("\\/") + "\\lua\\"
+    actions, extra = _YOUTUBE_WS_ACTIONS[mode]
+    opts = f'--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@"{lua}wssize-compensate.lua" --lua-init=@"{lua}wssize-retry.lua"'
+    if extra:
+        opts += f" {extra}"
+    prof = (
+        "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all "
+        "--in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate "
+        "--in-range=x --lua-desync=wssize:wsize=1:scale=1 "
+        f"--payload=tls_client_hello {actions} --new"
+    )
+    return opts, prof
+
+
 # ---------- режим IPSet ----------
 
 def ipset_all(zdir: Path) -> Path:
@@ -190,14 +282,14 @@ class StrategyError(ValueError):
     pass
 
 
-_EXE_IN_START = re.compile(r"winws2?\.exe", re.I)
+_EXE_IN_START = re.compile(r"winws2\.exe", re.I)
 
 
 def extract_winws_command(bat_text: str) -> str:
-    """Аргументы winws.exe/winws2.exe из строки `start ... "%BIN%winws.exe" ... ^`.
+    """Аргументы winws2.exe из строки `start ... "%BIN%winws2.exe" ... ^`.
 
-    Пустые строки внутри команды пропускаем: у сборки zapret2 блоки опций разделены
-    пустыми строками, и её service.bat их тоже пропускает."""
+    Пустые строки внутри команды пропускаем: у zapret2 блоки опций разделены
+    пустыми строками, и service.bat их тоже пропускает."""
     parts: list[str] = []
     capture = False
     for line in bat_text.splitlines():
@@ -220,7 +312,7 @@ def extract_winws_command(bat_text: str) -> str:
         if not cont:
             break
     if not capture:
-        raise StrategyError("в файле нет строки запуска winws.exe / winws2.exe")
+        raise StrategyError("в файле нет строки запуска winws2.exe")
     return " ".join(parts)
 
 
@@ -259,22 +351,28 @@ def _split_args(s: str) -> list[str]:
 
 
 def build_args(zdir: Path, strategy: str, gf: GameFilter) -> list[str]:
-    if strategy not in list_strategies(zdir):  # только .bat из папки запрета: «..\x» в реестр службы не попадёт
-        raise StrategyError(f"нет стратегии «{strategy}» в {zdir}")
-    bat = zdir / f"{strategy}.bat"
+    """Аргументы winws2.exe набора стратегии: bin и lua — из папки набора, списки и настройки — из zdir."""
+    if strategy not in list_strategies(zdir):  # только .bat из папок наборов: «..\x» в реестр службы не попадёт
+        raise StrategyError(f"нет стратегии «{strategy}»")
+    pack = strategy_pack(zdir, strategy)
+    bat = strategy_bat(zdir, strategy)
     try:
         text = bat.read_text(encoding="utf-8", errors="replace")
     except OSError as e:
         raise StrategyError(f"не найдена стратегия {bat.name}") from e
     cmd = extract_winws_command(text)
-    root = str(zdir).rstrip("\\/") + "\\"
+    root = str(pack).rstrip("\\/") + "\\"
+    lists = str(zdir).rstrip("\\/") + "\\lists\\"
+    yws_opts, yws_prof = youtube_ws_vars(zdir, pack=pack)
     values = {
         "BIN": root + "bin\\",
-        "LISTS": root + "lists\\",
-        "LUA": root + "lua\\",  # zapret2: в .bat это ..\lua\ относительно bin — у службы нужен полный путь
+        "LISTS": lists,  # общие списки (сплит, игры, *-user.txt) — из основной папки
+        "LUA": root + "lua\\",  # в .bat это ..\lua\ относительно bin — у службы нужен полный путь
         "GAMEFILTER": gf.tcp_value if gf.mode != "udp" else gf.udp_value,
         "GAMEFILTERTCP": gf.tcp_value,
         "GAMEFILTERUDP": gf.udp_value,
+        "YOUTUBEWSOPTIONS": yws_opts,
+        "YOUTUBEWSPROFILE": yws_prof,
     }
     cmd = cmd.replace("%~dp0", root)
 
@@ -286,9 +384,9 @@ def build_args(zdir: Path, strategy: str, gf: GameFilter) -> list[str]:
 
     cmd = re.sub(r"%([A-Za-z_][A-Za-z0-9_]*)%", sub, cmd)
     cmd = _cmd_unescape(cmd)
-    # zapret2: lua/blobs.lua ищет .bin относительно текущей папки, а служба стартует из System32.
-    # --chdir без значения — перейти в папку exe (bin), так же делает service.bat сборки kinlay0
-    args = ["--chdir"] if engine_of(zdir).id == "zapret2" else []
+    # lua/blobs.lua ищет .bin относительно текущей папки, а служба стартует из System32.
+    # --chdir без значения — перейти в папку exe (bin)
+    args = ["--chdir"]
     for tok in _split_args(cmd):
         plain = tok.replace('"', "")
         # кавычки нужны только путям с пробелами; иначе пишем как service.bat
@@ -296,16 +394,8 @@ def build_args(zdir: Path, strategy: str, gf: GameFilter) -> list[str]:
     return args
 
 
-def winws_exe_of(zdir: Path, eng: Engine) -> Path:
-    return zdir / "bin" / eng.exe
-
-
-def winws_exe(zdir: Path) -> Path:
-    return winws_exe_of(zdir, engine_of(zdir))
-
-
 def build_bin_path(zdir: Path, strategy: str, gf: GameFilter) -> str:
-    return f'"{winws_exe(zdir)}" ' + " ".join(build_args(zdir, strategy, gf))
+    return f'"{winws_exe(strategy_pack(zdir, strategy))}" ' + " ".join(build_args(zdir, strategy, gf))
 
 
 # ---------- служба ----------
@@ -380,8 +470,9 @@ def set_autostart(enabled: bool) -> None:
 
 def install_service(zdir: Path, strategy: str, start: bool, autostart: bool | None = None) -> None:
     """autostart=None — для новой службы выключен, для существующей не меняется."""
-    if not winws_exe(zdir).exists():
-        raise ServiceError(f"нет {winws_exe(zdir)}")
+    exe = winws_exe(strategy_pack(zdir, strategy))
+    if not exe.exists():
+        raise ServiceError(f"нет {exe}")
     bin_path = build_bin_path(zdir, strategy, read_game_filter(zdir))
     tcp_timestamps_enable()
     if service_state() is None:
@@ -422,8 +513,8 @@ def start_service() -> None:
 
 
 def stop_all(stop_driver: bool = False) -> None:
-    """Остановить службу и любой winws.exe/winws2.exe. stop_driver — ещё и выгрузить WinDivert
-    (для обновления файлов и смены движка: драйвер грузится из папки того, кто его запустил)."""
+    """Остановить службу и winws2.exe (и winws.exe от zapret 1). stop_driver — ещё и выгрузить WinDivert
+    (для обновления файлов: драйвер грузится из папки того, кто его запустил)."""
     if service_state() not in (None, "stopped"):
         winutil.run(["sc", "stop", SERVICE])
         _wait_state("stopped", 15)
@@ -452,31 +543,31 @@ def remove_service() -> None:
             winutil.run(["sc", "delete", drv])
 
 
-def engines_info() -> list[dict]:
-    out = []
-    for e in ENGINES.values():
-        d = settings.engine_dir(e.id)
-        out.append({"id": e.id, "title": e.title, "exe": e.exe, "repo": e.repo, "dir": str(d),
-                    "exists": (d / "bin" / e.exe).is_file(), "version": local_version(d)})
+def packs_info(zdir: Path) -> list[dict]:
+    kdir = kinlay0_dir(zdir)
+    out = [{"id": "flowseal", "title": "Flowseal", "dir": str(zdir), "installed": winws_exe(zdir).is_file(),
+            "legacy": is_legacy(zdir), "version": local_version(zdir), "count": len(_pack_names(zdir))}]
+    if kdir is not None:
+        out.append({"id": "kinlay0", "title": "kinlay0", "dir": str(kdir), "installed": winws_exe(kdir).is_file(),
+                    "legacy": False, "version": local_version(kdir), "count": len(_pack_names(kdir))})
     return out
 
 
 def status(zdir: Path) -> dict:
     state = service_state()
-    eng = engine_of(zdir)
+    strategies = list_strategies(zdir)
     return {
-        "engine": eng.id,
-        "engine_title": eng.title,
-        "exe": eng.exe,
-        "engines": engines_info(),
+        "exe": WINWS_EXE,
         "dir": str(zdir),
-        "exists": winws_exe(zdir).exists(),
+        "exists": bool(strategies),  # есть хотя бы один рабочий набор стратегий
         "version": local_version(zdir),
+        "packs": packs_info(zdir),
         "service": state,  # None — не установлена
         "strategy": installed_strategy() if state is not None else None,
         "autostart": autostart_enabled() if state is not None else False,
         "winws_running": winws_running(),
-        "strategies": list_strategies(zdir),
+        "strategies": strategies,
         "game_filter": read_game_filter(zdir).to_dict(),
         "ipset_mode": ipset_mode(zdir),
+        "youtube_ws": read_youtube_ws(zdir),
     }

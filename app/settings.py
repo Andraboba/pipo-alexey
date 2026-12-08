@@ -16,12 +16,12 @@ APP_DIR = Path(sys.executable).resolve().parent if FROZEN else PROJECT_DIR
 DATA_DIR = Path(os.environ.get("PIPO_DATA_DIR") or APP_DIR / "data")
 
 DEFAULTS: dict[str, Any] = {
+    # основная сборка Flowseal (zapret-discord-youtube 2.x, winws2.exe): списки, игровой фильтр,
+    # сплит — всё здесь, общее для всех стратегий
     "zapret_dir": r"C:\Zapret",
-    # второй движок — zapret2 (winws2.exe) в сборке kinlay0; работает только один из двух
+    # дополнительный набор стратегий kinlay0 (zapret2-discord-youtube-strats) на том же ядре zapret2:
+    # своя папка, потому что у него свои winws2.exe и lua; списки берутся из zapret_dir
     "zapret2_dir": r"C:\Zapret2",
-    "engine": "flowseal",  # flowseal | zapret2
-    # последняя стратегия каждого движка — чтобы при переключении вернуть свою
-    "strategies": {},
     # None — искать TgWsProxy.exe рядом с запретом
     "tg_exe": None,
     # оформление (копия выбора из «Настроек»): страница держит его в localStorage, но тот привязан
@@ -41,7 +41,9 @@ def settings_file() -> Path:
 def load() -> dict[str, Any]:
     data = dict(DEFAULTS)
     try:
-        data.update(json.loads(settings_file().read_text(encoding="utf-8")))
+        raw = json.loads(settings_file().read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            data.update({k: v for k, v in raw.items() if k in DEFAULTS})
     except (OSError, ValueError):
         pass
     if os.environ.get("PIPO_ZAPRET_DIR"):
@@ -58,21 +60,23 @@ def save(patch: dict[str, Any]) -> dict[str, Any]:
         return data
 
 
-ENGINE_DIR_KEYS = {"flowseal": "zapret_dir", "zapret2": "zapret2_dir"}
-
-
-def engine() -> str:
-    e = load().get("engine")
-    return e if e in ENGINE_DIR_KEYS else "flowseal"
-
-
-def engine_dir(engine_id: str) -> Path:
-    return Path(load()[ENGINE_DIR_KEYS[engine_id]])
+def legacy_engine() -> str | None:
+    """Движок из старой схемы «работает один из двух» (flowseal | zapret2), если он ещё записан."""
+    try:
+        raw = json.loads(settings_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return raw.get("engine") if isinstance(raw, dict) else None
 
 
 def zapret_dir() -> Path:
-    """Папка активного движка: с ней работают служба, сплит, подбор и игры."""
-    return engine_dir(engine())
+    """Основная папка запрета: с ней работают служба, сплит, подбор и игры."""
+    return Path(load()["zapret_dir"])
+
+
+def kinlay0_dir() -> Path:
+    """Папка набора стратегий kinlay0."""
+    return Path(load()["zapret2_dir"])
 
 
 def write_text_atomic(path: Path, text: str) -> None:

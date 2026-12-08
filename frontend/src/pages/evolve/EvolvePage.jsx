@@ -46,15 +46,14 @@ export default function EvolvePage() {
 
   if (!info) return <section className="tab"><div className="empty">Загрузка…</div></section>;
 
-  if (info.engine !== "zapret2") {
+  if (!info.kinlay0) {
     return (
       <section className="tab">
         <div className="intro"><h2>Эволюция стратегий</h2></div>
         <div className="card stack">
-          <p>Эволюция работает с движком <b>zapret2</b>: его стратегии — цепочки шагов на Lua, их удобно скрещивать и мутировать.</p>
+          <p>Эволюция собирает стратегии из шагов на Lua и фейков набора <b>kinlay0</b> — установите его, это пара минут.</p>
           <div className="row">
-            <Button kind="solid" onClick={() => go("panel")}>Переключить движок на «Пульте»</Button>
-            <Button onClick={() => go("updates")}>Установить zapret2</Button>
+            <Button kind="solid" onClick={() => go("updates")}>Установить kinlay0</Button>
           </div>
         </div>
       </section>
@@ -86,7 +85,7 @@ export default function EvolvePage() {
       ok: "Применить",
       body: (
         <>
-          <p>Сохраню её как <code>general (PIPO EVO N).bat</code> в папке zapret2 — QUIC, Discord и игры как в «SIMPLE FAKE», а для TLS
+          <p>Сохраню её как <code>general (PIPO EVO N).bat</code> в набор kinlay0 — QUIC, Discord и игры как в «SIMPLE FAKE», а для TLS
             (YouTube, сайты из списков и IPSet) — найденная цепочка:</p>
           <p className="mono">{b.steps.join(" → ")}</p>
           <p>Ваши собственные цели (если были) добавлю в «Сплит» через запрет — иначе стратегия их не тронет.</p>
@@ -95,12 +94,25 @@ export default function EvolvePage() {
       ),
     });
     if (!ok) return;
-    const { strategy, added } = await post("/api/evolve/save", { key: b.key });
-    if (added?.length) toast("В сплит «через запрет» добавлено: " + added.join(", "));
-    const z = await post("/api/zapret/install", { strategy, start: false });
-    setZapret(z);
-    if (z.service === "running") setRestartNeeded(true);
-    toast("Стратегия применена: " + strategy);
+    // ошибку показываем: иначе кнопка «не нажимается», а почему — не видно
+    let strategy;
+    try {
+      const r = await post("/api/evolve/save", { key: b.key });
+      strategy = r.strategy;
+      if (r.added?.length) toast("В сплит «через запрет» добавлено: " + r.added.join(", "));
+    } catch (e) {
+      toast("Не удалось сохранить стратегию: " + e.message, true);
+      return;
+    }
+    try {
+      const z = await post("/api/zapret/install", { strategy, start: false });
+      setZapret(z);
+      if (z.service === "running") setRestartNeeded(true);
+      toast("Стратегия применена: " + strategy);
+    } catch (e) {
+      toast(`Стратегия сохранена как «${strategy}», но служба не перенастроилась: ${e.message}. Выберите её на «Пульте»`, true);
+    }
+    load();
   };
 
   const res = evoJob?.result || info.last;
@@ -168,6 +180,13 @@ function Results({ res, job, current, onApply }) {
       window.prompt?.("Скопируйте код:", b.code);
     }
   };
+  // почему «Применить» недоступна — null, если доступна
+  const applyBlock = (b) => {
+    if (!status.admin) return "Нужны права администратора";
+    if (job) return "Идёт поиск — остановите его или дождитесь конца";
+    if (!b.fixed && !(b.helped > 0)) return "Этот вариант ничего не открывает";
+    return null;
+  };
   const now = Date.now() / 1000;
   const left = res.deadline - now;
   const hist = res.history || [];
@@ -214,17 +233,22 @@ function Results({ res, job, current, onApply }) {
               ))}
             </div>
             <div className="evo-meta">
-              <span className={b.fixed >= res.blocked_count && !b.broke ? "fixed" : ""}>чинит {b.fixed} из {res.blocked_count}</span>
+              <span className={b.fixed >= res.blocked_count && !b.broke ? "fixed" : ""}>
+                чинит {b.fixed} из {res.blocked_count}{b.helped > b.fixed ? `, частично ещё ${b.helped - b.fixed}` : ""}
+              </span>
               <span className={b.broke ? "t-bad" : ""}>{b.broke ? `ломает ${b.broke}` : "ничего не ломает"}</span>
               <span>{b.evals > 1 ? `проверено ${b.evals} раза` : "проверено 1 раз"} · {b.origin}</span>
             </div>
             <div className="row">
               {b.code && <Button small plain kind="link" onClick={() => share(b)}>Поделиться</Button>}
-              <Button small kind={i === 0 ? "solid" : ""} disabled={!status.admin || !!job || b.fixed === 0} onClick={() => onApply(b)}>Применить</Button>
+              <Button small kind={i === 0 ? "solid" : ""} disabled={!!applyBlock(b)} title={applyBlock(b) || ""}
+                onClick={() => onApply(b)}>Применить</Button>
             </div>
           </div>
         ))}
       </div>
+      {!status.admin && <p className="hint t-bad">Применить нельзя: Пипо Алексей запущен без прав администратора — перезапустите его и разрешите запрос</p>}
+      {status.admin && job && <p className="hint">Применить можно после поиска — или нажмите «Остановить», результат сохранится</p>}
       {current && <p className="hint">Сейчас в службе: {current}</p>}
     </div>
   );

@@ -139,17 +139,18 @@ class EngineTests(unittest.TestCase):
 
 class BatTests(Zapret2Case):
     def test_seeds_from_bundle(self):
-        seeds = evolve.seeds_from(self.z2)  # BAT2: fake:blob=tls_google:repeats=6 → multisplit:pos=2
+        seeds = evolve.seeds_from(self.z)  # BAT2 набора kinlay0: fake:blob=tls_google:repeats=6 → multisplit:pos=2
         self.assertEqual([evolve.key(g) for g in seeds.values()], ["fake:blob=tls_google:repeats=6 → multisplit:pos=2"])
 
     def test_saved_bat_is_a_working_strategy(self):
         steps = ["fake:blob=tls_google:repeats=6:tcp_md5", "multidisorder:pos=midsld"]
-        name = evolve.save_bat(self.z2, steps)
-        self.assertEqual(name, "general (PIPO EVO 1)")
-        self.assertEqual(evolve.save_bat(self.z2, steps), name)  # та же цепочка — тот же файл
-        self.assertEqual(evolve.save_bat(self.z2, ["multisplit:pos=2"]), "general (PIPO EVO 2)")
-        self.assertIn(b"\r\n", (self.z2 / f"{name}.bat").read_bytes())  # CRLF, как у .bat сборки
-        args = zapret.build_args(self.z2, name, zapret.GameFilter())
+        name = evolve.save_bat(self.z, steps)  # в набор kinlay0: там его lua и фейки
+        self.assertEqual(name, "general (PIPO EVO 1) [kinlay0]")
+        self.assertEqual(evolve.save_bat(self.z, steps), name)  # та же цепочка — тот же файл
+        self.assertEqual(evolve.save_bat(self.z, ["multisplit:pos=2"]), "general (PIPO EVO 2) [kinlay0]")
+        self.assertIn(b"\r\n", (self.z2 / "general (PIPO EVO 1).bat").read_bytes())  # CRLF, как у .bat сборки
+        self.assertIn(name, zapret.list_strategies(self.z))
+        args = zapret.build_args(self.z, name, zapret.GameFilter())
         self.assertEqual(evolve.tls_chain(args), steps)  # в профиле доменов — ровно найденное
         self.assertIn(f"--lua-init=@{self.z2}\\lua\\blobs.lua", args)
         self.assertEqual(args.count("--lua-desync=multidisorder:pos=midsld"), 3)  # youtube, домены, ipset
@@ -157,7 +158,7 @@ class BatTests(Zapret2Case):
     def test_unsafe_step_refused(self):
         for bad in ["fake:blob=x&calc", 'fake:blob="x"', "fake:blob=%PATH%", "send:x"]:
             with self.assertRaises(Exception):
-                evolve.save_bat(self.z2, [bad])
+                evolve.save_bat(self.z, [bad])
         self.assertFalse(list(Path(self.z2).glob("*PIPO*")))
 
     def test_probe_args_only_tls(self):
@@ -209,3 +210,89 @@ class ShareTests(Zapret2Case):
                             rng=random.Random(7), now=Clock(), sleep=lambda s: None, max_evals=30)
         code = res["best"][0]["code"]
         self.assertEqual(evolve.parse_code(code).steps, res["best"][0]["steps"])
+
+
+class BlobTests(Zapret2Case):
+    def test_available_blobs_from_kinlay0(self):
+        self.assertEqual(evolve.available_blobs(self.z2), {"fake_default_tls", "tls_google", "tls_4pda", "stun2"})
+
+    def test_space_only_has_available_blobs(self):
+        blobs = evolve.available_blobs(self.z2)
+        rng = random.Random(1)
+        sp = evolve.space_for(blobs)
+        for _ in range(300):
+            g = evolve.mutate(evolve.random_genome(rng, sp), rng, sp)
+            self.assertTrue(evolve.genome_ok(g, blobs), evolve.key(g))
+
+    def test_all_default_blobs_known_to_kinlay0(self):
+        # имена фейков в генах — как в blobs.lua настоящей сборки kinlay0 (1.2.0)
+        real = {"tls_4pda", "tls_5ka", "tls_awswaf", "tls_firpo", "tls_google", "tls_google2", "tls_google3",
+                "tls_onetrust", "tls_retext", "tls_sferum", "tls_sochi_park", "tls_steam_chat", "tls_steamstatic",
+                "tls_teamspeak", "stun", "stun2"} | set(evolve.BUILTIN_BLOBS)
+        self.assertLessEqual({b for b in evolve.FAKE_BLOBS if not evolve.HEX_BLOB.match(b)}, real)
+        self.assertLessEqual(set(evolve.PATTERNS), real)
+
+    def test_evolve_skips_seeds_with_missing_blobs(self):
+        bad = (parse_step("fake:blob=tls_mail:tcp_md5"), parse_step("multisplit:pos=midsld"))
+        good = (parse_step("fake:blob=tls_google:tcp_md5"), parse_step("multisplit:pos=midsld"))
+        blobs = evolve.available_blobs(self.z2)
+        seen = []
+
+        def ev(g):
+            seen.append(g)
+            return toy_dpi(g)
+
+        evolve.evolve(Job("evolve"), evaluate=ev, baseline=dict(BASELINE), seeds={"bad": bad, "good": good},
+                      deadline=1e12, rng=random.Random(2), now=Clock(), sleep=lambda s: None, max_evals=60, blobs=blobs)
+        self.assertIn(good, seen)
+        self.assertFalse([g for g in seen if not evolve.genome_ok(g, blobs)])
+
+    def test_inline_blob_from_bat_survives_to_saved_strategy(self):
+        """Фейк, заданный в самом .bat (--blob=zero4:0x…), — как у Flowseal ALT4: найденное с ним применяется."""
+        bat = (self.z2 / "general (ALT14).bat").read_text(encoding="utf-8")
+        bat = bat.replace('--lua-init=@"%LUA%zapret-lib.lua" ^', '--blob=zero4:0x0F ^\n--lua-init=@"%LUA%zapret-lib.lua" ^')
+        bat = bat.replace("--lua-desync=fake:blob=tls_google:repeats=6", "--lua-desync=fake:blob=zero4:repeats=6")
+        (self.z2 / "general (ALT14).bat").write_text(bat, encoding="utf-8")
+        seeds = evolve.seeds_from(self.z)
+        g = seeds["general (ALT14)" + zapret.KINLAY_TAG]
+        self.assertEqual(g[0].get("blob"), "hex_0f")  # по содержимому: zero4 в другом .bat — 0x00000000
+        self.assertTrue(evolve.genome_ok(g, evolve.available_blobs(self.z2)))
+        self.assertIn("--blob=hex_0f:0x0f", evolve.probe_args(self.z2, g))
+
+        name = evolve.save_bat(self.z, [str(s) for s in g])
+        args = zapret.build_args(self.z, name, zapret.GameFilter())
+        self.assertIn("--blob=hex_0f:0x0f", args)
+        self.assertIn("--lua-desync=fake:blob=hex_0f:repeats=6", args)
+
+    def test_save_refuses_missing_blob(self):
+        with self.assertRaises(evolve.EvolveError):
+            evolve.save_bat(self.z, ["fake:blob=tls_retext:tcp_md5", "multisplit:pos=2"])
+        self.assertFalse(list(self.z2.glob("*PIPO*")))
+
+
+class NoiseTests(unittest.TestCase):
+    def test_one_bad_run_of_three_does_not_count(self):
+        g = (parse_step("multisplit:pos=2"),)
+        self.assertEqual(evolve.Cand(g, evals=[{"a": 1}, {"a": 0}, {"a": 1}]).mean("a"), 1)
+        self.assertEqual(evolve.Cand(g, evals=[{"a": 1}, {"a": 0}]).mean("a"), 0.5)
+
+    def test_broken_control_rechecks_network(self):
+        """Не открылся только контрольный сайт: если сети нет, это не «стратегия ломает», а повод подождать."""
+        last, checked = {}, []
+
+        def ev(g):
+            # заблокированные открываются, а контрольный — нет: так выглядит и «ломает», и мигнувшая сеть
+            last["res"] = {"blocked1": 1.0, "blocked2": 1.0, "open1": 0.0 if len(checked) == 0 else 1.0}
+            return last["res"], 100
+
+        def net_ok():
+            checked.append(dict(last["res"]))
+            return len(checked) > 1  # первая проверка — сети нет, потом вернулась
+
+        job = Job("evolve")
+        evolve.evolve(job, evaluate=ev, baseline=dict(BASELINE), seeds={}, deadline=1e12, rng=random.Random(7),
+                      now=Clock(), sleep=lambda s: None, max_evals=20, net_ok=net_ok, stop_when_ideal=False)
+        self.assertTrue(checked and any(checked[0].values()))  # проверили сеть, хотя открылось не «ничего»
+        self.assertTrue(any("пропал интернет" in l["text"] for l in job.log))
+        # вариант, на котором мигнула сеть, перепроверен и не записан как «ломает»
+        self.assertEqual(job.result["best"][0]["broke"], 0)

@@ -20,7 +20,7 @@ BAT = r'''@echo off
 cd /d "%~dp0"
 set "BIN=%~dp0bin\"
 set "LISTS=%~dp0lists\"
-start "zapret: %~n0" /min "%BIN%winws.exe" --wf-tcp=80,443,%GameFilterTCP% --wf-udp=443,%GameFilterUDP% ^
+start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp=80,443,%GameFilterTCP% --wf-udp=443,%GameFilterUDP% ^
 --filter-tcp=443 --hostlist="%LISTS%list-general.txt" --dpi-desync=fake --dpi-desync-fake-tls="%BIN%tls.bin" --new ^
 --filter-udp=%GameFilterUDP% --ipset="%LISTS%ipset-all.txt" --dpi-desync-fake-tls=^! --dpi-desync-cutoff=n2
 '''
@@ -31,7 +31,7 @@ def make_zapret(root: Path) -> Path:
     (z / "bin").mkdir(parents=True)
     (z / "lists").mkdir()
     (z / "utils").mkdir()
-    (z / "bin" / "winws.exe").write_bytes(b"old-winws")
+    (z / "bin" / "winws2.exe").write_bytes(b"old-winws")
     (z / "service.bat").write_text('@echo off\nset "LOCAL_VERSION=1.10.4"\n', encoding="utf-8")
     (z / "general.bat").write_text(BAT, encoding="utf-8")
     (z / "general (ALT).bat").write_text(BAT, encoding="utf-8")
@@ -59,6 +59,8 @@ class TempCase(unittest.TestCase):
         self.patches = [mock.patch.object(m, "DATA_DIR", self.data) for m in (split, suspend, updater, app_settings)]
         for p in self.patches:
             p.start()
+        # обе папки — во временной: настоящие C:\Zapret и C:\Zapret2 тесты не видят
+        app_settings.save({"zapret_dir": str(self.z), "zapret2_dir": str(self.tmp / "Zapret2")})
 
     def tearDown(self):
         for p in self.patches:
@@ -93,7 +95,7 @@ class StrategyTests(TempCase):
         self.assertIn(f'--hostlist="{z2}\\lists\\list-general.txt"', args)
 
     def test_unknown_variable(self):
-        (self.z / "bad.bat").write_text('start "x" "%BIN%winws.exe" --x=%FOO%\n', encoding="utf-8")
+        (self.z / "bad.bat").write_text('start "x" "%BIN%winws2.exe" --x=%FOO%\n', encoding="utf-8")
         with self.assertRaises(zapret.StrategyError):
             zapret.build_args(self.z, "bad", zapret.GameFilter())
 
@@ -294,7 +296,7 @@ class UpdaterTests(TempCase):
         job = updater.Job("update")
         with mock.patch.object(updater, "_cached_release", return_value=rel),              mock.patch.object(updater, "download", return_value=self.tmp / "z.zip"),              mock.patch.object(updater, "safe_extract", return_value=self.tmp / "zapret-9.9" / "root"),              mock.patch.object(updater, "plan_files", return_value=([], [])),              mock.patch.object(updater, "install_files", side_effect=OSError("файл занят")),              mock.patch.object(zapret, "service_state", return_value="running"),              mock.patch.object(zapret, "installed_strategy", return_value="general"),              mock.patch.object(zapret, "stop_all"),              mock.patch.object(winutil, "process_running", return_value=False),              mock.patch.object(zapret, "start_service") as start:
             with self.assertRaises(OSError):
-                updater.update_zapret(job, self.z, None)
+                updater.update_pack(job, "zapret", None)
         start.assert_called_once()  # запрет не остался выключенным
 
     def test_versions(self):
@@ -311,7 +313,7 @@ class UpdaterTests(TempCase):
         (rel / "bin").mkdir(parents=True)
         (rel / "lists").mkdir()
         (rel / "utils").mkdir()
-        (rel / "bin" / "winws.exe").write_bytes(b"new-winws")
+        (rel / "bin" / "winws2.exe").write_bytes(b"new-winws")
         (rel / "service.bat").write_text('set "LOCAL_VERSION=1.11.0"\n', encoding="utf-8")
         (rel / "general (NEW).bat").write_text(BAT, encoding="utf-8")
         (rel / "lists" / "ipset-all.txt").write_text(zapret.PLACEHOLDER_IP + "\n", encoding="utf-8")
@@ -322,7 +324,7 @@ class UpdaterTests(TempCase):
 
     def test_plan_preserves_user_files(self):
         copy, keep = updater.plan_files(self.make_release())
-        self.assertIn("bin/winws.exe", copy)
+        self.assertIn("bin/winws2.exe", copy)
         self.assertIn("lists/list-general.txt", copy)
         self.assertEqual(sorted(keep), ["lists/ipset-all.txt", "lists/ipset-all.txt.backup", "utils/check_updates.enabled"])
 
@@ -331,7 +333,7 @@ class UpdaterTests(TempCase):
         copy, _ = updater.plan_files(rel)
         before_user = (self.z / "lists" / "list-general-user.txt").read_bytes()
         updater.install_files(rel, self.z, copy, self.data / "b1.zip")
-        self.assertEqual((self.z / "bin" / "winws.exe").read_bytes(), b"new-winws")
+        self.assertEqual((self.z / "bin" / "winws2.exe").read_bytes(), b"new-winws")
         self.assertEqual(zapret.local_version(self.z), "1.11.0")
         self.assertEqual((self.z / "lists" / "list-general-user.txt").read_bytes(), before_user)
         self.assertEqual(zapret.ipset_mode(self.z), "loaded")
@@ -339,7 +341,7 @@ class UpdaterTests(TempCase):
 
         # ошибка посреди копирования -> всё возвращается
         rel2 = self.make_release()
-        (rel2 / "bin" / "winws.exe").write_bytes(b"newer")
+        (rel2 / "bin" / "winws2.exe").write_bytes(b"newer")
         real_copy = shutil.copy2
 
         def flaky(src, dst, *a, **k):
@@ -349,7 +351,7 @@ class UpdaterTests(TempCase):
 
         with mock.patch.object(updater.shutil, "copy2", flaky), self.assertRaises(OSError):
             updater.install_files(rel2, self.z, copy, self.data / "b2.zip")
-        self.assertEqual((self.z / "bin" / "winws.exe").read_bytes(), b"new-winws")
+        self.assertEqual((self.z / "bin" / "winws2.exe").read_bytes(), b"new-winws")
 
     def test_install_rollback_removes_new_files(self):
         rel = self.make_release()
@@ -363,7 +365,7 @@ class UpdaterTests(TempCase):
         with mock.patch.object(updater.shutil, "copy2", boom), self.assertRaises(OSError):
             updater.install_files(rel, self.z, copy, self.data / "b.zip")
         self.assertFalse((self.z / "general (NEW).bat").exists())
-        self.assertEqual((self.z / "bin" / "winws.exe").read_bytes(), b"old-winws")
+        self.assertEqual((self.z / "bin" / "winws2.exe").read_bytes(), b"old-winws")
 
     def test_safe_extract(self):
         good = self.tmp / "good.zip"
@@ -373,7 +375,7 @@ class UpdaterTests(TempCase):
                 if f.is_file():
                     z.write(f, f"zapret-discord-youtube-1.11.0/{f.relative_to(rel).as_posix()}")
         root = updater.safe_extract(good, self.tmp / "x")
-        self.assertTrue((root / "bin" / "winws.exe").exists())
+        self.assertTrue((root / "bin" / "winws2.exe").exists())
 
         evil = self.tmp / "evil.zip"
         with zipfile.ZipFile(evil, "w") as z:

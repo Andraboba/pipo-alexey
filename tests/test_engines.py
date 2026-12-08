@@ -1,10 +1,11 @@
-"""Второй движок: zapret2 (winws2.exe, сборка kinlay0) рядом с Flowseal."""
+"""Одно ядро zapret2, два набора стратегий: Flowseal (основная папка) и kinlay0 (своя папка)."""
 from __future__ import annotations
 
+import json
 import zipfile
 from unittest import mock
 
-from app import scan, settings, split, switch, updater, zapret
+from app import migrate, scan, settings, updater, zapret
 from tests.test_core import TempCase
 
 # как в сборке kinlay0: блоки опций разделены пустыми строками, пути относительно bin
@@ -14,11 +15,12 @@ set "LISTS=..\lists\"
 set "LUA=..\lua\"
 cd /d "%BIN%"
 
-start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% --wf-udp-out=443,%GameFilterUDP% ^
+start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% --wf-udp-out=443,%GameFilterUDP% %YoutubeWSOptions% ^
 
 --lua-init=@"%LUA%zapret-lib.lua" ^
 --lua-init=@"%LUA%zapret-antidpi.lua" ^
 
+%YoutubeWSProfile% ^
 --name="domain tls" ^
 --filter-tcp=80,443 ^
 --hostlist="%LISTS%list-general.txt" ^
@@ -26,6 +28,8 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% 
 --lua-desync=fake:blob=tls_google:repeats=6 ^
 --lua-desync=multisplit:pos=2
 '''
+
+TAG = zapret.KINLAY_TAG
 
 
 class Zapret2Case(TempCase):
@@ -39,32 +43,52 @@ class Zapret2Case(TempCase):
         (self.z2 / "general (SIMPLE FAKE).bat").write_text(BAT2, encoding="utf-8")
         (self.z2 / "general (ALT14).bat").write_text(BAT2, encoding="utf-8")
         (self.z2 / "lists" / "ipset-all.txt").write_text("192.0.2.0/24\n", encoding="utf-8")
+        blobs = {"tls_google": "tls_clienthello_www_google_com.bin", "tls_4pda": "tls_clienthello_4pda_to.bin",
+                 "stun2": "stun2.bin", "tls_ghost": "tls_clienthello_missing.bin"}  # .bin последнего нет
+        (self.z2 / "lua" / "blobs.lua").write_text(
+            "local blobs = {\n" + "".join(f'\t{k} = "{v}",\n' for k, v in blobs.items()) + "}\n", encoding="utf-8")
+        for k, v in blobs.items():
+            if k != "tls_ghost":
+                (self.z2 / "bin" / v).write_bytes(b"fake")
         settings.save({"zapret_dir": str(self.z), "zapret2_dir": str(self.z2)})
 
 
-class EngineDetectTests(Zapret2Case):
-    def test_engine_by_exe(self):
-        self.assertEqual(zapret.engine_of(self.z).id, "flowseal")
-        self.assertEqual(zapret.engine_of(self.z2).id, "zapret2")
-        self.assertEqual(zapret.winws_exe(self.z2).name, "winws2.exe")
+class StrategyListTests(Zapret2Case):
+    def test_merged_list_flowseal_first(self):
+        self.assertEqual(zapret.list_strategies(self.z),
+                         ["general", "general (ALT)", "general (ALT14)" + TAG, "general (SIMPLE FAKE)" + TAG])
 
-    def test_empty_dir_by_settings(self):
-        empty = self.tmp / "New2"
-        settings.save({"zapret2_dir": str(empty)})
-        self.assertEqual(zapret.engine_of(empty).id, "zapret2")
+    def test_pack_of_strategy(self):
+        self.assertEqual(zapret.strategy_pack(self.z, "general"), self.z)
+        self.assertEqual(zapret.strategy_pack(self.z, "general (ALT14)" + TAG), self.z2)
+        self.assertEqual(zapret.strategy_bat(self.z, "general (ALT14)" + TAG), self.z2 / "general (ALT14).bat")
 
-    def test_active_dir_follows_engine(self):
-        self.assertEqual(settings.zapret_dir(), self.z)
-        settings.save({"engine": "zapret2"})
-        self.assertEqual(settings.zapret_dir(), self.z2)
+    def test_same_folder_means_no_kinlay0(self):
+        settings.save({"zapret2_dir": str(self.z)})
+        self.assertEqual(zapret.list_strategies(self.z), ["general", "general (ALT)"])
+
+    def test_kinlay0_not_installed(self):
+        (self.z2 / "bin" / "winws2.exe").unlink()
+        self.assertEqual(zapret.list_strategies(self.z), ["general", "general (ALT)"])
+
+    def test_legacy_zapret1_hidden(self):
+        (self.z / "bin" / "winws2.exe").rename(self.z / "bin" / "winws.exe")
+        for f in ("general.bat", "general (ALT).bat"):
+            p = self.z / f
+            p.write_text(p.read_text(encoding="utf-8").replace("winws2.exe", "winws.exe"), encoding="utf-8")
+        self.assertTrue(zapret.is_legacy(self.z))
+        self.assertEqual(zapret.list_strategies(self.z), ["general (ALT14)" + TAG, "general (SIMPLE FAKE)" + TAG])
+        st = {p["id"]: p for p in zapret.packs_info(self.z)}
+        self.assertTrue(st["flowseal"]["legacy"])
+        self.assertEqual(st["kinlay0"]["count"], 2)
 
 
-class Zapret2ArgsTests(Zapret2Case):
-    def test_blank_lines_lua_and_absolute_paths(self):
-        args = zapret.build_args(self.z2, "general (SIMPLE FAKE)", zapret.GameFilter("tcp", "1024-65535"))
-        root = str(self.z2) + "\\"
-        self.assertIn(f"--lua-init=@{root}lua\\zapret-lib.lua", args)
-        self.assertIn(f"--hostlist={root}lists\\list-general.txt", args)
+class Kinlay0ArgsTests(Zapret2Case):
+    def test_pack_files_and_shared_lists(self):
+        args = zapret.build_args(self.z, "general (SIMPLE FAKE)" + TAG, zapret.GameFilter("tcp", "1024-65535"))
+        k, z = str(self.z2) + "\\", str(self.z) + "\\"
+        self.assertIn(f"--lua-init=@{k}lua\\zapret-lib.lua", args)  # lua — своего набора
+        self.assertIn(f"--hostlist={z}lists\\list-general.txt", args)  # списки — общие, из основной папки
         self.assertIn('--name="domain tls"', args)  # пробел внутри — кавычки остаются
         self.assertEqual(args[-1], "--lua-desync=multisplit:pos=2")  # пустые строки не обрывают команду
         self.assertIn("--wf-tcp-out=80,443,1024-65535", args)
@@ -72,136 +96,137 @@ class Zapret2ArgsTests(Zapret2Case):
         self.assertFalse([a for a in args if "..\\" in a or "%" in a])
         self.assertEqual(args[0], "--chdir")  # иначе служба из System32 не найдёт фейки blobs.lua
 
-    def test_bin_path_uses_winws2(self):
-        self.assertTrue(zapret.build_bin_path(self.z2, "general (ALT14)", zapret.GameFilter()).startswith(
+    def test_youtube_ws_lua_from_pack(self):
+        zapret.write_youtube_ws(self.z, "ws-disorder")
+        args = zapret.build_args(self.z, "general (ALT14)" + TAG, zapret.GameFilter())
+        self.assertIn(f"--lua-init=@{self.z2}\\lua\\wssize-retry.lua", args)
+        self.assertIn("--name=GooglevideoWS", args)
+
+    def test_bin_path_uses_pack_exe(self):
+        self.assertTrue(zapret.build_bin_path(self.z, "general (ALT14)" + TAG, zapret.GameFilter()).startswith(
             f'"{self.z2 / "bin" / "winws2.exe"}" '))
+        self.assertTrue(zapret.build_bin_path(self.z, "general", zapret.GameFilter()).startswith(
+            f'"{self.z / "bin" / "winws2.exe"}" '))
+
+    def test_untagged_name_of_kinlay0_refused(self):
+        with self.assertRaises(zapret.StrategyError):
+            zapret.build_args(self.z, "general (ALT14)", zapret.GameFilter())
 
 
-class SwitchTests(Zapret2Case):
-    def run_switch(self, engine, state="running", strategy="general"):
-        calls = {}
-        with mock.patch.object(zapret, "service_state", return_value=state), \
+def release_zip(path, files: dict[str, str]):
+    with zipfile.ZipFile(path, "w") as z:
+        for name, text in files.items():
+            z.writestr(name, text)
+    return path
+
+
+class PackUpdateTests(Zapret2Case):
+    def run_update(self, pack, zp, version, state=None, strategy=None):
+        rel = {"version": version, "assets": [{"name": zp.name, "url": "u", "sha256": None}]}
+        with mock.patch.object(updater, "_cached_release", return_value=rel), \
+             mock.patch.object(updater, "download", return_value=zp), \
+             mock.patch.object(zapret, "service_state", return_value=state), \
              mock.patch.object(zapret, "installed_strategy", return_value=strategy), \
+             mock.patch.object(zapret, "winws_running", return_value=False), \
              mock.patch.object(zapret, "stop_all") as stop, \
-             mock.patch.object(zapret, "install_service") as install:
-            res = switch.switch(engine, lambda *a, **k: None)
-        calls["stop"], calls["install"] = stop, install
-        return res, calls
+             mock.patch.object(zapret, "reconfigure_service") as reconf:
+            updater.update_pack(updater.Job(pack), pack, None)
+        return stop, reconf
 
-    def test_switch_to_zapret2_and_back(self):
-        (self.z / "lists" / "ipset-apex.txt").write_text("198.51.100.0/24\n", encoding="utf-8")
-        res, c = self.run_switch("zapret2")
-        c["stop"].assert_called_once_with(stop_driver=True)
-        self.assertEqual(settings.engine(), "zapret2")
-        # стратегии «general» у zapret2 нет — первая по порядку service.bat
-        c["install"].assert_called_once_with(self.z2, "general (ALT14)", start=True)
-        self.assertTrue(res["started"])
-        # игровой фильтр и ручные подсети игр переехали, сплит наложен на списки zapret2
-        self.assertEqual(zapret.read_game_filter(self.z2).mode, "all")
-        self.assertTrue((self.z2 / "lists" / "ipset-apex.txt").is_file())
-        self.assertTrue((self.z2 / "lists" / "list-general-user.txt").is_file())
-
-        res, c = self.run_switch("flowseal", state="stopped", strategy="general (ALT14)")
-        self.assertEqual(settings.engine(), "flowseal")
-        c["install"].assert_called_once_with(self.z, "general", start=False)  # своя прежняя стратегия
-
-    def test_switch_without_service_does_not_install(self):
-        res, c = self.run_switch("zapret2", state=None, strategy=None)
-        c["install"].assert_not_called()
-        self.assertEqual(settings.engine(), "zapret2")
-
-    def test_switch_keeps_ipset_mode_and_base(self):
-        split.apply(self.z)
-        split.set_ipset_mode(self.z, "any")
-        base = split.read_list(split.base_file())
-        self.run_switch("zapret2")
-        self.assertEqual(zapret.ipset_mode(self.z2), "any")
-        # ipset-all из релиза zapret2 — не «обновление списка», базу не подменяет
-        self.assertEqual(split.read_list(split.base_file()), base)
-
-    def test_not_installed_refused(self):
-        (self.z2 / "bin" / "winws2.exe").unlink()
-        with self.assertRaises(switch.SwitchError):
-            self.run_switch("zapret2")
-        self.assertEqual(settings.engine(), "flowseal")
-
-    def test_settings_cannot_switch_engine(self):
-        from app import api
-        api.settings_put({"engine": "zapret2", "strategies": {"x": 1}})
-        self.assertEqual(settings.engine(), "flowseal")
-
-
-class Zapret2UpdateTests(Zapret2Case):
     def test_safe_extract_wants_winws2(self):
-        zp = self.tmp / "r.zip"
-        with zipfile.ZipFile(zp, "w") as z:
-            z.writestr("service.bat", "x")
-            z.writestr("bin/winws2.exe", "x")
+        zp = release_zip(self.tmp / "r.zip", {"service.bat": "x", "bin/winws2.exe": "x"})
         self.assertTrue((updater.safe_extract(zp, self.tmp / "x", "winws2.exe") / "bin" / "winws2.exe").is_file())
         with self.assertRaises(updater.UpdateError):
             updater.safe_extract(zp, self.tmp / "y", "winws.exe")
 
-    def test_fresh_install_of_inactive_engine_does_not_touch_service(self):
+    def test_fresh_kinlay0_install_joins_list(self):
         target = self.tmp / "Fresh2"
         settings.save({"zapret2_dir": str(target)})
-        zp = self.tmp / "z2.zip"
-        with zipfile.ZipFile(zp, "w") as z:
-            z.writestr("service.bat", 'set "LOCAL_VERSION=1.1.5"')
-            z.writestr("bin/winws2.exe", "x")
-            z.writestr("lists/ipset-all.txt", "192.0.2.0/24\n")  # «пользовательский», но при первой установке нужен
-            z.writestr("general (SIMPLE FAKE).bat", BAT2)
-        rel = {"version": "1.1.5", "assets": [{"name": "z2.zip", "url": "u", "sha256": None}]}
-        with mock.patch.object(updater, "_cached_release", return_value=rel), \
-             mock.patch.object(updater, "download", return_value=zp), \
-             mock.patch.object(zapret, "stop_all") as stop:
-            updater.update_zapret(updater.Job("zapret2"), target, None, "zapret2")
-        stop.assert_not_called()  # работает Flowseal — его не трогаем
+        zp = release_zip(self.tmp / "k.zip", {
+            "service.bat": 'set "LOCAL_VERSION=1.2.0"', "bin/winws2.exe": "x",
+            "lists/ipset-all.txt": "192.0.2.0/24\n", "general (EXP).bat": BAT2})
+        stop, _ = self.run_update("kinlay0", zp, "1.2.0")
+        stop.assert_called_once_with(stop_driver=True)  # WinDivert один на всех — на время установки выгружаем
         self.assertTrue((target / "bin" / "winws2.exe").is_file())
-        self.assertTrue((target / "lists" / "ipset-all.txt").is_file())
-        self.assertEqual(zapret.list_strategies(target), ["general (SIMPLE FAKE)"])
+        self.assertIn("general (EXP)" + TAG, zapret.list_strategies(self.z))
+
+    def test_kinlay0_into_main_folder_refused(self):
+        settings.save({"zapret2_dir": str(self.z)})
+        zp = release_zip(self.tmp / "k.zip", {"service.bat": "x", "bin/winws2.exe": "x"})
+        with self.assertRaises(updater.UpdateError):
+            self.run_update("kinlay0", zp, "1.2.0")
+
+    def test_flowseal_zapret1_to_2(self):
+        # в основной папке zapret 1: winws.exe и .bat под него, один из них свой (в релизе его нет)
+        (self.z / "bin" / "winws2.exe").rename(self.z / "bin" / "winws.exe")
+        old = (self.z / "general.bat").read_text(encoding="utf-8").replace("winws2.exe", "winws.exe")
+        for f in ("general.bat", "general (ALT).bat", "general (MY OLD).bat"):
+            (self.z / f).write_text(old, encoding="utf-8")
+        new = old.replace("winws.exe", "winws2.exe")
+        zp = release_zip(self.tmp / "f.zip", {
+            "service.bat": 'set "LOCAL_VERSION=2.0.0"', "bin/winws2.exe": "x", "general.bat": new,
+            "general (SIMPLE FAKE).bat": new})
+        _, reconf = self.run_update("zapret", zp, "2.0.0", state="running", strategy="general")
+        self.assertFalse((self.z / "bin" / "winws.exe").exists())
+        self.assertFalse((self.z / "general (ALT).bat").exists())  # стратегии zapret 1 убраны
+        self.assertFalse((self.z / "general (MY OLD).bat").exists())
+        self.assertFalse(zapret.is_legacy(self.z))
+        self.assertEqual(zapret.list_strategies(self.z)[:2], ["general", "general (SIMPLE FAKE)"])
+        reconf.assert_called_once_with(self.z)  # служба — на winws2.exe с той же стратегией
+        backups = list((self.data / "backups").glob("zapret-*.zip"))
+        with zipfile.ZipFile(backups[0]) as bz:
+            self.assertIn("bin/winws.exe", bz.namelist())
+            self.assertIn("general (MY OLD).bat", bz.namelist())
+
+
+class MigrateTests(Zapret2Case):
+    def write_legacy(self, engine):
+        f = settings.settings_file()
+        data = json.loads(f.read_text(encoding="utf-8"))
+        f.write_text(json.dumps(data | {"engine": engine, "strategies": {"zapret2": "general (ALT14)"}}), encoding="utf-8")
+
+    def test_zapret2_user_moves_to_common_list(self):
+        self.write_legacy("zapret2")
+        (self.z2 / "utils" / "game_filter.enabled").write_text("mode=udp\ntcp=1024-65535\nudp=40000-41000\n", encoding="utf-8")
+        (self.z2 / "lists" / "list-general-user.txt").write_text("from-zapret2.example\n", encoding="utf-8")
+        with mock.patch.object(zapret, "service_state", return_value="running"), \
+             mock.patch.object(zapret, "installed_strategy", return_value="general (ALT14)"), \
+             mock.patch.object(zapret, "stop_all"), \
+             mock.patch.object(zapret, "install_service") as install:
+            self.assertTrue(migrate.run(lambda *a, **k: None))
+        install.assert_called_once_with(self.z, "general (ALT14)" + TAG, start=True)
+        self.assertEqual(zapret.read_game_filter(self.z).udp, "40000-41000")
+        self.assertIn("from-zapret2.example", self.lines("list-general-user.txt"))
+        self.assertIsNone(settings.legacy_engine())
+        self.assertFalse(migrate.run(lambda *a, **k: None))  # второй раз — нечего
+
+    def test_flowseal_user_untouched(self):
+        self.write_legacy("flowseal")
+        before = (self.z / "utils" / "game_filter.enabled").read_bytes()
+        with mock.patch.object(zapret, "install_service") as install:
+            self.assertTrue(migrate.run(lambda *a, **k: None))
+        install.assert_not_called()
+        self.assertEqual((self.z / "utils" / "game_filter.enabled").read_bytes(), before)
+        self.assertIsNone(settings.legacy_engine())
 
 
 class ScanLastTests(Zapret2Case):
-    def test_last_result_per_engine(self):
-        scan.save_last({"engine": "zapret2", "best": "general (ALT14)"})
-        scan.save_last({"engine": "flowseal", "best": "general"})
-        self.assertEqual(scan.load_last("zapret2")["best"], "general (ALT14)")
-        self.assertEqual(scan.load_last("flowseal")["best"], "general")
+    def test_last_result(self):
+        scan.save_last({"best": "general (ALT14)" + TAG})
+        self.assertEqual(scan.load_last()["best"], "general (ALT14)" + TAG)
 
 
-class SwitchRollbackTests(Zapret2Case):
-    def test_failed_install_returns_old_engine(self):
-        with mock.patch.object(zapret, "service_state", return_value="running"), \
-             mock.patch.object(zapret, "installed_strategy", return_value="general"), \
-             mock.patch.object(zapret, "stop_all"), \
-             mock.patch.object(zapret, "install_service", side_effect=[zapret.ServiceError("sc create: отказано"), None]) as inst:
-            with self.assertRaises(switch.SwitchError):
-                switch.switch("zapret2", lambda *a, **k: None)
-        self.assertEqual(settings.engine(), "flowseal")
-        inst.assert_called_with(self.z, "general", start=True)  # прежняя служба вернулась и запущена
-
-    def test_no_strategies_refused_before_stopping(self):
-        for f in self.z2.glob("*.bat"):
-            if f.name != "service.bat":
-                f.unlink()
-        with mock.patch.object(zapret, "service_state", return_value="running"), \
-             mock.patch.object(zapret, "installed_strategy", return_value="general"), \
-             mock.patch.object(zapret, "stop_all") as stop:
-            with self.assertRaises(switch.SwitchError):
-                switch.switch("zapret2", lambda *a, **k: None)
-        stop.assert_not_called()  # запрет даже не останавливали
-
-
-class Zapret2ApiTests(Zapret2Case):
-    def test_evolve_save_refused_for_flowseal(self):
-        from fastapi import HTTPException
-        from app import api
-        with self.assertRaises(HTTPException) as e, mock.patch.object(api.winutil, "is_admin", return_value=True):
-            api.evolve_save("x")
-        self.assertEqual(e.exception.status_code, 409)
-
-    def test_same_folder_for_both_engines_refused(self):
+class ApiTests(Zapret2Case):
+    def test_same_folder_for_both_packs_refused(self):
         from fastapi import HTTPException
         from app import api
         with self.assertRaises(HTTPException):
             api.settings_put({"zapret2_dir": str(self.z)})
+
+    def test_status_lists_packs(self):
+        with mock.patch.object(zapret, "service_state", return_value=None), \
+             mock.patch.object(zapret, "winws_running", return_value=False):
+            st = zapret.status(self.z)
+        self.assertTrue(st["exists"])
+        self.assertEqual([p["id"] for p in st["packs"]], ["flowseal", "kinlay0"])
+        self.assertEqual(st["packs"][1]["version"], "1.1.5")

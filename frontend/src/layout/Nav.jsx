@@ -3,7 +3,7 @@ import { IconNavCollapse, IconNavExpand } from "../ui/icons.jsx";
 
 export default function Nav({ tabs, active, collapsed, onToggle }) {
   const { updates } = useStore();
-  const hasUpdate = updates?.zapret?.newer || updates?.tg?.newer;
+  const hasUpdate = updates?.zapret?.newer || (updates?.kinlay0?.installed && updates?.kinlay0?.newer) || updates?.tg?.newer;
   return (
     <nav className={"nav" + (collapsed ? " collapsed" : "")}>
       {tabs.map((t) => (

@@ -25,7 +25,7 @@ function LampPill({ label, view, to, kind, open, onMenu, onClose }) {
 
 export default function TopBar() {
   const { status, updates } = useStore();
-  const hasUpdate = updates?.zapret?.newer || updates?.tg?.newer;
+  const hasUpdate = updates?.zapret?.newer || (updates?.kinlay0?.installed && updates?.kinlay0?.newer) || updates?.tg?.newer;
   const [menu, setMenu] = useState(null);
   const close = useCallback(() => setMenu(null), []);
   const onMenu = (kind, anchor) => setMenu((m) => (m?.kind === kind ? null : { kind, anchor }));

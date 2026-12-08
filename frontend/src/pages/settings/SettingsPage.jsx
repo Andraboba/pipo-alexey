@@ -27,12 +27,12 @@ export default function SettingsPage() {
         <div className="field">
           <label htmlFor="s-zdir">Папка запрета (Flowseal)</label>
           <input id="s-zdir" className="mono" spellCheck={false} value={zdir} onChange={(e) => setZdir(e.target.value)} />
-          <p className="hint">Здесь должны лежать <code>service.bat</code>, <code>bin\winws.exe</code> и <code>lists\</code></p>
+          <p className="hint">Основной набор: <code>service.bat</code>, <code>bin\winws2.exe</code> и <code>lists\</code>. Списки, игровой фильтр и сплит отсюда работают для всех стратегий</p>
         </div>
         <div className="field">
-          <label htmlFor="s-z2dir">Папка zapret2</label>
+          <label htmlFor="s-z2dir">Папка стратегий kinlay0</label>
           <input id="s-z2dir" className="mono" spellCheck={false} value={z2dir} onChange={(e) => setZ2dir(e.target.value)} />
-          <p className="hint">Второй движок: сборка kinlay0 с <code>bin\winws2.exe</code>, <code>lua\</code> и <code>lists\</code>. Если её ещё нет — установите во вкладке «Обновления», папка создастся сама</p>
+          <p className="hint">Дополнительный набор стратегий на том же ядре zapret2 — со своими <code>bin\winws2.exe</code> и <code>lua\</code>, поэтому в отдельной папке. Если его ещё нет — установите во вкладке «Обновления», папка создастся сама</p>
         </div>
         <div className="field">
           <label htmlFor="s-tg">Путь к TgWsProxy.exe</label>

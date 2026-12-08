@@ -21,7 +21,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import (__version__, dnscheck, evolve, hostsmod, jobs, presets, scan, settings, split, switch, tgproxy, updater,
+from . import (__version__, dnscheck, evolve, hostsmod, jobs, presets, scan, settings, split, tgproxy, updater,
                winutil, zapret)
 
 # PIPO_TOKEN — только для разработки фронта (vite dev); в обычном запуске токен случайный
@@ -53,8 +53,9 @@ async def guard(request: Request, call_next):
 
 
 JOB_NAMES = {
-    "scan": "подбор стратегии", "evolve": "эволюция стратегий", "zapret": "обновление zapret", "zapret2": "обновление zapret2", "tg": "обновление TG WS Proxy",
+    "scan": "подбор стратегии", "evolve": "эволюция стратегий", "zapret": "обновление zapret", "kinlay0": "обновление стратегий kinlay0", "tg": "обновление TG WS Proxy",
     "ipset": "обновление IPSet", "asn": "обновление подсетей по ASN", "recover": "возврат запрета после прошлого запуска",
+    "migrate": "перенос настроек на общий список стратегий",
 }
 
 
@@ -84,7 +85,7 @@ def fail(e: Exception, code: int = 400):
 
 
 ERRORS = (zapret.ServiceError, zapret.StrategyError, split.SplitError, updater.UpdateError, jobs.Busy, scan.ScanError,
-          switch.SwitchError, evolve.EvolveError, OSError)
+          evolve.EvolveError, OSError)
 
 
 # ---------- страница ----------
@@ -130,22 +131,9 @@ def zapret_install(strategy: str = Body(..., embed=True), start: bool = Body(Fal
     need_admin()
     try:
         zapret.install_service(zdir(), strategy, start=start)
-        switch.remember_strategy(settings.engine(), strategy)
     except ERRORS as e:
         fail(e)
     return zapret.status(zdir())
-
-
-@app.put("/api/zapret/engine")
-def zapret_engine(engine: str = Body(..., embed=True)):
-    """Flowseal ⇄ zapret2. Работает только один: служба одна, драйвер WinDivert один."""
-    need_admin()
-    log: list[dict] = []
-    try:
-        res = switch.switch(engine, lambda text, level="info": log.append({"text": text, "level": level}))
-    except ERRORS as e:
-        fail(e)
-    return res | {"log": log, "status": zapret.status(zdir())}
 
 
 @app.post("/api/zapret/{action}")
@@ -388,10 +376,8 @@ def update_run(target: str, confirm: bool = Body(False, embed=True), version: st
         raise HTTPException(400, "обновление ставится только после подтверждения")
     z = zdir()
     try:
-        if target in ("zapret", "zapret2"):
-            engine = "flowseal" if target == "zapret" else "zapret2"
-            ez = settings.engine_dir(engine)
-            job = jobs.start(target, lambda j: updater.update_zapret(j, ez, version, engine))
+        if target in updater.PACKS:
+            job = jobs.start(target, lambda j: updater.update_pack(j, target, version))
         elif target == "tg":
             job = jobs.start("tg", lambda j: updater.update_tg(j, version))
         elif target == "ipset":
@@ -473,7 +459,7 @@ def hosts_check(domain: str):
 def scan_targets():
     z = zdir()
     return {"targets": scan.available_targets(z), "strategies": zapret.list_strategies(z),
-            "current": zapret.installed_strategy(), "last": scan.load_last(zapret.engine_of(z).id)}
+            "current": zapret.installed_strategy(), "last": scan.load_last()}
 
 
 @app.post("/api/scan")
@@ -508,21 +494,19 @@ def _scan_targets(z: Path, target_ids: list[str], custom: str, dpi: bool) -> lis
 def evolve_get():
     z = zdir()
     st = evolve.load_state()
-    return {"engine": zapret.engine_of(z).id, "targets": scan.available_targets(z), "last": evolve.load_last(),
+    return {"kinlay0": evolve.kinlay0_ready(z), "targets": scan.available_targets(z), "last": evolve.load_last(),
             "can_resume": bool(st and st.get("targets")), "current": zapret.installed_strategy(),
             "imports": evolve.load_imports()}
 
 
 @app.post("/api/evolve/import")
 def evolve_import(code: str = Body(..., embed=True), save: bool = Body(False, embed=True)):
-    """Код от друга: save=False — в стартовое поколение эволюции, save=True — сразу стратегией в папку zapret2."""
+    """Код от друга: save=False — в стартовое поколение эволюции, save=True — сразу стратегией в набор kinlay0."""
     need_admin()
     z = zdir()
     try:
         if not save:
             return {"imported": evolve.add_import(code), "imports": evolve.load_imports()}
-        if zapret.engine_of(z).id != "zapret2":
-            raise HTTPException(409, "код — стратегия zapret2, а сейчас включён другой движок")
         sh = evolve.parse_code(code)
         name = evolve.save_bat(z, sh.steps)
         return {"strategy": name, "added": _route_through_zapret(z, sh.domains), "status": zapret.status(z)}
@@ -562,8 +546,6 @@ def evolve_save(key: str = Body(..., embed=True)):
     поэтому их домены добавляются в сплит «через запрет» (если пользователь не решил о них иначе)."""
     need_admin()
     z = zdir()
-    if zapret.engine_of(z).id != "zapret2":
-        raise HTTPException(409, "найденные стратегии — для zapret2, а сейчас включён другой движок")
     st = evolve.load_state()
     found = (st or {}).get("pool", {}).get(key)
     if not found:
@@ -641,12 +623,9 @@ def ui_put(patch: dict = Body(...)):
 
 @app.put("/api/settings")
 def settings_put(patch: dict = Body(...)):
-    # движок меняется только через /api/zapret/engine: там служба и списки переносятся как надо
-    patch = {k: v for k, v in patch.items() if k not in ("engine", "strategies") and not k.startswith("ui_")}
+    patch = {k: v for k, v in patch.items() if not k.startswith("ui_")}
     if "zapret2_dir" in patch and not (isinstance(patch["zapret2_dir"], str) and patch["zapret2_dir"].strip()):
-        raise HTTPException(400, "укажите папку zapret2")
-    if "zapret2_dir" in patch and settings.engine() == "zapret2" and not (Path(patch["zapret2_dir"]) / "bin" / "winws2.exe").is_file():
-        raise HTTPException(400, "zapret2 сейчас включён, а в этой папке нет bin\\winws2.exe")
+        raise HTTPException(400, "укажите папку набора kinlay0")
     if "zapret_dir" in patch and not (isinstance(patch["zapret_dir"], str) and patch["zapret_dir"].strip()):
         raise HTTPException(400, "укажите папку запрета")
     if "tg_exe" in patch and patch["tg_exe"] is not None and not isinstance(patch["tg_exe"], str):
@@ -657,5 +636,5 @@ def settings_put(patch: dict = Body(...)):
         raise HTTPException(400, "файл TG WS Proxy не найден")
     dirs = {k: patch.get(k) or settings.load()[k] for k in ("zapret_dir", "zapret2_dir")}
     if Path(dirs["zapret_dir"]).resolve() == Path(dirs["zapret2_dir"]).resolve():
-        raise HTTPException(400, "у Flowseal и zapret2 должны быть разные папки")
+        raise HTTPException(400, "у Flowseal и kinlay0 должны быть разные папки: у наборов свои winws2.exe и lua")
     return settings.save(patch)

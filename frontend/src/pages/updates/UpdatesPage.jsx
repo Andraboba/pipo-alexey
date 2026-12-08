@@ -35,9 +35,10 @@ export default function UpdatesPage() {
         </p>
       )}
       <div className="grid2">
-        <UpdateCard title="Запрет" repo="Flowseal/zapret-discord-youtube" d={updates?.zapret} action="Обновить запрет" disabled={busy} onRun={() => run("zapret")} />
-        <UpdateCard title="zapret2" repo={updates?.zapret2?.repo || "zapret2"} d={updates?.zapret2} engine
-          action={updates?.zapret2 && !updates.zapret2.installed ? "Установить zapret2" : "Обновить zapret2"} disabled={busy} onRun={() => run("zapret2")} />
+        <UpdateCard title="Запрет · Flowseal" repo="Flowseal/zapret-discord-youtube" d={updates?.zapret}
+          action={updates?.zapret?.legacy ? "Перейти на zapret2" : "Обновить запрет"} disabled={busy} onRun={() => run("zapret")} />
+        <UpdateCard title="Стратегии kinlay0" repo={updates?.kinlay0?.repo || "kinlay0"} d={updates?.kinlay0} pack
+          action={updates?.kinlay0 && !updates.kinlay0.installed ? "Установить kinlay0" : "Обновить kinlay0"} disabled={busy} onRun={() => run("kinlay0")} />
         <UpdateCard title="TG WS Proxy" repo="Flowseal/tg-ws-proxy" d={updates?.tg} tg action="Обновить TG WS Proxy" disabled={busy} onRun={() => run("tg")} />
       </div>
       <div className="card">

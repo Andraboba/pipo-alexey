@@ -184,7 +184,8 @@ impl App {
     }
 
     fn push_toast(&mut self, text: String, error: bool) {
-        let ms = if error { 7000 } else { 3500 };
+        // длинную ошибку (например, вывод winws) нужно успеть прочитать
+        let ms = if error { (7000 + 60 * text.chars().count() as u64).min(30_000) } else { 3500 };
         self.toasts.push(Toast { text, error, until: Instant::now() + Duration::from_millis(ms) });
         if self.toasts.len() > 4 {
             self.toasts.remove(0);

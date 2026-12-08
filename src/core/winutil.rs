@@ -186,6 +186,64 @@ pub fn run_utf8(args: &[&str], timeout: Duration) -> Res<Output> {
     Ok(run_raw(args, timeout, true)?)
 }
 
+
+/// Командная строка службы («"C:\x\winws.exe" --a --b») → exe и хвост аргументов как есть.
+pub fn split_cmdline(cmd: &str) -> (String, String) {
+    let cmd = cmd.trim();
+    if let Some(rest) = cmd.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return (rest[..end].to_owned(), rest[end + 1..].trim().to_owned());
+        }
+    }
+    match cmd.split_once(' ') {
+        Some((exe, args)) => (exe.to_owned(), args.trim().to_owned()),
+        None => (cmd.to_owned(), String::new()),
+    }
+}
+
+/// Запустить программу с той же командной строкой, что у службы, и подождать `wait`.
+/// Some — процесс сам завершился (код и вывод), None — работал всё это время (его убили).
+pub fn probe(cmdline: &str, wait: Duration) -> Res<Option<Output>> {
+    let (exe, args) = split_cmdline(cmdline);
+    let name = Path::new(&exe).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| exe.clone());
+    let mut cmd = Command::new(&exe);
+    if let Some(dir) = Path::new(&exe).parent() {
+        // как у службы списки ищутся относительно exe — запускаем из его папки
+        cmd.current_dir(dir);
+    }
+    let child = cmd
+        .raw_arg(&args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| Error(format!("не удалось запустить {name}: {e}")))?;
+    let pid = child.id();
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("probe-wait".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let _ = tx.send(child.wait_with_output());
+        })
+        .map_err(|e| {
+            terminate_pid(pid);
+            Error(format!("не удалось дождаться {name}: {e}"))
+        })?;
+    match rx.recv_timeout(wait) {
+        Ok(Ok(out)) => {
+            let dec = |b: &[u8]| universal_newlines(decode_oem(b));
+            Ok(Some(Output { code: out.status.code().unwrap_or(-1), stdout: dec(&out.stdout), stderr: dec(&out.stderr) }))
+        }
+        Ok(Err(e)) => Err(Error(format!("{name}: {e}"))),
+        Err(_) => {
+            terminate_pid(pid);
+            let _ = rx.recv_timeout(Duration::from_secs(2));
+            Ok(None)
+        }
+    }
+}
 /// curl.exe из System32 (как scan.CURL в Python).
 pub fn curl_path() -> PathBuf {
     let root = std::env::var_os("SystemRoot").filter(|v| !v.is_empty()).unwrap_or_else(|| r"C:\Windows".into());
@@ -574,5 +632,32 @@ mod tests {
     #[test]
     fn win_error_has_no_suffix() {
         assert!(!win_error(5).contains("os error"));
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn split_service_cmdline() {
+        assert_eq!(
+            split_cmdline(r#""C:\Zapret\bin\winws.exe" --wf-tcp=80,443 --hostlist="C:\Zapret\lists\a b.txt""#),
+            (r"C:\Zapret\bin\winws.exe".to_owned(), r#"--wf-tcp=80,443 --hostlist="C:\Zapret\lists\a b.txt""#.to_owned())
+        );
+        assert_eq!(split_cmdline("winws.exe --x"), ("winws.exe".to_owned(), "--x".to_owned()));
+    }
+
+    #[test]
+    fn probe_reports_exit_and_output() {
+        let out = probe(r#""C:\Windows\System32\cmd.exe" /c echo lua-error 1>&2 & exit 3"#, Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(out.code, 3);
+        assert!(out.stderr.contains("lua-error"), "{:?}", out.stderr);
+    }
+
+    #[test]
+    fn probe_kills_long_running() {
+        let r = probe(r#""C:\Windows\System32\ping.exe" -n 30 127.0.0.1"#, Duration::from_millis(800)).unwrap();
+        assert!(r.is_none());
     }
 }

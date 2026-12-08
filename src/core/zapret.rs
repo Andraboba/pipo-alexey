@@ -662,8 +662,8 @@ fn tcp_timestamps_enable() -> Res<()> {
     Ok(())
 }
 
-/// Some(true) — AUTO_START, None — службы нет.
-pub fn autostart_enabled() -> Option<bool> {
+/// Тип запуска и командная строка службы; None — службы нет.
+fn service_config() -> Option<(u32, String)> {
     let s = open_service(SERVICE, SERVICE_QUERY_CONFIG).ok()?;
     let mut need = 0u32;
     unsafe {
@@ -678,7 +678,19 @@ pub fn autostart_enabled() -> Option<bool> {
     if unsafe { QueryServiceConfigW(s.0, cfg, (buf.len() * 8) as u32, &mut need) } == 0 {
         return None;
     }
-    Some(unsafe { (*cfg).dwStartType } == SERVICE_AUTO_START)
+    let (start, bin) = unsafe { ((*cfg).dwStartType, (*cfg).lpBinaryPathName) };
+    let bin = if bin.is_null() {
+        String::new()
+    } else {
+        let n = (0..).take_while(|&i| unsafe { *bin.add(i) } != 0).count();
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(bin, n) })
+    };
+    Some((start, bin))
+}
+
+/// Some(true) — AUTO_START, None — службы нет.
+pub fn autostart_enabled() -> Option<bool> {
+    service_config().map(|(start, _)| start == SERVICE_AUTO_START)
 }
 
 fn start_type(auto: bool) -> u32 {
@@ -796,9 +808,44 @@ pub fn start_service() -> Res<()> {
     }
     drop(s);
     if !wait_state("running", Duration::from_secs(10)) {
-        bail!("служба не запустилась — посмотрите «Диагностику» в service.bat");
+        bail!("служба не запустилась. {}", why_not_started());
     }
     Ok(())
+}
+
+/// Почему служба не перешла в «running»: код выхода из SCM, а главное — что пишет сам winws,
+/// если запустить его с той же командной строкой. Текст для пользователя, а не для service.bat.
+fn why_not_started() -> String {
+    let mut parts = Vec::new();
+    if let Ok(s) = open_service(SERVICE, SERVICE_QUERY_STATUS) {
+        let mut st: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+        if unsafe { QueryServiceStatus(s.0, &mut st) } != 0 && st.dwWin32ExitCode != 0 && st.dwWin32ExitCode != 1066 {
+            parts.push(format!("Windows: {}", winutil::win_error(st.dwWin32ExitCode)));
+        }
+    }
+    stop_service(SERVICE);
+    wait_state("stopped", Duration::from_secs(5));
+    let Some((_, cmdline)) = service_config() else { return "Служба пропала из системы.".into() };
+    match winutil::probe(&cmdline, Duration::from_secs(4)) {
+        Ok(Some(out)) => {
+            let tail = probe_tail(&out.stderr, &out.stdout);
+            if tail.is_empty() {
+                parts.push(format!("winws сразу завершился с кодом {} и ничего не написал.", out.code));
+            } else {
+                parts.push(format!("winws завершился с кодом {}:\n{tail}", out.code));
+            }
+        }
+        Ok(None) => parts.push("Сам winws с этими параметрами работает — служба просто не успела ответить. Нажмите «Запустить» ещё раз.".into()),
+        Err(e) => parts.push(e.to_string()),
+    }
+    parts.join("\n")
+}
+
+/// Последние осмысленные строки вывода winws (ошибки обычно в конце).
+fn probe_tail(stderr: &str, stdout: &str) -> String {
+    let lines: Vec<&str> = stderr.lines().chain(stdout.lines()).map(str::trim).filter(|l| !l.is_empty()).collect();
+    let from = lines.len().saturating_sub(6);
+    lines[from..].join("\n")
 }
 
 /// Попросить службу остановиться; ошибки не важны (как `sc stop` в Python).

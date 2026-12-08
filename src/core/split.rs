@@ -1,19 +1,38 @@
 //! Сплит: что идёт через запрет, а что напрямую (управление списками в lists\), GeoIP, ASN,
-//! игровые профили, сборка ipset-all.txt.
-//! КОНТРАКТ: сигнатуры ниже общие; реализация переносится из app/split.py. data\split.json —
-//! тот же формат, что у Python-версии (файлы пользователей должны читаться).
+//! игровые профили, сборка ipset-all.txt. Перенесено из app/split.py; data\split.json — тот же
+//! формат, что у Python-версии (файлы пользователей читаются).
+//!
+//! Запрет не прокси: он «ломает» DPI только для трафика, попавшего под его списки. Поэтому сплит —
+//! это управление списками:
+//!
+//!     домен   + «через запрет» -> lists\list-general-user.txt
+//!     домен   + «напрямую»     -> lists\list-exclude-user.txt
+//!     IP/CIDR + «через запрет» -> добавляется в lists\ipset-all.txt
+//!     IP/CIDR + «напрямую»     -> lists\ipset-exclude-user.txt (исключение сильнее включения)
+//!
+//! Игровые профили — наборы подсетей в lists\ipset-<slug>.txt. ipset-all.txt собирается как
+//! «базовый список» (data\ipset-base.txt) + всё, что пользователь направил через запрет.
+//!
 //! Адресная арифметика (CIDR, collapse, subtract, summarize) — своя, на u32/u128 интервалах.
-#![allow(unused)]
+//! Все операции с файлами данных — во внутренних функциях с папкой данных параметром (`d`),
+//! чтобы тесты не зависели от общей data_dir().
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::Res;
+use super::settings::{self, read_text, write_text_atomic};
+use super::zapret::{self, PLACEHOLDER_DOMAIN, PLACEHOLDER_IP};
+use super::{net, presets, Error, Res};
+use crate::bail;
 
 pub const ROUTES_RULE: [&str; 2] = ["direct", "zapret"];
 pub const ROUTES_PROFILE: [&str; 3] = ["off", "direct", "zapret"];
+const HEADER: &str = "# Managed by Pipo Alexey. Edit rules in the UI, manual edits will be overwritten.\n";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Rule {
@@ -73,68 +92,991 @@ fn off() -> String {
 
 /// 10 шестнадцатеричных знаков, как uuid4().hex[:10].
 pub fn new_id() -> String {
-    todo!()
+    let x = super::Rng::new().next_u64();
+    format!("{:010x}", x >> 24)
 }
 
-/// ("domain" | "ip", нормализованное значение). Принимает и ссылки целиком. Ошибка — текст для человека.
-pub fn normalize(raw: &str) -> Res<(String, String)> {
-    todo!()
+fn new_rule(value: String, kind: &str, route: &str, note: &str) -> Rule {
+    Rule { value, kind: kind.into(), route: route.into(), note: note.into(), enabled: true, id: new_id() }
+}
+
+fn new_profile(name: String, slug: String) -> Profile {
+    Profile {
+        name,
+        slug,
+        route: off(),
+        note: String::new(),
+        created_by_app: false,
+        domains: Vec::new(),
+        asns: Vec::new(),
+        preset: None,
+        id: new_id(),
+    }
+}
+
+/// Сплит держит один замок на чтение-изменение-запись split.json и списков.
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn locked() -> std::sync::MutexGuard<'static, ()> {
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn d() -> PathBuf {
+    settings::data_dir()
+}
+
+/// Загрузка для сплита: url → текст.
+pub(crate) type Fetch<'a> = &'a dyn Fn(&str) -> Res<String>;
+
+fn geo_fetch(url: &str) -> Res<String> {
+    net::http_get_text(url, Duration::from_secs(20))
+}
+
+fn asn_fetch(url: &str) -> Res<String> {
+    net::http_get_text(url, Duration::from_secs(30))
+}
+
+// ---------- адреса ----------
+
+/// Подсеть: адрес (уже с обнулёнными битами хоста) и длина префикса.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Net {
+    v6: bool,
+    addr: u128,
+    prefix: u8,
+}
+
+fn bits(v6: bool) -> u8 {
+    if v6 { 128 } else { 32 }
+}
+
+fn host_mask(v6: bool, prefix: u8) -> u128 {
+    let h = bits(v6) - prefix;
+    match h {
+        0 => 0,
+        128 => u128::MAX,
+        _ => (1u128 << h) - 1,
+    }
+}
+
+impl Net {
+    fn new(v6: bool, addr: u128, prefix: u8) -> Self {
+        Net { v6, addr: addr & !host_mask(v6, prefix) & max_addr(v6), prefix }
+    }
+
+    fn last(&self) -> u128 {
+        self.addr | host_mask(self.v6, self.prefix)
+    }
+
+    fn is_host(&self) -> bool {
+        self.prefix == bits(self.v6)
+    }
+}
+
+fn max_addr(v6: bool) -> u128 {
+    if v6 { u128::MAX } else { u32::MAX as u128 }
+}
+
+fn ascii_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// IPv4 как ipaddress.IPv4Address: 4 десятичных октета, без ведущих нулей.
+fn parse_v4(s: &str) -> Option<u32> {
+    let mut out = 0u32;
+    let mut n = 0;
+    for part in s.split('.') {
+        n += 1;
+        if n > 4 || !ascii_digits(part) || part.len() > 3 || (part.len() > 1 && part.starts_with('0')) {
+            return None;
+        }
+        let v: u32 = part.parse().ok()?;
+        if v > 255 {
+            return None;
+        }
+        out = (out << 8) | v;
+    }
+    (n == 4).then_some(out)
+}
+
+/// IPv6 как ipaddress.IPv6Address (без зоны %…).
+fn parse_v6(s: &str) -> Option<u128> {
+    if s.is_empty() || s.contains('%') {
+        return None;
+    }
+    let mut parts: Vec<String> = s.split(':').map(str::to_owned).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    if parts.last().is_some_and(|p| p.contains('.')) {
+        let v4 = parse_v4(&parts.pop()?)?;
+        parts.push(format!("{:x}", v4 >> 16));
+        parts.push(format!("{:x}", v4 & 0xFFFF));
+    }
+    if parts.len() > 9 {
+        return None;
+    }
+    let mut skip = None;
+    for (i, p) in parts.iter().enumerate().take(parts.len() - 1).skip(1) {
+        if p.is_empty() {
+            if skip.is_some() {
+                return None;
+            }
+            skip = Some(i);
+        }
+    }
+    let (hi, lo, skipped) = if let Some(si) = skip {
+        let mut hi = si;
+        let mut lo = parts.len() - si - 1;
+        if parts[0].is_empty() {
+            if hi != 1 {
+                return None;
+            }
+            hi = 0;
+        }
+        if parts.last().is_some_and(|p| p.is_empty()) {
+            if lo != 1 {
+                return None;
+            }
+            lo = 0;
+        }
+        let skipped = 8i32 - (hi + lo) as i32;
+        if skipped < 1 {
+            return None;
+        }
+        (hi, lo, skipped as u32)
+    } else {
+        if parts.len() != 8 || parts[0].is_empty() || parts[7].is_empty() {
+            return None;
+        }
+        (8, 0, 0)
+    };
+    let hextet = |p: &str| -> Option<u128> {
+        if p.is_empty() || p.len() > 4 || !p.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u128::from_str_radix(p, 16).ok()
+    };
+    let mut ip = 0u128;
+    for p in &parts[..hi] {
+        ip = (ip << 16) | hextet(p)?;
+    }
+    ip = ip.checked_shl(16 * skipped).unwrap_or(0);
+    for p in &parts[parts.len() - lo..] {
+        ip = (ip << 16) | hextet(p)?;
+    }
+    Some(ip)
+}
+
+/// Длина префикса из маски: n единиц слева, остальное нули.
+fn prefix_from_mask(m: u32) -> Option<u8> {
+    let p = m.leading_ones();
+    (m.checked_shl(p).unwrap_or(0) == 0).then_some(p as u8)
+}
+
+/// ipaddress.ip_network(s, strict=False): сначала IPv4, потом IPv6.
+fn parse_net(s: &str) -> Option<Net> {
+    let mut it = s.split('/');
+    let addr = it.next()?;
+    let pre = it.next();
+    if it.next().is_some() {
+        return None;
+    }
+    if let Some(a) = parse_v4(addr) {
+        let prefix = match pre {
+            None => 32,
+            Some(p) if ascii_digits(p) && p.parse::<u32>().is_ok_and(|v| v <= 32) => p.parse::<u32>().ok()? as u8,
+            Some(p) => {
+                let m = parse_v4(p)?;
+                prefix_from_mask(m).or_else(|| prefix_from_mask(!m))?
+            }
+        };
+        return Some(Net::new(false, a as u128, prefix));
+    }
+    let a = parse_v6(addr)?;
+    let prefix = match pre {
+        None => 128,
+        Some(p) if ascii_digits(p) => {
+            let v: u32 = p.parse().ok()?;
+            if v > 128 {
+                return None;
+            }
+            v as u8
+        }
+        Some(_) => return None,
+    };
+    Some(Net::new(true, a, prefix))
+}
+
+fn fmt_v4(a: u32) -> String {
+    let b = a.to_be_bytes();
+    format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3])
+}
+
+/// Как str(IPv6Address) в Python 3.14: сжатая запись, IPv4-mapped — с точками.
+fn fmt_v6(a: u128) -> String {
+    if a >> 32 == 0xFFFF {
+        return format!("::ffff:{}", fmt_v4(a as u32));
+    }
+    let hextets: Vec<u16> = (0..8).rev().map(|i| (a >> (16 * i)) as u16).collect();
+    let (mut best_start, mut best_len) = (usize::MAX, 0);
+    let (mut cur_start, mut cur_len) = (usize::MAX, 0);
+    for (i, &h) in hextets.iter().enumerate() {
+        if h == 0 {
+            cur_len += 1;
+            if cur_start == usize::MAX {
+                cur_start = i;
+            }
+            if cur_len > best_len {
+                best_len = cur_len;
+                best_start = cur_start;
+            }
+        } else {
+            cur_len = 0;
+            cur_start = usize::MAX;
+        }
+    }
+    let hx = |hs: &[u16]| hs.iter().map(|h| format!("{h:x}")).collect::<Vec<_>>().join(":");
+    if best_len > 1 {
+        let end = best_start + best_len;
+        format!("{}::{}", hx(&hextets[..best_start]), hx(&hextets[end..]))
+    } else {
+        hx(&hextets)
+    }
+}
+
+fn fmt_addr(v6: bool, a: u128) -> String {
+    if v6 { fmt_v6(a) } else { fmt_v4(a as u32) }
+}
+
+impl std::fmt::Display for Net {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", fmt_addr(self.v6, self.addr), self.prefix)
+    }
+}
+
+/// summarize_address_range: минимальный набор CIDR, покрывающий [first, last].
+fn summarize(v6: bool, mut first: u128, last: u128, out: &mut Vec<Net>) {
+    let width = bits(v6) as u32;
+    while first <= last {
+        let tz = if first == 0 { width } else { first.trailing_zeros().min(width) };
+        let span = last - first; // число адресов − 1
+        let fit = if span == u128::MAX { 128 } else { 128 - (span + 1).leading_zeros() - 1 };
+        let nbits = tz.min(fit);
+        out.push(Net { v6, addr: first, prefix: (width - nbits) as u8 });
+        let step = if nbits >= 128 { None } else { first.checked_add(1u128 << nbits) };
+        match step {
+            Some(next) if next <= max_addr(v6) && next != 0 => first = next,
+            _ => break,
+        }
+    }
+}
+
+/// Подсети по версиям ([v4, v6]) как слитые интервалы адресов, по возрастанию.
+type Intervals = [Vec<(u128, u128)>; 2];
+
+fn to_intervals<S: AsRef<str>>(nets: &[S]) -> Intervals {
+    let mut out: Intervals = [Vec::new(), Vec::new()];
+    for s in nets {
+        if let Some(n) = parse_net(s.as_ref()) {
+            out[n.v6 as usize].push((n.addr, n.last()));
+        }
+    }
+    for v in out.iter_mut() {
+        v.sort_unstable();
+        let mut merged: Vec<(u128, u128)> = Vec::with_capacity(v.len());
+        for &(s, e) in v.iter() {
+            match merged.last_mut() {
+                Some(last) if last.1 == u128::MAX || s <= last.1 + 1 => last.1 = last.1.max(e),
+                _ => merged.push((s, e)),
+            }
+        }
+        merged.shrink_to_fit();
+        *v = merged;
+    }
+    out
+}
+
+/// Кеш интервалов для coverage — как в Python, не больше 8 записей.
+type CoverKey = (usize, u64, u64);
+static COVER_CACHE: Mutex<Vec<(CoverKey, Arc<Intervals>)>> = Mutex::new(Vec::new());
+
+fn cover_key(pool: &[String]) -> CoverKey {
+    let h = |items: &[String]| {
+        let mut s = std::collections::hash_map::DefaultHasher::new();
+        items.hash(&mut s);
+        s.finish()
+    };
+    let n = pool.len();
+    (n, h(&pool[..n.min(50)]), h(&pool[n.saturating_sub(50)..]))
+}
+
+fn pool_intervals(pool: &[String]) -> Arc<Intervals> {
+    let key = cover_key(pool);
+    {
+        let cache = COVER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, iv)) = cache.iter().find(|(k, _)| *k == key) {
+            return iv.clone();
+        }
+    }
+    let iv = Arc::new(to_intervals(pool));
+    let mut cache = COVER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 8 {
+        cache.remove(0);
+    }
+    cache.push((key, iv.clone()));
+    iv
 }
 
 /// Строки подсетей → (валидные в канонической записи, ошибочные). # ; // и пустые пропускаются.
 pub fn parse_networks(text: &str) -> (Vec<String>, Vec<String>) {
-    todo!()
+    let (mut good, mut bad) = (Vec::new(), Vec::new());
+    let mut seen = HashSet::new();
+    for raw in zapret::py_lines(text) {
+        let line = raw.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with("//") {
+            continue;
+        }
+        match parse_net(line) {
+            Some(n) => {
+                let s = n.to_string();
+                if seen.insert(s.clone()) {
+                    good.push(s);
+                }
+            }
+            None => bad.push(line.to_owned()),
+        }
+    }
+    (good, bad)
 }
 
 /// Сколько подсетей из nets целиком входят в pool.
 pub fn coverage(nets: &[String], pool: &[String]) -> usize {
-    todo!()
+    let iv = pool_intervals(pool);
+    nets.iter()
+        .filter_map(|s| parse_net(s))
+        .filter(|n| {
+            let list = &iv[n.v6 as usize];
+            let i = list.partition_point(|&(s, _)| s <= n.addr);
+            i > 0 && list[i - 1].1 >= n.last()
+        })
+        .count()
 }
 
 /// nets − minus по диапазонам адресов; результат — минимальный набор CIDR.
 pub fn subtract(nets: &[String], minus: &[String]) -> Vec<String> {
-    todo!()
+    let (a, b) = (to_intervals(nets), to_intervals(minus));
+    let mut out: Vec<Net> = Vec::new();
+    for v6 in [false, true] {
+        let holes = &b[v6 as usize];
+        let mut j = 0;
+        for &(start, end) in &a[v6 as usize] {
+            let mut cur = start;
+            let mut done = false;
+            while j < holes.len() && holes[j].1 < cur {
+                j += 1;
+            }
+            let mut k = j;
+            while k < holes.len() && holes[k].0 <= end && !done {
+                let (hs, he) = holes[k];
+                if hs > cur {
+                    summarize(v6, cur, hs - 1, &mut out);
+                }
+                if he >= end {
+                    done = true; // дыра закрыла остаток
+                } else {
+                    cur = cur.max(he + 1);
+                }
+                k += 1;
+            }
+            if !done && cur <= end {
+                summarize(v6, cur, end, &mut out);
+            }
+        }
+    }
+    out.iter().map(Net::to_string).collect()
+}
+
+// ---------- нормализация ----------
+
+/// Метки домена ASCII: `^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$`.
+fn domain_ok(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    let ok_chars = |l: &str| l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    let (last, rest) = labels.split_last().unwrap();
+    for l in rest {
+        let b = l.as_bytes();
+        if b.is_empty() || b.len() > 63 || !ok_chars(l) || b[0] == b'-' || b[b.len() - 1] == b'-' {
+            return false;
+        }
+    }
+    (2..=63).contains(&last.len()) && ok_chars(last)
+}
+
+/// RFC 3492 (как кодек punycode в Python).
+fn punycode(input: &[char]) -> String {
+    const BASE: u32 = 36;
+    const TMIN: u32 = 1;
+    const TMAX: u32 = 26;
+    fn adapt(mut delta: u32, points: u32, first: bool) -> u32 {
+        delta = if first { delta / 700 } else { delta / 2 };
+        delta += delta / points;
+        let mut k = 0;
+        while delta > ((BASE - TMIN) * TMAX) / 2 {
+            delta /= BASE - TMIN;
+            k += BASE;
+        }
+        k + (BASE - TMIN + 1) * delta / (delta + 38)
+    }
+    let digit = |d: u32| -> char { if d < 26 { (b'a' + d as u8) as char } else { (b'0' + (d - 26) as u8) as char } };
+    let mut out: String = input.iter().filter(|c| c.is_ascii()).collect();
+    let b = out.chars().count() as u32;
+    let mut h = b;
+    if b > 0 {
+        out.push('-');
+    }
+    let (mut n, mut delta, mut bias) = (128u32, 0u32, 72u32);
+    let total = input.len() as u32;
+    while h < total {
+        let m = input.iter().map(|&c| c as u32).filter(|&c| c >= n).min().unwrap_or(n);
+        delta = delta.saturating_add((m - n).saturating_mul(h + 1));
+        n = m;
+        for &c in input {
+            let c = c as u32;
+            if c < n {
+                delta = delta.saturating_add(1);
+            }
+            if c == n {
+                let mut q = delta;
+                let mut k = BASE;
+                loop {
+                    let t = if k <= bias { TMIN } else if k >= bias + TMAX { TMAX } else { k - bias };
+                    if q < t {
+                        break;
+                    }
+                    out.push(digit(t + (q - t) % (BASE - t)));
+                    q = (q - t) / (BASE - t);
+                    k += BASE;
+                }
+                out.push(digit(q));
+                bias = adapt(delta, h + 1, h == b);
+                delta = 0;
+                h += 1;
+            }
+        }
+        delta += 1;
+        n += 1;
+    }
+    out
+}
+
+/// Упрощённый nameprep (RFC 3491): регистр уже снижен; убираем «невидимые» знаки,
+/// ß → ss, ς → σ; запрещённые знаки — ошибка. Полной таблицы NFKC здесь нет.
+fn nameprep(label: &str) -> Option<String> {
+    let mut out = String::with_capacity(label.len());
+    for c in label.chars() {
+        let u = c as u32;
+        match u {
+            0x00AD | 0x034F | 0x1806 | 0x180B..=0x180D | 0x200B..=0x200D | 0x2060 | 0xFE00..=0xFE0F | 0xFEFF => {}
+            0x00DF => out.push_str("ss"),
+            0x03C2 => out.push('σ'),
+            0x00..=0x1F | 0x7F..=0x9F | 0x00A0 | 0x1680 | 0x2000..=0x200A | 0x200E | 0x200F | 0x2028..=0x202F
+            | 0x205F | 0x206A..=0x206F | 0x2FF0..=0x2FFB | 0x3000 | 0x0340 | 0x0341 | 0xE000..=0xF8FF
+            | 0xFFF9..=0xFFFF | 0xF0000.. => return None,
+            _ => out.extend(c.to_lowercase()),
+        }
+    }
+    Some(out)
+}
+
+/// host.encode("idna") (IDNA 2003): не-ASCII метки → xn--punycode.
+fn idna_encode(host: &str) -> Option<String> {
+    if host.is_ascii() {
+        let labels: Vec<&str> = host.split('.').collect();
+        let (last, rest) = labels.split_last()?;
+        if rest.iter().any(|l| l.is_empty() || l.len() >= 64) || last.len() >= 64 {
+            return None;
+        }
+        return Some(host.to_owned());
+    }
+    let mut labels: Vec<&str> = host.split(['.', '\u{3002}', '\u{FF0E}', '\u{FF61}']).collect();
+    let trailing = labels.last() == Some(&"");
+    if trailing {
+        labels.pop();
+    }
+    let mut out: Vec<String> = Vec::with_capacity(labels.len());
+    for l in labels {
+        let ascii_ok = |s: &str| (1..64).contains(&s.len());
+        if l.is_ascii() {
+            if !ascii_ok(l) {
+                return None;
+            }
+            out.push(l.to_owned());
+            continue;
+        }
+        let p = nameprep(l)?;
+        if p.is_ascii() {
+            if !ascii_ok(&p) {
+                return None;
+            }
+            out.push(p);
+            continue;
+        }
+        if p.starts_with("xn--") {
+            return None;
+        }
+        let enc = format!("xn--{}", punycode(&p.chars().collect::<Vec<_>>()));
+        if !ascii_ok(&enc) {
+            return None;
+        }
+        out.push(enc);
+    }
+    let mut s = out.join(".");
+    if trailing {
+        s.push('.');
+    }
+    Some(s)
+}
+
+/// `^[0-9a-fA-F:.]+/\d{1,3}$`
+fn looks_like_cidr(v: &str) -> bool {
+    let Some((a, p)) = v.rsplit_once('/') else { return false };
+    !a.is_empty()
+        && a.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        && (1..=3).contains(&p.len())
+        && p.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `^[a-z][a-z0-9+.-]*://` без учёта регистра.
+fn strip_scheme(v: &str) -> &str {
+    let Some(i) = v.find("://") else { return v };
+    let scheme = &v[..i];
+    let mut b = scheme.bytes();
+    let first_ok = b.next().is_some_and(|c| c.is_ascii_alphabetic());
+    if first_ok && b.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'.' | b'-')) {
+        &v[i + 3..]
+    } else {
+        v
+    }
+}
+
+/// ("domain" | "ip", нормализованное значение). Принимает и ссылки целиком. Ошибка — текст для человека.
+pub fn normalize(raw: &str) -> Res<(String, String)> {
+    let v = strip_scheme(raw.trim());
+    let v = if looks_like_cidr(v) { v } else { v.split(['/', '?', '#']).next().unwrap_or("") };
+    if v.is_empty() {
+        bail!("пустое значение");
+    }
+    if let Some(n) = parse_net(v.trim_matches(['[', ']'])) {
+        return Ok(("ip".into(), if n.is_host() { fmt_addr(n.v6, n.addr) } else { n.to_string() }));
+    }
+    let host = v.rsplit('@').next().unwrap_or(v);
+    // `:\d+$` — порт
+    let host = match host.rfind(':') {
+        Some(i) if i + 1 < host.len() && host[i + 1..].chars().all(|c| c.is_ascii_digit()) => &host[..i],
+        _ => host,
+    };
+    let host = host.trim_start_matches(['*', '.']).trim_end_matches('.').to_lowercase();
+    let Some(host) = idna_encode(&host) else { bail!("некорректный домен: {raw}") };
+    if !domain_ok(&host) {
+        bail!("это не похоже ни на домен, ни на IP/подсеть: {raw}");
+    }
+    Ok(("domain".into(), host))
 }
 
 pub fn read_list(path: &Path) -> Vec<String> {
-    todo!()
+    let Ok(text) = read_text(path) else { return Vec::new() };
+    zapret::py_lines(&text)
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with(';') && !l.starts_with("//"))
+        .map(str::to_owned)
+        .collect()
+}
+
+// ---------- хранилище ----------
+
+fn state_file(d: &Path) -> PathBuf {
+    d.join("split.json")
+}
+
+fn base_file_at(d: &Path) -> PathBuf {
+    d.join("ipset-base.txt")
 }
 
 pub fn base_file() -> PathBuf {
-    todo!()
+    base_file_at(&d())
 }
 
-pub fn set_base(lines: &[String]) -> Res<()> {
-    todo!()
+fn lists_dir(zdir: &Path) -> PathBuf {
+    zdir.join("lists")
+}
+
+fn profile_file(zdir: &Path, p: &Profile) -> PathBuf {
+    lists_dir(zdir).join(format!("ipset-{}.txt", p.slug))
+}
+
+fn save_state(d: &Path, st: &State) -> Res<()> {
+    write_text_atomic(&state_file(d), &serde_json::to_string_pretty(st)?)
+}
+
+/// Файлы lists\ipset-*.txt: (slug, путь), по имени без учёта регистра.
+fn ipset_files(zdir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(rd) = std::fs::read_dir(lists_dir(zdir)) else { return Vec::new() };
+    let mut out: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let lower = name.to_lowercase();
+            (lower.starts_with("ipset-") && lower.ends_with(".txt")).then(|| (name[6..name.len() - 4].to_owned(), e.path()))
+        })
+        .collect();
+    out.sort_by_key(|(_, p)| p.to_string_lossy().to_lowercase());
+    out
+}
+
+fn is_reserved_slug(slug: &str) -> bool {
+    slug.starts_with("all") || slug.starts_with("exclude")
 }
 
 pub fn load(zdir: &Path) -> Res<State> {
-    todo!()
+    let _g = locked();
+    load_at(&d(), zdir)
+}
+
+pub(crate) fn load_at(d: &Path, zdir: &Path) -> Res<State> {
+    let sf = state_file(d);
+    match std::fs::read(&sf) {
+        Ok(bytes) => {
+            let parsed = std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|t| serde_json::from_str::<State>(t.trim_start_matches('\u{feff}')).ok());
+            if let Some(st) = parsed {
+                return Ok(st);
+            }
+            // битый файл не затираем молча: откладываем рядом, правила можно достать руками.
+            // Не удалось отложить — ошибка наружу, но не bootstrap поверх правил
+            let name = sf.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let aside = sf.with_file_name(format!("{name}.corrupt-{}", super::stamp()));
+            std::fs::rename(&sf, &aside).map_err(|e| Error(format!("не удалось отложить битый {}: {e}", sf.display())))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // прочие ошибки (файл занят антивирусом, нет доступа) — это не порча: файл цел
+        Err(e) => bail!("не удалось прочитать {}: {e}", sf.display()),
+    }
+    let st = bootstrap(d, zdir)?;
+    save_state(d, &st)?;
+    Ok(st)
+}
+
+fn pretty(slug: &str) -> String {
+    if slug.to_lowercase() == "iracing" {
+        return "iRacing".into();
+    }
+    // str.title()
+    let mut out = String::new();
+    let mut prev = false;
+    for c in slug.replace(['-', '_'], " ").chars() {
+        if c.is_alphabetic() {
+            if prev {
+                out.extend(c.to_lowercase());
+            } else {
+                out.extend(c.to_uppercase());
+            }
+            prev = true;
+        } else {
+            out.push(c);
+            prev = false;
+        }
+    }
+    out
+}
+
+/// Первый запуск: импортируем то, что уже есть в пользовательских списках запрета.
+fn bootstrap(d: &Path, zdir: &Path) -> Res<State> {
+    let l = lists_dir(zdir);
+    let mut st = State::default();
+    for (fname, route) in [("list-general-user.txt", "zapret"), ("list-exclude-user.txt", "direct")] {
+        for line in read_list(&l.join(fname)) {
+            if line == PLACEHOLDER_DOMAIN {
+                continue;
+            }
+            if let Ok((kind, val)) = normalize(&line) {
+                st.rules.push(new_rule(val, &kind, route, "импорт"));
+            }
+        }
+    }
+    let mut profile_sets: HashMap<String, HashSet<String>> = HashMap::new();
+    for (slug, f) in ipset_files(zdir) {
+        if is_reserved_slug(&slug) {
+            continue;
+        }
+        let text = read_text(&f)?;
+        profile_sets.insert(slug.clone(), parse_networks(&text).0.into_iter().collect());
+        let mut p = new_profile(String::new(), slug.clone());
+        match presets::get(&slug) {
+            Some(pr) => {
+                p.name = pr.name.into();
+                p.domains = pr.domains.iter().map(|s| s.to_string()).collect();
+                p.asns = pr.asns.iter().map(|a| a.asn).collect();
+                p.preset = Some(slug.clone());
+            }
+            None => p.name = pretty(&slug),
+        }
+        st.profiles.push(p);
+    }
+    let exclude_list = read_list(&l.join("ipset-exclude-user.txt"));
+    let exclude_user: HashSet<String> = exclude_list.iter().cloned().collect();
+    let mut seen = HashSet::new();
+    for line in &exclude_list {
+        if line == PLACEHOLDER_IP || !seen.insert(line.clone()) {
+            continue;
+        }
+        if !profile_sets.values().any(|s| s.contains(line)) {
+            if let Ok((kind, val)) = normalize(line) {
+                st.rules.push(new_rule(val, &kind, "direct", "импорт"));
+            }
+        }
+    }
+    let current_all =
+        read_list(&if zapret::ipset_mode(zdir) == "loaded" { zapret::ipset_all(zdir) } else { l.join("ipset-all.txt.backup") });
+    for p in st.profiles.iter_mut() {
+        let Some(nets) = profile_sets.get(&p.slug).filter(|n| !n.is_empty()) else { continue };
+        if nets.is_subset(&exclude_user) {
+            p.route = "direct".into();
+        } else {
+            let mut sorted: Vec<String> = nets.iter().cloned().collect();
+            sorted.sort();
+            if coverage(&sorted, &current_all) == nets.len() {
+                p.route = "zapret".into();
+            }
+        }
+    }
+    ensure_base(d, zdir, Some(&profile_sets))?;
+    Ok(st)
+}
+
+fn ensure_base(d: &Path, zdir: &Path, profile_sets: Option<&HashMap<String, HashSet<String>>>) -> Res<()> {
+    let bf = base_file_at(d);
+    if bf.exists() {
+        return Ok(());
+    }
+    let l = lists_dir(zdir);
+    let src = if zapret::ipset_mode(zdir) == "loaded" { zapret::ipset_all(zdir) } else { l.join("ipset-all.txt.backup") };
+    let mut lines = read_list(&src);
+    // если ipset-all уже содержит вмёржённый профиль (add-iracing-ipset.ps1) и есть
+    // «чистая» копия до слияния — берём её как базу
+    let mut pres: Vec<(String, PathBuf)> = std::fs::read_dir(&l)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let i = name.to_lowercase().find(".pre-")?;
+                    name.to_lowercase().starts_with("ipset-all.txt.pre-").then(|| (name[i + 5..].to_owned(), e.path()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    pres.sort_by_key(|(_, p)| p.to_string_lossy().to_lowercase());
+    let current: HashSet<String> = lines.iter().cloned().collect();
+    for (slug, pre) in pres {
+        let prof: HashSet<String> = match profile_sets.and_then(|m| m.get(&slug)).filter(|s| !s.is_empty()) {
+            Some(s) => s.clone(),
+            None => read_list(&l.join(format!("ipset-{slug}.txt"))).into_iter().collect(),
+        };
+        let pre_lines = read_list(&pre);
+        if pre_lines.is_empty() {
+            continue;
+        }
+        let union: HashSet<String> = pre_lines.iter().cloned().chain(prof).collect();
+        if union == current {
+            lines = pre_lines;
+            break;
+        }
+    }
+    let mut text = lines.join("\n");
+    if !lines.is_empty() {
+        text.push('\n');
+    }
+    write_text_atomic(&bf, &text)
+}
+
+fn set_base_at(d: &Path, lines: &[String]) -> Res<()> {
+    write_text_atomic(&base_file_at(d), &(lines.join("\n") + "\n"))
+}
+
+pub fn set_base(lines: &[String]) -> Res<()> {
+    set_base_at(&d(), lines)
+}
+
+// ---------- GeoIP ----------
+
+/// Диапазоны стран из данных региональных регистраторов (RIR), обновляются ежедневно.
+const GEO_URLS: [&str; 2] = [
+    "https://raw.githubusercontent.com/ipverse/country-ip-blocks/master/country/{cc}/ipv{v}-aggregated.txt",
+    "https://raw.githubusercontent.com/ipverse/rir-ip/master/country/{cc}/ipv{v}-aggregated.txt",
+];
+
+fn geo_file(d: &Path, cc: &str) -> PathBuf {
+    d.join("geo").join(format!("{}.txt", cc.to_lowercase()))
 }
 
 pub fn normalize_country(raw: &str) -> Res<String> {
-    todo!()
+    let mut cc = raw.trim().to_uppercase();
+    if let Some(rest) = cc.strip_prefix("GEO:") {
+        cc = rest.to_owned();
+    }
+    if cc.len() != 2 || !cc.bytes().all(|b| b.is_ascii_uppercase()) {
+        bail!("код страны — две латинские буквы, например RU");
+    }
+    Ok(cc)
 }
 
 pub fn fetch_geo(cc: &str) -> Res<Vec<String>> {
-    todo!()
+    fetch_geo_with(&d(), cc, &geo_fetch)
+}
+
+/// Скачать диапазоны страны (IPv4+IPv6) в data\geo\<cc>.txt.
+pub(crate) fn fetch_geo_with(d: &Path, cc: &str, fetch: Fetch) -> Res<Vec<String>> {
+    let mut nets = Vec::new();
+    for v in [4, 6] {
+        let mut last_err = None;
+        let mut got = false;
+        for tpl in GEO_URLS {
+            let url = tpl.replace("{cc}", &cc.to_lowercase()).replace("{v}", &v.to_string());
+            match fetch(&url) {
+                Ok(text) => {
+                    nets.extend(parse_networks(&text).0);
+                    got = true;
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if !got && v == 4 {
+            bail!("не удалось скачать диапазоны страны {cc}: {}", last_err.map(|e| e.0).unwrap_or_default());
+        }
+    }
+    if nets.is_empty() {
+        bail!("для страны {cc} нет диапазонов");
+    }
+    write_text_atomic(&geo_file(d, cc), &(nets.join("\n") + "\n"))?;
+    Ok(nets)
+}
+
+fn geo_networks_at(d: &Path, cc: &str) -> Vec<String> {
+    read_list(&geo_file(d, cc))
 }
 
 pub fn geo_networks(cc: &str) -> Vec<String> {
-    todo!()
+    geo_networks_at(&d(), cc)
+}
+
+// ---------- ASN ----------
+
+const RIPESTAT_URL: &str = "https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS{asn}&sourceapp=pipo-alexey";
+
+fn asn_file(d: &Path, asn: u32) -> PathBuf {
+    d.join("asn").join(format!("AS{asn}.txt"))
 }
 
 pub fn fetch_asn(asn: u32) -> Res<Vec<String>> {
-    todo!()
+    fetch_asn_with(&d(), asn, &asn_fetch)
+}
+
+pub(crate) fn fetch_asn_with(d: &Path, asn: u32, fetch: Fetch) -> Res<Vec<String>> {
+    let prefixes = (|| -> Res<Vec<String>> {
+        let text = fetch(&RIPESTAT_URL.replace("{asn}", &asn.to_string()))?;
+        let data: serde_json::Value = serde_json::from_str(&text)?;
+        let list = data
+            .get("data")
+            .and_then(|d| d.get("prefixes"))
+            .and_then(|p| p.as_array())
+            .ok_or_else(|| Error("нет data.prefixes".into()))?;
+        list.iter()
+            .map(|p| p.get("prefix").and_then(|x| x.as_str()).map(str::to_owned).ok_or_else(|| Error("нет prefix".into())))
+            .collect()
+    })()
+    .map_err(|e| Error(format!("RIPEstat не отдал префиксы AS{asn}: {e}")))?;
+    let (nets, _) = parse_networks(&prefixes.join("\n"));
+    if !nets.is_empty() {
+        // пустой ответ не затирает прошлый кеш
+        write_text_atomic(&asn_file(d, asn), &(nets.join("\n") + "\n"))?;
+    }
+    Ok(nets)
+}
+
+fn asn_networks_at(d: &Path, asn: u32) -> Vec<String> {
+    read_list(&asn_file(d, asn))
 }
 
 pub fn asn_networks(asn: u32) -> Vec<String> {
-    todo!()
+    asn_networks_at(&d(), asn)
+}
+
+// ---------- операции ----------
+
+fn find_rule<'a>(st: &'a mut State, id: &str) -> Res<&'a mut Rule> {
+    st.rules.iter_mut().find(|r| r.id == id).ok_or_else(|| Error("не найдено".into()))
+}
+
+fn find_profile<'a>(st: &'a mut State, id: &str) -> Res<&'a mut Profile> {
+    st.profiles.iter_mut().find(|p| p.id == id).ok_or_else(|| Error("не найдено".into()))
+}
+
+fn clip(s: &str, n: usize) -> String {
+    s.trim().chars().take(n).collect()
 }
 
 /// kind: None — определить по значению; Some("geo") — страна.
 pub fn add_rule(zdir: &Path, value: &str, route: &str, note: &str, kind: Option<&str>) -> Res<Rule> {
-    todo!()
+    add_rule_at(&d(), zdir, value, route, note, kind, &geo_fetch, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_rule_at(
+    d: &Path,
+    zdir: &Path,
+    value: &str,
+    route: &str,
+    note: &str,
+    kind: Option<&str>,
+    fetch: Fetch,
+    lock: bool,
+) -> Res<Rule> {
+    if !ROUTES_RULE.contains(&route) {
+        bail!("route: direct или zapret");
+    }
+    let (kind, val) = if kind == Some("geo") || value.trim().to_lowercase().starts_with("geo:") {
+        let cc = normalize_country(value)?;
+        if geo_networks_at(d, &cc).is_empty() {
+            fetch_geo_with(d, &cc, fetch)?;
+        }
+        ("geo".to_owned(), cc)
+    } else {
+        normalize(value)?
+    };
+    let _g = lock.then(locked);
+    let mut st = load_at(d, zdir)?;
+    if let Some(r) = st.rules.iter_mut().find(|r| r.value == val && r.kind == kind) {
+        r.route = route.into();
+        r.enabled = true;
+        if !note.is_empty() {
+            r.note = note.into();
+        }
+        let r = r.clone();
+        apply_state(d, zdir, &mut st, None, true)?;
+        return Ok(r);
+    }
+    let rule = new_rule(val, &kind, route, &clip(note, 200));
+    st.rules.push(rule.clone());
+    apply_state(d, zdir, &mut st, None, true)?;
+    Ok(rule)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -145,11 +1087,160 @@ pub struct RulePatch {
 }
 
 pub fn update_rule(zdir: &Path, rule_id: &str, patch: &RulePatch) -> Res<Rule> {
-    todo!()
+    let _g = locked();
+    update_rule_at(&d(), zdir, rule_id, patch)
+}
+
+pub(crate) fn update_rule_at(d: &Path, zdir: &Path, rule_id: &str, patch: &RulePatch) -> Res<Rule> {
+    let mut st = load_at(d, zdir)?;
+    let r = find_rule(&mut st, rule_id)?;
+    if let Some(route) = &patch.route {
+        if !ROUTES_RULE.contains(&route.as_str()) {
+            bail!("route: direct или zapret");
+        }
+        r.route = route.clone();
+    }
+    if let Some(en) = patch.enabled {
+        r.enabled = en;
+    }
+    if let Some(note) = &patch.note {
+        r.note = clip(note, 200);
+    }
+    let r = r.clone();
+    apply_state(d, zdir, &mut st, None, true)?;
+    Ok(r)
 }
 
 pub fn delete_rule(zdir: &Path, rule_id: &str) -> Res<()> {
-    todo!()
+    let _g = locked();
+    delete_rule_at(&d(), zdir, rule_id)
+}
+
+pub(crate) fn delete_rule_at(d: &Path, zdir: &Path, rule_id: &str) -> Res<()> {
+    let mut st = load_at(d, zdir)?;
+    let i = st.rules.iter().position(|r| r.id == rule_id).ok_or_else(|| Error("не найдено".into()))?;
+    st.rules.remove(i);
+    apply_state(d, zdir, &mut st, None, true)?;
+    Ok(())
+}
+
+fn slugify(name: &str, taken: &HashSet<String>) -> String {
+    let lower = name.to_lowercase();
+    let mut base = String::new();
+    let mut dash = false;
+    for c in lower.chars() {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            base.push(c);
+            dash = false;
+        } else if !dash {
+            base.push('-');
+            dash = true;
+        }
+    }
+    let mut base = base.trim_matches('-').to_owned();
+    if base.is_empty() {
+        base = "game".into();
+    }
+    if is_reserved_slug(&base) {
+        base = format!("game-{base}");
+    }
+    let (mut slug, mut n) = (base.clone(), 2);
+    while taken.contains(&slug) {
+        slug = format!("{base}-{n}");
+        n += 1;
+    }
+    slug
+}
+
+/// Подсети из файла lists\ipset-<slug>.txt (редактируются вручную).
+fn manual_networks(zdir: &Path, p: &Profile) -> Vec<String> {
+    read_text(&profile_file(zdir, p)).map(|t| parse_networks(&t).0).unwrap_or_default()
+}
+
+fn dedup(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    items.into_iter().filter(|s| seen.insert(s.clone())).collect()
+}
+
+/// Ручные подсети + префиксы ASN профиля.
+fn profile_networks(d: &Path, zdir: &Path, p: &Profile) -> Vec<String> {
+    let mut nets = manual_networks(zdir, p);
+    for &asn in &p.asns {
+        nets.extend(asn_networks_at(d, asn));
+    }
+    dedup(nets)
+}
+
+fn write_profile_networks(zdir: &Path, p: &Profile, text: &str) -> Res<()> {
+    let (good, bad) = parse_networks(text);
+    if !bad.is_empty() {
+        let more = if bad.len() > 5 { " …" } else { "" };
+        bail!("не похоже на IP/подсеть: {}{more}", bad[..bad.len().min(5)].join(", "));
+    }
+    let mut text = good.join("\n");
+    if !good.is_empty() {
+        text.push('\n');
+    }
+    write_text_atomic(&profile_file(zdir, p), &text)
+}
+
+/// Домены профиля: пустые и # пропускаются, IP — ошибка, повторы убираются.
+fn clean_domains<S: AsRef<str>>(items: &[S]) -> Res<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in items {
+        let raw = raw.as_ref();
+        if raw.trim().is_empty() || raw.trim().starts_with('#') {
+            continue;
+        }
+        let (kind, val) = normalize(raw)?;
+        if kind != "domain" {
+            bail!("в списке доменов IP-адрес: {raw}");
+        }
+        if !out.contains(&val) {
+            out.push(val);
+        }
+    }
+    Ok(out)
+}
+
+fn clean_asns(items: &[u32]) -> Res<Vec<u32>> {
+    let mut out = Vec::new();
+    for &a in items {
+        if a == 0 {
+            bail!("некорректный номер ASN: {a}");
+        }
+        if !out.contains(&a) {
+            out.push(a);
+        }
+    }
+    Ok(out)
+}
+
+/// Разбор поля «ASN» из формы: "AS123, 456; 789" → [123, 456, 789] (ошибка — некорректный номер).
+pub fn parse_asns(text: &str) -> Res<Vec<u32>> {
+    let mut out = Vec::new();
+    for raw in text.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        let up = raw.trim().to_uppercase();
+        let s = up.strip_prefix("AS").unwrap_or(&up);
+        if s.is_empty() {
+            continue;
+        }
+        let n = if ascii_digits(s) { s.parse::<u64>().ok() } else { None };
+        match n {
+            Some(n) if n > 0 && n < (1u64 << 32) => {
+                if !out.contains(&(n as u32)) {
+                    out.push(n as u32);
+                }
+            }
+            _ => bail!("некорректный номер ASN: {raw}"),
+        }
+    }
+    Ok(out)
+}
+
+/// Разбор поля «домены» из формы (по строке, # — комментарий) с нормализацией; IP — ошибка.
+pub fn parse_domains(text: &str) -> Res<Vec<String>> {
+    clean_domains(&zapret::py_lines(text).collect::<Vec<_>>())
 }
 
 /// domains — строки (по одной в строке или списком), asns — "AS123, 456".
@@ -162,17 +1253,52 @@ pub fn add_profile(
     asns: &[u32],
     preset: Option<&str>,
 ) -> Res<Profile> {
-    todo!()
+    let _g = locked();
+    add_profile_at(&d(), zdir, name, networks, route, domains, asns, preset, &asn_fetch)
 }
 
-/// Разбор поля «ASN» из формы: "AS123, 456; 789" → [123, 456, 789] (ошибка — некорректный номер).
-pub fn parse_asns(text: &str) -> Res<Vec<u32>> {
-    todo!()
-}
-
-/// Разбор поля «домены» из формы (по строке, # — комментарий) с нормализацией; IP — ошибка.
-pub fn parse_domains(text: &str) -> Res<Vec<String>> {
-    todo!()
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_profile_at(
+    d: &Path,
+    zdir: &Path,
+    name: &str,
+    networks: &str,
+    route: &str,
+    domains: &[String],
+    asns: &[u32],
+    preset: Option<&str>,
+    fetch: Fetch,
+) -> Res<Profile> {
+    let name = clip(name, 60);
+    if name.is_empty() {
+        bail!("нужно название");
+    }
+    if !ROUTES_PROFILE.contains(&route) {
+        bail!("route: off, direct или zapret");
+    }
+    let mut st = load_at(d, zdir)?;
+    let mut taken: HashSet<String> = st.profiles.iter().map(|p| p.slug.clone()).collect();
+    taken.extend(ipset_files(zdir).into_iter().map(|(s, _)| s));
+    let mut p = new_profile(name.clone(), slugify(preset.unwrap_or(&name), &taken));
+    p.route = route.into();
+    p.created_by_app = true;
+    p.domains = clean_domains(domains)?;
+    p.asns = clean_asns(asns)?;
+    p.preset = preset.map(str::to_owned);
+    if let Some(pr) = preset {
+        if st.profiles.iter().any(|x| x.preset.as_deref() == Some(pr)) {
+            bail!("профиль «{name}» уже добавлен");
+        }
+    }
+    for &asn in &p.asns {
+        if asn_networks_at(d, asn).is_empty() {
+            fetch_asn_with(d, asn, fetch)?;
+        }
+    }
+    write_profile_networks(zdir, &p, networks)?;
+    st.profiles.push(p.clone());
+    apply_state(d, zdir, &mut st, None, true)?;
+    Ok(p)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -185,26 +1311,280 @@ pub struct ProfilePatch {
 }
 
 pub fn update_profile(zdir: &Path, profile_id: &str, patch: &ProfilePatch) -> Res<Profile> {
-    todo!()
+    let _g = locked();
+    update_profile_at(&d(), zdir, profile_id, patch, &asn_fetch)
+}
+
+pub(crate) fn update_profile_at(d: &Path, zdir: &Path, profile_id: &str, patch: &ProfilePatch, fetch: Fetch) -> Res<Profile> {
+    let mut st = load_at(d, zdir)?;
+    let p = find_profile(&mut st, profile_id)?;
+    if let Some(route) = &patch.route {
+        if !ROUTES_PROFILE.contains(&route.as_str()) {
+            bail!("route: off, direct или zapret");
+        }
+        p.route = route.clone();
+    }
+    if let Some(name) = patch.name.as_deref().filter(|n| !n.trim().is_empty()) {
+        p.name = clip(name, 60);
+    }
+    if let Some(nets) = &patch.networks {
+        write_profile_networks(zdir, p, nets)?;
+    }
+    if let Some(domains) = &patch.domains {
+        p.domains = clean_domains(domains)?;
+    }
+    if let Some(asns) = &patch.asns {
+        p.asns = clean_asns(asns)?;
+        for &asn in &p.asns {
+            if asn_networks_at(d, asn).is_empty() {
+                fetch_asn_with(d, asn, fetch)?;
+            }
+        }
+    }
+    let p = p.clone();
+    apply_state(d, zdir, &mut st, None, true)?;
+    Ok(p)
 }
 
 pub fn delete_profile(zdir: &Path, profile_id: &str) -> Res<()> {
-    todo!()
+    let _g = locked();
+    delete_profile_at(&d(), zdir, profile_id)
+}
+
+pub(crate) fn delete_profile_at(d: &Path, zdir: &Path, profile_id: &str) -> Res<()> {
+    let mut st = load_at(d, zdir)?;
+    let i = st.profiles.iter().position(|p| p.id == profile_id).ok_or_else(|| Error("не найдено".into()))?;
+    let p = st.profiles.remove(i);
+    apply_state(d, zdir, &mut st, None, true)?;
+    if p.created_by_app {
+        match std::fs::remove_file(profile_file(zdir, &p)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Перекачать префиксы ASN всех профилей (или одного) и пересобрать списки. Возвращает число префиксов.
 pub fn refresh_profile_asns(zdir: &Path, profile_id: Option<&str>, log: &dyn Fn(&str)) -> Res<usize> {
-    todo!()
+    refresh_profile_asns_at(&d(), zdir, profile_id, log, &asn_fetch, true)
+}
+
+pub(crate) fn refresh_profile_asns_at(
+    d: &Path,
+    zdir: &Path,
+    profile_id: Option<&str>,
+    log: &dyn Fn(&str),
+    fetch: Fetch,
+    lock: bool,
+) -> Res<usize> {
+    let targets: Vec<Profile> = {
+        let _g = lock.then(locked);
+        let st = load_at(d, zdir)?;
+        st.profiles.into_iter().filter(|p| profile_id.is_none_or(|id| id == p.id)).collect()
+    };
+    let mut total = 0;
+    for p in &targets {
+        for &asn in &p.asns {
+            let nets = fetch_asn_with(d, asn, fetch)?;
+            total += nets.len();
+            log(&format!("{}: AS{asn} — {} префиксов", p.name, nets.len()));
+        }
+    }
+    let _g = lock.then(locked);
+    apply_at(d, zdir, None, None, true)?;
+    Ok(total)
+}
+
+// ---------- сборка файлов ----------
+
+/// Всё, что пользователь явно направил через запрет поверх базы.
+fn zapret_extra(d: &Path, zdir: &Path, st: &State) -> Vec<String> {
+    let mut extra: Vec<String> =
+        st.rules.iter().filter(|r| r.enabled && r.kind == "ip" && r.route == "zapret").map(|r| r.value.clone()).collect();
+    for r in &st.rules {
+        if r.enabled && r.kind == "geo" && r.route == "zapret" {
+            extra.extend(geo_networks_at(d, &r.value));
+        }
+    }
+    for p in &st.profiles {
+        if p.route == "zapret" {
+            extra.extend(profile_networks(d, zdir, p));
+        }
+    }
+    extra
+}
+
+fn merged_ipset(d: &Path, zdir: &Path, st: &State) -> Vec<String> {
+    let mut lines = read_list(&base_file_at(d));
+    let mut seen: HashSet<String> = lines.iter().cloned().collect();
+    for e in zapret_extra(d, zdir, st) {
+        if seen.insert(e.clone()) {
+            lines.push(e);
+        }
+    }
+    lines
+}
+
+/// Страны «напрямую» минус всё, что должно идти через запрет (база, ваши IP-правила и игровые
+/// профили). Иначе заблокированные ресурсы на IP этой страны перестали бы обходиться.
+fn geo_direct_networks(d: &Path, zdir: &Path, st: &State) -> Vec<String> {
+    let geo: Vec<String> = st
+        .rules
+        .iter()
+        .filter(|r| r.enabled && r.kind == "geo" && r.route == "direct")
+        .flat_map(|r| geo_networks_at(d, &r.value))
+        .collect();
+    if geo.is_empty() {
+        return Vec::new();
+    }
+    let mut minus = read_list(&base_file_at(d));
+    minus.extend(zapret_extra(d, zdir, st));
+    subtract(&geo, &minus)
+}
+
+/// Имя файла в lists\ → содержимое (без ipset-all, он отдельно).
+fn render(d: &Path, zdir: &Path, st: &State) -> Vec<(&'static str, String)> {
+    let dom = |route: &str| -> Vec<String> {
+        st.rules.iter().filter(|r| r.enabled && r.kind == "domain" && r.route == route).map(|r| r.value.clone()).collect()
+    };
+    let (mut inc, mut exc) = (dom("zapret"), dom("direct"));
+    for p in &st.profiles {
+        match p.route.as_str() {
+            "zapret" => inc.extend(p.domains.iter().cloned()),
+            "direct" => exc.extend(p.domains.iter().cloned()),
+            _ => {}
+        }
+    }
+    let inc = dedup(inc);
+    let exc: Vec<String> = dedup(exc).into_iter().filter(|x| !inc.contains(x)).collect();
+    let mut ip_direct: Vec<String> =
+        st.rules.iter().filter(|r| r.enabled && r.kind == "ip" && r.route == "direct").map(|r| r.value.clone()).collect();
+    for p in &st.profiles {
+        if p.route == "direct" {
+            ip_direct.extend(profile_networks(d, zdir, p));
+        }
+    }
+    ip_direct.extend(geo_direct_networks(d, zdir, st));
+    let ip_direct = dedup(ip_direct);
+    let or_placeholder = |v: Vec<String>| if v.is_empty() { PLACEHOLDER_DOMAIN.to_owned() } else { v.join("\n") };
+    let mut excl = vec![PLACEHOLDER_IP.to_owned()];
+    excl.extend(ip_direct);
+    vec![
+        ("list-general-user.txt", format!("# Never leave this file empty\n{HEADER}{}\n", or_placeholder(inc))),
+        ("list-exclude-user.txt", format!("{HEADER}{}\n", or_placeholder(exc))),
+        // без комментариев: ipset-файлы держим максимально простыми; заглушка гарантирует,
+        // что файл не пустой (пустой ipset = «все адреса» = исключить всё)
+        ("ipset-exclude-user.txt", excl.join("\n") + "\n"),
+    ]
+}
+
+fn sha(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let b = std::fs::read(path).ok()?;
+    Some(Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// Перед первой записью сохраняем исходные пользовательские файлы.
+fn backup_originals(d: &Path, zdir: &Path) -> Res<()> {
+    let dest = d.join("backups").join("lists-original");
+    if dest.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&dest)?;
+    for name in ["list-general-user.txt", "list-exclude-user.txt", "ipset-exclude-user.txt", "ipset-all.txt", "ipset-all.txt.backup"] {
+        let src = lists_dir(zdir).join(name);
+        if src.exists() {
+            std::fs::write(dest.join(name), std::fs::read(&src)?)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_ipset_all(d: &Path, zdir: &Path, st: &mut State, mode: &str, adopt: bool) -> Res<()> {
+    let all_file = zapret::ipset_all(zdir);
+    // кто-то обновил ipset-all мимо нас (service.bat → Update IPSet List) — берём его как новую базу.
+    // Смотрим на то, что лежит сейчас, а не на целевой режим: иначе переход в «Все» затрёт свежий
+    // список. adopt=false — при переезде: там чужой файл, а не обновление списка
+    let cur_sha = sha(&all_file);
+    if adopt && zapret::ipset_mode(zdir) == "loaded" {
+        if let (Some(known), Some(cur)) = (st.ipset_all_sha.as_deref().filter(|s| !s.is_empty()), cur_sha.as_deref()) {
+            if cur != known {
+                set_base_at(d, &read_list(&all_file))?;
+            }
+        }
+    }
+    let merged = merged_ipset(d, zdir, st);
+    if merged.is_empty() {
+        bail!("базовый IPSet пуст — нажмите «Обновить IPSet»");
+    }
+    let text = merged.join("\n") + "\n";
+    write_text_atomic(&lists_dir(zdir).join("ipset-all.txt.backup"), &text)?;
+    match mode {
+        "loaded" => write_text_atomic(&all_file, &text)?,
+        "none" => write_text_atomic(&all_file, &format!("{PLACEHOLDER_IP}\n"))?,
+        _ => write_text_atomic(&all_file, "")?,
+    }
+    st.ipset_all_sha = sha(&all_file);
+    Ok(())
+}
+
+fn same_text(path: &Path, text: &str) -> bool {
+    match std::fs::read_to_string(path) {
+        Ok(cur) => cur.replace("\r\n", "\n").replace('\r', "\n") == text,
+        Err(_) => false,
+    }
+}
+
+fn apply_state(d: &Path, zdir: &Path, st: &mut State, ipset_mode: Option<&str>, adopt: bool) -> Res<Vec<String>> {
+    ensure_base(d, zdir, None)?;
+    backup_originals(d, zdir)?;
+    let mut written = Vec::new();
+    for (name, text) in render(d, zdir, st) {
+        let path = lists_dir(zdir).join(name);
+        if same_text(&path, &text) {
+            continue;
+        }
+        write_text_atomic(&path, &text)?;
+        written.push(name.to_owned());
+    }
+    let all = zapret::ipset_all(zdir);
+    let before = sha(&all);
+    let mode = ipset_mode.map(str::to_owned).unwrap_or_else(|| zapret::ipset_mode(zdir));
+    write_ipset_all(d, zdir, st, &mode, adopt)?;
+    if sha(&all) != before {
+        written.push("ipset-all.txt".into());
+    }
+    st.applied_at = Some(super::now());
+    save_state(d, st)?;
+    Ok(written)
 }
 
 /// Записать списки в lists\. ipset_mode=None — текущий; adopt=false — при переезде (см. Python).
 /// Возвращает имена изменённых файлов.
 pub fn apply(zdir: &Path, st: Option<State>, ipset_mode: Option<&str>, adopt: bool) -> Res<Vec<String>> {
-    todo!()
+    let _g = locked();
+    apply_at(&d(), zdir, st, ipset_mode, adopt)
+}
+
+pub(crate) fn apply_at(d: &Path, zdir: &Path, st: Option<State>, ipset_mode: Option<&str>, adopt: bool) -> Res<Vec<String>> {
+    let mut st = match st {
+        Some(s) => s,
+        None => load_at(d, zdir)?,
+    };
+    apply_state(d, zdir, &mut st, ipset_mode, adopt)
 }
 
 pub fn set_ipset_mode(zdir: &Path, mode: &str) -> Res<Vec<String>> {
-    todo!()
+    let _g = locked();
+    set_ipset_mode_at(&d(), zdir, mode)
+}
+
+pub(crate) fn set_ipset_mode_at(d: &Path, zdir: &Path, mode: &str) -> Res<Vec<String>> {
+    if !matches!(mode, "loaded" | "none" | "any") {
+        bail!("режим: loaded, none или any");
+    }
+    apply_at(d, zdir, None, Some(mode), true)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -237,5 +1617,485 @@ pub struct Snapshot {
 }
 
 pub fn snapshot(zdir: &Path) -> Res<Snapshot> {
-    todo!()
+    let _g = locked();
+    snapshot_at(&d(), zdir)
+}
+
+pub(crate) fn snapshot_at(d: &Path, zdir: &Path) -> Res<Snapshot> {
+    let st = load_at(d, zdir)?;
+    let base = read_list(&base_file_at(d));
+    let mut profiles = Vec::with_capacity(st.profiles.len());
+    for p in &st.profiles {
+        let nets = profile_networks(d, zdir, p);
+        profiles.push(ProfileView {
+            networks: manual_networks(zdir, p),
+            total: nets.len(),
+            asn_counts: p.asns.iter().map(|&a| (a, asn_networks_at(d, a).len())).collect(),
+            file: format!("ipset-{}.txt", p.slug),
+            // сколько подсетей игры уже накрыто общим списком — их запрет обрабатывает даже
+            // в режиме «не трогать»
+            covered_by_base: if base.is_empty() { 0 } else { coverage(&nets, &base) },
+            profile: p.clone(),
+        });
+    }
+    let mut rules = Vec::with_capacity(st.rules.len());
+    for r in &st.rules {
+        let (mut size, mut kept) = (None, None);
+        if r.kind == "geo" {
+            let geo = geo_networks_at(d, &r.value);
+            size = Some(geo.len());
+            if r.route == "direct" {
+                // сколько подсетей базового списка блокировок лежит в этой стране — они останутся
+                // через запрет
+                kept = Some(if base.is_empty() { 0 } else { coverage(&base, &geo) });
+            }
+        }
+        rules.push(RuleView { rule: r.clone(), size, kept_blocked: kept });
+    }
+    Ok(Snapshot { rules, profiles, base_size: base.len(), applied_at: st.applied_at })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::zapret::testkit::{make_zapret, temp_dir};
+
+    struct Fx {
+        tmp: PathBuf,
+        z: PathBuf,
+        d: PathBuf,
+    }
+
+    impl Drop for Fx {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.tmp);
+        }
+    }
+
+    impl Fx {
+        fn lines(&self, name: &str) -> Vec<String> {
+            read_list(&self.z.join("lists").join(name))
+        }
+
+        fn snap(&self) -> Snapshot {
+            snapshot_at(&self.d, &self.z).unwrap()
+        }
+
+        fn add(&self, value: &str, route: &str) -> Rule {
+            add_rule_at(&self.d, &self.z, value, route, "", None, &no_net, false).unwrap()
+        }
+
+        fn upd_profile(&self, id: &str, patch: ProfilePatch) -> Res<Profile> {
+            update_profile_at(&self.d, &self.z, id, &patch, &no_net)
+        }
+    }
+
+    fn no_net(url: &str) -> Res<String> {
+        panic!("в тестах сеть не трогаем: {url}")
+    }
+
+    fn fx() -> Fx {
+        let tmp = temp_dir("split");
+        let z = make_zapret(&tmp);
+        let d = tmp.join("data");
+        Fx { tmp, z, d }
+    }
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn route(r: &str) -> ProfilePatch {
+        ProfilePatch { route: Some(r.into()), ..Default::default() }
+    }
+
+    #[test]
+    fn normalize_cases() {
+        let cases = [
+            ("https://Www.Example.com/path?q=1", ("domain", "www.example.com")),
+            ("*.discord.gg", ("domain", "discord.gg")),
+            ("site.ru:8443", ("domain", "site.ru")),
+            ("пример.рф", ("domain", "xn--e1afmkfd.xn--p1ai")),
+            ("Ünicode-Ä.de", ("domain", "xn--nicode--cxa2s.de")),
+            ("straße.de", ("domain", "strasse.de")),
+            ("user@mail.example.org:25", ("domain", "mail.example.org")),
+            ("1.2.3.4", ("ip", "1.2.3.4")),
+            ("1.2.3.4/24", ("ip", "1.2.3.0/24")),
+            ("1.2.3.4/32", ("ip", "1.2.3.4")),
+            ("2a05:d014::1/32", ("ip", "2a05:d014::/32")),
+            ("[2001:db8::1]", ("ip", "2001:db8::1")),
+            ("Пример.РФ.", ("domain", "xn--e1afmkfd.xn--p1ai")),
+            ("1.2.3.256/40x", ("domain", "1.2.3.256")), // так же и в Python
+        ];
+        for (raw, (kind, val)) in &cases {
+            assert_eq!(normalize(raw).unwrap(), (kind.to_string(), val.to_string()), "{raw}");
+        }
+        for bad in ["", "localhost", "not a domain", "http://", "a..b.com", "-a.com", "привет..рф"] {
+            assert!(normalize(bad).is_err(), "{bad}");
+        }
+        assert_eq!(normalize("").unwrap_err().0, "пустое значение");
+    }
+
+    #[test]
+    fn networks_like_python_ipaddress() {
+        // ожидания — из Python 3.14: str(ipaddress.ip_network(s, strict=False))
+        let cases = [
+            ("::ffff:1.2.3.4", "::ffff:1.2.3.4/128"),
+            ("::ffff:1.2.3.0/120", "::ffff:1.2.3.0/120"),
+            ("1:0:0:2:0:0:0:3", "1:0:0:2::3/128"),
+            ("::", "::/128"),
+            ("::1", "::1/128"),
+            ("1::", "1::/128"),
+            ("2a05:d014::1/32", "2a05:d014::/32"),
+            ("1.2.3.4/255.255.255.0", "1.2.3.0/24"),
+            ("1.2.3.4/0.0.0.255", "1.2.3.0/24"),
+            ("::FFFF:0:1/127", "::ffff:0.0.0.0/127"),
+            ("0:0:0:0:0:ffff:102:304/128", "::ffff:1.2.3.4/128"),
+            ("1.2.3.4/024", "1.2.3.0/24"),
+            ("1::2:3:4:5:6:7", "1:0:2:3:4:5:6:7/128"),
+            ("0.0.0.0/0", "0.0.0.0/0"),
+            ("2001:db8:0:0:1:0:0:1", "2001:db8::1:0:0:1/128"),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(parse_net(raw).map(|n| n.to_string()).as_deref(), Some(want), "{raw}");
+        }
+        for bad in ["1.2.3", "01.2.3.4", "1.2.3.4/33", "1.2.3.4/", "1::2::3", ":1::2", "1:2:3:4:5:6:7:8:9", "12345::", "1.2.3.4/255.0.255.0", "fe80::1%eth0", " 1.2.3.4"] {
+            assert!(parse_net(bad).is_none(), "{bad}");
+        }
+        let (good, bad) = parse_networks("\u{feff}1.2.3.4\n# c\n; c\n// c\n\n1.2.3.4/32\nмусор\n10.0.0.1/8\r\n");
+        assert_eq!(good, s(&["1.2.3.4/32", "10.0.0.0/8"]));
+        assert_eq!(bad, s(&["мусор"]));
+    }
+
+    #[test]
+    fn coverage_counts_supernets() {
+        let pool = s(&["10.0.0.0/8", "192.168.1.0/24", "2a05::/16"]);
+        let nets = s(&["10.5.0.0/16", "10.255.255.0/24", "192.168.0.0/16", "2a05:d014::/32", "11.0.0.0/24"]);
+        assert_eq!(coverage(&nets, &pool), 3);
+        assert_eq!(coverage(&s(&["10.0.1.0/24"]), &s(&["10.0.0.0/24", "10.0.1.0/25", "10.0.1.128/25"])), 1);
+    }
+
+    #[test]
+    fn subtract_by_ranges() {
+        assert_eq!(subtract(&s(&["10.0.0.0/24"]), &s(&["10.0.0.0/25"])), s(&["10.0.0.128/25"]));
+        assert_eq!(subtract(&s(&["10.0.0.0/24"]), &s(&["10.0.0.64/26"])), s(&["10.0.0.0/26", "10.0.0.128/25"]));
+        assert!(subtract(&s(&["10.0.0.0/24"]), &s(&["9.0.0.0/8", "10.0.0.0/8"])).is_empty());
+        assert_eq!(subtract(&s(&["10.0.0.0/24", "2a00::/16"]), &s(&["11.0.0.0/8"])), s(&["10.0.0.0/24", "2a00::/16"]));
+        assert_eq!(subtract(&s(&["10.0.0.0/30"]), &s(&["10.0.0.1", "10.0.0.2"])), s(&["10.0.0.0/32", "10.0.0.3/32"]));
+        assert_eq!(subtract(&s(&["0.0.0.0/0"]), &s(&["0.0.0.0/1"])), s(&["128.0.0.0/1"]));
+        assert_eq!(subtract(&s(&["::/0"]), &s(&["::/1"])), s(&["8000::/1"]));
+        assert_eq!(subtract(&s(&["255.255.255.0/24"]), &s(&["255.255.255.255"])), s(&["255.255.255.0/25", "255.255.255.128/26", "255.255.255.192/27", "255.255.255.224/28", "255.255.255.240/29", "255.255.255.248/30", "255.255.255.252/31", "255.255.255.254/32"]));
+        assert_eq!(subtract(&s(&["10.0.1.0/24", "10.0.2.0/24"]), &[]), s(&["10.0.1.0/24", "10.0.2.0/24"]));
+    }
+
+    #[test]
+    fn asn_and_domain_fields() {
+        assert_eq!(parse_asns("AS123, 456; 789  as123").unwrap(), [123, 456, 789]);
+        assert!(parse_asns("AS12x").is_err());
+        assert!(parse_asns("0").is_err());
+        assert!(parse_asns("4294967296").is_err());
+        assert_eq!(parse_domains("ea.com\n# c\nhttps://www.respawn.com/x\nea.com").unwrap(), s(&["ea.com", "www.respawn.com"]));
+        assert!(parse_domains("1.2.3.4").is_err());
+        assert_eq!(normalize_country(" geo:ru ").unwrap(), "RU");
+        assert!(normalize_country("RUS").is_err());
+    }
+
+    #[test]
+    fn slugs_and_names() {
+        let taken: HashSet<String> = ["assetto-corsa".to_owned()].into();
+        assert_eq!(slugify("Assetto Corsa", &taken), "assetto-corsa-2");
+        assert_eq!(slugify("Мир танков", &HashSet::new()), "game");
+        assert_eq!(slugify("All Stars", &HashSet::new()), "game-all-stars");
+        assert_eq!(pretty("my_cool-game"), "My Cool Game");
+        assert_eq!(pretty("IRACING"), "iRacing");
+        assert_eq!(new_id().len(), 10);
+    }
+
+    #[test]
+    fn bootstrap_detects_iracing_and_clean_base() {
+        let f = fx();
+        let snap = f.snap();
+        let prof = &snap.profiles[0];
+        assert_eq!((prof.profile.name.as_str(), prof.profile.route.as_str()), ("iRacing", "zapret"));
+        // база взята из .pre-iracing, т.к. pre ∪ iracing == текущий ipset-all
+        assert!(!read_list(&base_file_at(&f.d)).contains(&"3.2.66.0/23".to_owned()));
+        assert_eq!(snap.rules.iter().map(|r| r.rule.value.as_str()).collect::<Vec<_>>(), ["my-blocked.org"]);
+    }
+
+    #[test]
+    fn state_file_format_is_python_compatible() {
+        let f = fx();
+        let py = r#"{
+  "rules": [
+    {"value": "a.example.com", "kind": "domain", "route": "direct", "note": "", "enabled": false, "id": "0123456789", "future": 1},
+    {"value": "RU", "kind": "geo", "route": "direct"}
+  ],
+  "profiles": [
+    {"name": "iRacing", "slug": "iracing", "route": "zapret", "note": "", "created_by_app": false,
+     "domains": ["iracing.com"], "asns": [397127, 398123], "preset": "iracing", "id": "abcdefabcd"}
+  ],
+  "ipset_all_sha": null,
+  "applied_at": 1765000000.5,
+  "future": true
+}"#;
+        settings::write_text_atomic(&state_file(&f.d), py).unwrap();
+        let st = load_at(&f.d, &f.z).unwrap();
+        assert_eq!(st.rules[0].id, "0123456789");
+        assert!(!st.rules[0].enabled);
+        assert!(st.rules[1].enabled && st.rules[1].id.len() == 10);
+        assert_eq!(st.profiles[0].asns, [397127, 398123]);
+        assert_eq!(st.applied_at, Some(1765000000.5));
+        save_state(&f.d, &st).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(state_file(&f.d)).unwrap()).unwrap();
+        assert_eq!(v["rules"][0]["value"], "a.example.com");
+        assert_eq!(v["profiles"][0]["preset"], "iracing");
+        assert!(v["ipset_all_sha"].is_null());
+    }
+
+    #[test]
+    fn corrupt_state_is_kept_aside() {
+        let f = fx();
+        f.add("keep-me.org", "zapret");
+        let sf = state_file(&f.d);
+        let text = std::fs::read_to_string(&sf).unwrap();
+        std::fs::write(&sf, &text[..text.len() - 20]).unwrap(); // обрезанный JSON
+        let broken = std::fs::read(&sf).unwrap();
+        load_at(&f.d, &f.z).unwrap();
+        let aside: Vec<_> = std::fs::read_dir(&f.d)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("split.json.corrupt-"))
+            .collect();
+        assert_eq!(aside.len(), 1);
+        assert_eq!(std::fs::read(aside[0].path()).unwrap(), broken); // правила можно достать руками
+    }
+
+    #[test]
+    fn unknown_fields_in_state_ignored() {
+        let f = fx();
+        f.add("keep-me.org", "zapret");
+        let sf = state_file(&f.d);
+        let mut raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&sf).unwrap()).unwrap();
+        raw["future"] = 1.into();
+        raw["rules"].as_array_mut().unwrap().last_mut().unwrap()["future_field"] = true.into();
+        std::fs::write(&sf, raw.to_string()).unwrap();
+        assert!(load_at(&f.d, &f.z).unwrap().rules.iter().any(|r| r.value == "keep-me.org"));
+    }
+
+    #[test]
+    fn geo_direct_keeps_blocked_and_games() {
+        let f = fx();
+        // «страна» 10.0.0.0/8: база содержит 10.1.0.0/16…, iRacing 10.5.0.0/16 через запрет
+        let fetch = |url: &str| -> Res<String> {
+            Ok(if url.contains("ipv4") { "10.0.0.0/8\n77.0.0.0/8\n" } else { "2a00::/16\n" }.to_owned())
+        };
+        fetch_geo_with(&f.d, "XX", &fetch).unwrap(); // дальше add_rule возьмёт кеш, сеть не нужна
+        add_rule_at(&f.d, &f.z, "XX", "direct", "", Some("geo"), &no_net, false).unwrap();
+        let excl = f.lines("ipset-exclude-user.txt");
+        assert!(excl.contains(&"77.0.0.0/8".to_owned()));
+        assert!(excl.contains(&"2a00::/16".to_owned()));
+        assert_eq!(coverage(&s(&["10.1.0.0/16", "10.5.0.0/16", "3.2.66.0/23"]), &excl), 0);
+        assert_eq!(coverage(&s(&["10.0.0.0/16", "10.200.0.0/16"]), &excl), 2);
+        let snap = f.snap();
+        let rule = snap.rules.iter().find(|r| r.rule.kind == "geo").unwrap();
+        assert_eq!(rule.kept_blocked, Some(199));
+        assert_eq!(rule.size, Some(3));
+    }
+
+    #[test]
+    fn geo_fetch_errors() {
+        let f = fx();
+        let fail = |_: &str| -> Res<String> { Err(Error("HTTP 404".into())) };
+        assert_eq!(fetch_geo_with(&f.d, "XX", &fail).unwrap_err().0, "не удалось скачать диапазоны страны XX: HTTP 404");
+        let v4only = |url: &str| -> Res<String> {
+            if url.contains("ipv4") { Ok("".into()) } else { Err(Error("нет".into())) }
+        };
+        assert_eq!(fetch_geo_with(&f.d, "XX", &v4only).unwrap_err().0, "для страны XX нет диапазонов");
+    }
+
+    #[test]
+    fn profile_domains_and_asns() {
+        let f = fx();
+        let payload = r#"{"data": {"prefixes": [{"prefix": "45.0.0.0/22"}, {"prefix": "2a01:1::/32"}]}}"#;
+        fetch_asn_with(&f.d, 64500, &|_| Ok(payload.to_owned())).unwrap(); // кеш AS64500
+        let domains = parse_domains("ea.com\nhttps://www.respawn.com/x").unwrap();
+        let asns = parse_asns("AS64500").unwrap();
+        let p = add_profile_at(&f.d, &f.z, "Apex", "", "zapret", &domains, &asns, None, &no_net).unwrap();
+        assert_eq!(p.domains, s(&["ea.com", "www.respawn.com"]));
+        assert!(f.lines("ipset-all.txt").contains(&"45.0.0.0/22".to_owned()));
+        assert!(f.lines("list-general-user.txt").contains(&"ea.com".to_owned()));
+        f.upd_profile(&p.id, route("direct")).unwrap();
+        assert!(f.lines("list-exclude-user.txt").contains(&"ea.com".to_owned()));
+        assert!(f.lines("ipset-exclude-user.txt").contains(&"45.0.0.0/22".to_owned()));
+        assert!(fetch_asn_with(&f.d, 1, &|_| Ok("{}".into())).unwrap_err().0.starts_with("RIPEstat не отдал префиксы AS1"));
+    }
+
+    #[test]
+    fn refresh_asns_logs_and_counts() {
+        let f = fx();
+        let payload = r#"{"data": {"prefixes": [{"prefix": "45.0.0.0/22"}]}}"#;
+        let fetch = |_: &str| -> Res<String> { Ok(payload.to_owned()) };
+        let log = std::cell::RefCell::new(Vec::new());
+        let n = refresh_profile_asns_at(&f.d, &f.z, None, &|t| log.borrow_mut().push(t.to_owned()), &fetch, false).unwrap();
+        assert_eq!(n, 2); // у iRacing два ASN
+        assert_eq!(log.borrow()[0], "iRacing: AS397127 — 1 префиксов");
+        assert!(f.lines("ipset-all.txt").contains(&"45.0.0.0/22".to_owned())); // iRacing через запрет
+    }
+
+    #[test]
+    fn iracing_bootstrap_has_domain() {
+        let f = fx();
+        let prof = f.snap().profiles.remove(0);
+        assert_eq!((prof.profile.domains.clone(), prof.profile.preset.clone()), (s(&["iracing.com"]), Some("iracing".into())));
+        assert_eq!(prof.profile.asns, [397127, 398123]);
+        assert_eq!(prof.asn_counts, BTreeMap::from([(397127, 0), (398123, 0)]));
+        f.upd_profile(&prof.profile.id, route("zapret")).unwrap();
+        assert!(f.lines("list-general-user.txt").contains(&"iracing.com".to_owned()));
+    }
+
+    #[test]
+    fn rules_go_to_right_files() {
+        let f = fx();
+        f.add("https://unblocked.example.com/x", "direct");
+        f.add("5.6.7.8", "direct");
+        f.add("203.0.0.0/24", "zapret");
+        assert!(f.lines("list-exclude-user.txt").contains(&"unblocked.example.com".to_owned()));
+        assert!(!f.lines("list-exclude-user.txt").contains(&"domain.example.abc".to_owned()));
+        assert!(f.lines("list-general-user.txt").contains(&"my-blocked.org".to_owned()));
+        let excl = f.lines("ipset-exclude-user.txt");
+        assert_eq!(excl[0], PLACEHOLDER_IP);
+        assert!(excl.contains(&"5.6.7.8".to_owned()));
+        assert!(f.lines("ipset-all.txt").contains(&"203.0.0.0/24".to_owned()));
+        assert!(f.lines("ipset-all.txt.backup").contains(&"203.0.0.0/24".to_owned()));
+        // повторное правило не дублируется, а меняет маршрут
+        let again = add_rule_at(&f.d, &f.z, "5.6.7.8", "zapret", "заметка", None, &no_net, false).unwrap();
+        assert_eq!((again.route.as_str(), again.note.as_str()), ("zapret", "заметка"));
+        assert_eq!(load_at(&f.d, &f.z).unwrap().rules.iter().filter(|r| r.value == "5.6.7.8").count(), 1);
+        assert!(add_rule_at(&f.d, &f.z, "x.com", "proxy", "", None, &no_net, false).is_err());
+    }
+
+    #[test]
+    fn rule_update_and_delete() {
+        let f = fx();
+        let r = f.add("5.6.7.8", "direct");
+        let patch = RulePatch { enabled: Some(false), note: Some("  x ".into()), ..Default::default() };
+        let r2 = update_rule_at(&f.d, &f.z, &r.id, &patch).unwrap();
+        assert_eq!((r2.enabled, r2.note.as_str()), (false, "x"));
+        assert!(!f.lines("ipset-exclude-user.txt").contains(&"5.6.7.8".to_owned()));
+        assert!(update_rule_at(&f.d, &f.z, "nope", &RulePatch::default()).is_err());
+        assert!(update_rule_at(&f.d, &f.z, &r.id, &RulePatch { route: Some("x".into()), ..Default::default() }).is_err());
+        delete_rule_at(&f.d, &f.z, &r.id).unwrap();
+        assert_eq!(delete_rule_at(&f.d, &f.z, &r.id).unwrap_err().0, "не найдено");
+    }
+
+    #[test]
+    fn profile_direct_and_off() {
+        let f = fx();
+        let pid = f.snap().profiles[0].profile.id.clone();
+        f.upd_profile(&pid, route("direct")).unwrap();
+        assert!(f.lines("ipset-exclude-user.txt").contains(&"3.2.66.0/23".to_owned()));
+        assert!(!f.lines("ipset-all.txt").contains(&"3.2.66.0/23".to_owned()));
+        f.upd_profile(&pid, route("off")).unwrap();
+        assert_eq!(f.lines("ipset-exclude-user.txt"), s(&[PLACEHOLDER_IP]));
+        assert!(!f.lines("ipset-all.txt").contains(&"3.2.66.0/23".to_owned()));
+        assert!(f.lines("ipset-all.txt").contains(&"10.5.0.0/16".to_owned())); // база не потеряна
+    }
+
+    #[test]
+    fn user_files_never_empty() {
+        let f = fx();
+        let rid = f.snap().rules[0].rule.id.clone();
+        delete_rule_at(&f.d, &f.z, &rid).unwrap();
+        let pid = f.snap().profiles[0].profile.id.clone();
+        f.upd_profile(&pid, route("off")).unwrap();
+        assert_eq!(f.lines("list-general-user.txt"), s(&["domain.example.abc"]));
+        assert!(!f.lines("list-exclude-user.txt").is_empty());
+        assert!(!f.lines("ipset-exclude-user.txt").is_empty());
+    }
+
+    #[test]
+    fn ipset_modes() {
+        let f = fx();
+        f.add("203.0.0.0/24", "zapret");
+        set_ipset_mode_at(&f.d, &f.z, "none").unwrap();
+        assert_eq!(zapret::ipset_mode(&f.z), "none");
+        assert!(f.lines("ipset-all.txt.backup").contains(&"203.0.0.0/24".to_owned()));
+        f.add("198.51.100.0/24", "zapret"); // в режиме none ipset-all не раздувается
+        assert_eq!(zapret::ipset_mode(&f.z), "none");
+        set_ipset_mode_at(&f.d, &f.z, "any").unwrap();
+        assert_eq!(zapret::ipset_mode(&f.z), "any");
+        set_ipset_mode_at(&f.d, &f.z, "loaded").unwrap();
+        assert!(f.lines("ipset-all.txt").contains(&"198.51.100.0/24".to_owned()));
+        assert!(set_ipset_mode_at(&f.d, &f.z, "all").is_err());
+    }
+
+    #[test]
+    fn external_ipset_update_survives_mode_switch() {
+        let f = fx();
+        apply_at(&f.d, &f.z, None, None, true).unwrap();
+        std::fs::write(f.z.join("lists").join("ipset-all.txt"), "100.0.0.0/8\n").unwrap();
+        set_ipset_mode_at(&f.d, &f.z, "any").unwrap();
+        set_ipset_mode_at(&f.d, &f.z, "loaded").unwrap();
+        assert!(f.lines("ipset-all.txt").contains(&"100.0.0.0/8".to_owned()));
+    }
+
+    #[test]
+    fn external_ipset_update_becomes_base() {
+        let f = fx();
+        apply_at(&f.d, &f.z, None, None, true).unwrap();
+        std::fs::write(f.z.join("lists").join("ipset-all.txt"), "100.0.0.0/8\n").unwrap(); // service.bat «Update IPSet»
+        f.add("a.example.com", "direct");
+        let all = f.lines("ipset-all.txt");
+        assert!(all.contains(&"100.0.0.0/8".to_owned()));
+        assert!(all.contains(&"3.2.66.0/23".to_owned())); // iRacing вмёржен заново
+    }
+
+    #[test]
+    fn foreign_ipset_not_adopted() {
+        let f = fx();
+        apply_at(&f.d, &f.z, None, None, true).unwrap();
+        std::fs::write(f.z.join("lists").join("ipset-all.txt"), "100.0.0.0/8\n").unwrap();
+        apply_at(&f.d, &f.z, None, None, false).unwrap();
+        assert!(!f.lines("ipset-all.txt").contains(&"100.0.0.0/8".to_owned()));
+    }
+
+    #[test]
+    fn custom_profile() {
+        let f = fx();
+        assert!(add_profile_at(&f.d, &f.z, "ACC", "1.2.3.0/24\nмусор", "off", &[], &[], None, &no_net).is_err());
+        add_profile_at(&f.d, &f.z, "Assetto Corsa", "1.2.3.0/24\n# comment\n", "direct", &[], &[], None, &no_net).unwrap();
+        let prof = f.snap().profiles.into_iter().find(|p| p.profile.name == "Assetto Corsa").unwrap();
+        assert_eq!(prof.file, "ipset-assetto-corsa.txt");
+        assert_eq!(prof.networks, s(&["1.2.3.0/24"]));
+        assert!(f.lines("ipset-exclude-user.txt").contains(&"1.2.3.0/24".to_owned()));
+        delete_profile_at(&f.d, &f.z, &prof.profile.id).unwrap();
+        assert!(!f.z.join("lists").join("ipset-assetto-corsa.txt").exists());
+        assert!(add_profile_at(&f.d, &f.z, "  ", "", "off", &[], &[], None, &no_net).is_err());
+        assert!(add_profile_at(&f.d, &f.z, "iRacing 2", "", "off", &[], &[], Some("iracing"), &no_net).is_err());
+    }
+
+    #[test]
+    fn originals_backed_up_once() {
+        let f = fx();
+        apply_at(&f.d, &f.z, None, None, true).unwrap();
+        let b = f.d.join("backups").join("lists-original").join("list-general-user.txt");
+        assert!(std::fs::read_to_string(b).unwrap().contains("my-blocked.org"));
+    }
+
+    #[test]
+    fn apply_reports_changed_files() {
+        let f = fx();
+        let first = apply_at(&f.d, &f.z, None, None, true).unwrap();
+        assert!(first.contains(&"list-general-user.txt".to_owned()));
+        assert!(apply_at(&f.d, &f.z, None, None, true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cover_cache_is_bounded() {
+        for i in 0..20 {
+            let pool = vec![format!("10.{i}.0.0/16")];
+            assert_eq!(coverage(&s(&[&format!("10.{i}.1.0/24")]), &pool), 1);
+        }
+        assert!(COVER_CACHE.lock().unwrap().len() <= 8);
+    }
 }

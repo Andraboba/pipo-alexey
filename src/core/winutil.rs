@@ -1,13 +1,45 @@
-//! Обёртки над Windows: утилиты без окон, права, процессы, ping, curl, версии exe.
-//! КОНТРАКТ: сигнатуры ниже — общие для всех модулей; реализация переносится из app/winutil.py.
-#![allow(unused)]
+//! Обёртки над Windows: утилиты без окон, права, процессы, ping, curl, версии exe, реестр.
+//! Перенесено из app/winutil.py; процессы — через Toolhelp32, а не tasklist/taskkill.
 
+use std::ffi::OsStr;
+use std::io;
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::Duration;
 
-use super::Res;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Globalization::{GetOEMCP, MultiByteToWideChar};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    Icmp6CreateFile, Icmp6SendEcho2, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho, ICMPV6_ECHO_REPLY_LH,
+    ICMP_ECHO_REPLY,
+};
+use windows_sys::Win32::Networking::WinSock::{AF_INET6, SOCKADDR_IN6};
+use windows_sys::Win32::Storage::FileSystem::{
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_NOEXPAND,
+    RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+};
+use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
+
+use super::{Error, Res};
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
 /// Результат консольной утилиты. stdout/stderr уже раскодированы из OEM-кодировки консоли.
 #[derive(Debug, Clone, Default)]
@@ -17,93 +49,530 @@ pub struct Output {
     pub stderr: String,
 }
 
+/// Текст системной ошибки Windows по коду, без хвоста « (os error N)».
+pub(crate) fn win_error(code: u32) -> String {
+    let s = io::Error::from_raw_os_error(code as i32).to_string();
+    match s.rfind(" (os error ") {
+        Some(i) => s[..i].trim().to_owned(),
+        None => s,
+    }
+}
+
+/// Последняя ошибка Windows текстом.
+pub(crate) fn last_error() -> String {
+    let code = io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
+    win_error(code)
+}
+
+pub(crate) fn last_error_code() -> u32 {
+    io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32
+}
+
+/// Строка для W-функций, с нулём в конце.
+pub(crate) fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn decode_oem(b: &[u8]) -> String {
+    if b.is_empty() {
+        return String::new();
+    }
+    let len = b.len().min(i32::MAX as usize) as i32;
+    unsafe {
+        let cp = GetOEMCP();
+        let n = MultiByteToWideChar(cp, 0, b.as_ptr(), len, std::ptr::null_mut(), 0);
+        if n <= 0 {
+            return String::from_utf8_lossy(b).into_owned();
+        }
+        let mut w = vec![0u16; n as usize];
+        let n = MultiByteToWideChar(cp, 0, b.as_ptr(), len, w.as_mut_ptr(), n);
+        w.truncate(n.max(0) as usize);
+        String::from_utf16_lossy(&w)
+    }
+}
+
+/// Как текстовый режим subprocess: \r\n и \r → \n.
+fn universal_newlines(s: String) -> String {
+    if s.contains('\r') {
+        s.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        s
+    }
+}
+
+/// «30», «1.5» — как {timeout:g} в Python.
+fn fmt_secs(d: Duration) -> String {
+    let s = d.as_secs_f64();
+    if s.fract() == 0.0 {
+        format!("{}", s as u64)
+    } else {
+        format!("{s}")
+    }
+}
+
+enum RunError {
+    Spawn(String),
+    Timeout(String),
+}
+
+impl From<RunError> for Error {
+    fn from(e: RunError) -> Self {
+        match e {
+            RunError::Spawn(s) | RunError::Timeout(s) => Error(s),
+        }
+    }
+}
+
+fn terminate_pid(pid: u32) {
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !h.is_null() {
+            TerminateProcess(h, 1);
+            CloseHandle(h);
+        }
+    }
+}
+
+fn run_raw(args: &[&str], timeout: Duration, utf8: bool) -> Result<Output, RunError> {
+    let Some((exe, rest)) = args.split_first() else {
+        return Err(RunError::Spawn("пустая команда".into()));
+    };
+    let name = Path::new(exe).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| exe.to_string());
+    let child = Command::new(exe)
+        .args(rest)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| RunError::Spawn(format!("не удалось запустить {name}: {e}")))?;
+    let pid = child.id();
+    let (tx, rx) = mpsc::channel();
+    // wait_with_output читает оба канала сразу (перекрытым вводом-выводом) — без лишних потоков
+    let waiter = std::thread::Builder::new()
+        .name("run-wait".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let _ = tx.send(child.wait_with_output());
+        });
+    if let Err(e) = waiter {
+        terminate_pid(pid);
+        return Err(RunError::Spawn(format!("не удалось дождаться {name}: {e}")));
+    }
+    let out = match rx.recv_timeout(timeout) {
+        Ok(r) => r.map_err(|e| RunError::Spawn(format!("{name}: {e}")))?,
+        Err(_) => {
+            terminate_pid(pid);
+            // поток сам закончится, когда закроются каналы; долго его не ждём
+            let _ = rx.recv_timeout(Duration::from_secs(2));
+            return Err(RunError::Timeout(format!("{name} не ответил за {} с", fmt_secs(timeout))));
+        }
+    };
+    let dec = |b: &[u8]| {
+        let s = if utf8 { String::from_utf8_lossy(b).into_owned() } else { decode_oem(b) };
+        universal_newlines(s)
+    };
+    Ok(Output { code: out.status.code().unwrap_or(-1), stdout: dec(&out.stdout), stderr: dec(&out.stderr) })
+}
+
 /// Запустить утилиту без окна и дождаться. Не уложилась в timeout — процесс убит,
 /// ошибка «<имя exe> не ответил за N с».
 pub fn run(args: &[&str], timeout: Duration) -> Res<Output> {
-    todo!()
+    Ok(run_raw(args, timeout, false)?)
 }
 
 /// То же, но вывод в UTF-8 (curl.exe пишет так).
 pub fn run_utf8(args: &[&str], timeout: Duration) -> Res<Output> {
-    todo!()
+    Ok(run_raw(args, timeout, true)?)
 }
 
 /// curl.exe из System32 (как scan.CURL в Python).
 pub fn curl_path() -> PathBuf {
-    todo!()
+    let root = std::env::var_os("SystemRoot").filter(|v| !v.is_empty()).unwrap_or_else(|| r"C:\Windows".into());
+    PathBuf::from(root).join("System32").join("curl.exe")
 }
 
 /// curl.exe с аргументами: (код выхода, stdout.trim(), stderr.trim()). Таймаут — код 28 и "timeout".
 pub fn curl(args: &[&str], timeout: Duration) -> (i32, String, String) {
-    todo!()
+    let exe = curl_path().to_string_lossy().into_owned();
+    let mut all = Vec::with_capacity(args.len() + 1);
+    all.push(exe.as_str());
+    all.extend_from_slice(args);
+    match run_raw(&all, timeout, true) {
+        Ok(o) => (o.code, o.stdout.trim().to_owned(), o.stderr.trim().to_owned()),
+        Err(RunError::Timeout(_)) => (28, String::new(), "timeout".into()),
+        // curl не запустился: такого кода у curl нет, причина — в stderr
+        Err(RunError::Spawn(e)) => (-1, String::new(), e),
+    }
 }
 
 pub fn is_admin() -> bool {
-    todo!()
+    unsafe { IsUserAnAdmin() != 0 }
+}
+
+/// Все процессы: (pid, имя образа). Пустой список — если снимок не удался.
+fn processes() -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return out;
+        }
+        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = Process32FirstW(snap, &mut pe) != 0;
+        while ok {
+            let len = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+            out.push((pe.th32ProcessID, String::from_utf16_lossy(&pe.szExeFile[..len])));
+            ok = Process32NextW(snap, &mut pe) != 0;
+        }
+        CloseHandle(snap);
+    }
+    out
 }
 
 /// Запущен ли процесс с таким именем образа (без учёта регистра), через Toolhelp, без tasklist.
 pub fn process_running(image: &str) -> bool {
-    todo!()
+    let want = image.to_lowercase();
+    processes().iter().any(|(_, n)| n.to_lowercase() == want)
 }
 
 /// Завершить все процессы с таким именем образа (TerminateProcess).
 pub fn kill_process(image: &str) {
-    todo!()
+    let want = image.to_lowercase();
+    for (pid, n) in processes() {
+        if pid != 0 && n.to_lowercase() == want {
+            terminate_pid(pid);
+        }
+    }
 }
 
 /// GUI-программа от обычного пользователя, даже если мы под админом (через explorer.exe).
 pub fn launch_unelevated(exe: &Path) -> Res<()> {
-    todo!()
+    let fail = |e: io::Error| Error(format!("не удалось запустить {}: {e}", exe.display()));
+    if is_admin() {
+        // explorer.exe всегда работает без повышения и запускает файл от своего имени
+        Command::new("explorer.exe").arg(exe).creation_flags(CREATE_NO_WINDOW).spawn().map_err(fail)?;
+        return Ok(());
+    }
+    // программа живёт сама по себе: выходим из задания окна, иначе его закрытие закрыло бы и её.
+    // Если задание выход не разрешает — запускаем как есть
+    let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    let first = Command::new(exe).current_dir(&dir).creation_flags(DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB).spawn();
+    if first.is_err() {
+        Command::new(exe).current_dir(&dir).creation_flags(DETACHED_PROCESS).spawn().map_err(fail)?;
+    }
+    Ok(())
 }
 
 /// Открыть ссылку (https:, tg:) от имени пользователя через explorer.exe.
 pub fn open_url(url: &str) {
-    todo!()
+    let _ = Command::new("explorer.exe").arg(url).creation_flags(CREATE_NO_WINDOW).spawn();
 }
 
 /// Открыть папку в Проводнике.
 pub fn open_folder(path: &Path) {
-    todo!()
+    let _ = Command::new("explorer.exe").arg(path).creation_flags(CREATE_NO_WINDOW).spawn();
 }
 
 /// ProductVersion из ресурсов exe, например "1.11.4.0".
 pub fn file_version(path: &Path) -> Option<String> {
-    todo!()
+    let name = wide(path.as_os_str());
+    unsafe {
+        let size = GetFileVersionInfoSizeW(name.as_ptr(), std::ptr::null_mut());
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        if GetFileVersionInfoW(name.as_ptr(), 0, size, buf.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
+        let root = wide("\\");
+        let mut ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        if VerQueryValueW(buf.as_ptr().cast(), root.as_ptr(), &mut ptr, &mut len) == 0 || ptr.is_null() {
+            return None;
+        }
+        if (len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>() {
+            return None;
+        }
+        let fi: VS_FIXEDFILEINFO = std::ptr::read_unaligned(ptr as *const VS_FIXEDFILEINFO);
+        let (ms, ls) = (fi.dwProductVersionMS, fi.dwProductVersionLS);
+        Some(format!("{}.{}.{}.{}", ms >> 16, ms & 0xFFFF, ls >> 16, ls & 0xFFFF))
+    }
 }
 
 /// Пока жив — компьютер не уснёт (SetThreadExecutionState на этом потоке).
 pub struct KeepAwake(());
 
 pub fn keep_awake() -> KeepAwake {
-    todo!()
+    unsafe {
+        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+    }
+    KeepAwake(())
 }
 
 impl Drop for KeepAwake {
-    fn drop(&mut self) {}
+    fn drop(&mut self) {
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
 }
+
+fn resolve(host: &str) -> Option<SocketAddr> {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if h.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        return Some(SocketAddr::new(ip, 0));
+    }
+    (h, 0u16).to_socket_addrs().ok()?.next()
+}
+
+const PING_DATA: [u8; 32] = *b"abcdefghijklmnopqrstuvwabcdefghi";
 
 /// ping одним ICMP-эхо (IcmpSendEcho / Icmp6SendEcho2): время ответа в мс или None.
 /// host — IPv4/IPv6 или имя.
 pub fn ping(host: &str, timeout: Duration) -> Option<u32> {
-    todo!()
+    let ms = timeout.as_millis().clamp(1, u32::MAX as u128) as u32;
+    match resolve(host)? {
+        SocketAddr::V4(a) => unsafe {
+            let h: HANDLE = IcmpCreateFile();
+            if h == INVALID_HANDLE_VALUE || h.is_null() {
+                return None;
+            }
+            let mut buf = vec![0u8; std::mem::size_of::<ICMP_ECHO_REPLY>() + PING_DATA.len() + 8 + 64];
+            let n = IcmpSendEcho(
+                h,
+                u32::from_ne_bytes(a.ip().octets()),
+                PING_DATA.as_ptr().cast(),
+                PING_DATA.len() as u16,
+                std::ptr::null(),
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                ms,
+            );
+            IcmpCloseHandle(h);
+            if n == 0 {
+                return None;
+            }
+            let r: ICMP_ECHO_REPLY = std::ptr::read_unaligned(buf.as_ptr() as *const ICMP_ECHO_REPLY);
+            (r.Status == 0).then_some(r.RoundTripTime)
+        },
+        SocketAddr::V6(a) => unsafe {
+            let h: HANDLE = Icmp6CreateFile();
+            if h == INVALID_HANDLE_VALUE || h.is_null() {
+                return None;
+            }
+            let mut src: SOCKADDR_IN6 = std::mem::zeroed();
+            src.sin6_family = AF_INET6;
+            let mut dst: SOCKADDR_IN6 = std::mem::zeroed();
+            dst.sin6_family = AF_INET6;
+            dst.sin6_addr.u.Byte = a.ip().octets();
+            dst.Anonymous.sin6_scope_id = a.scope_id();
+            let mut buf = vec![0u8; std::mem::size_of::<ICMPV6_ECHO_REPLY_LH>() + PING_DATA.len() + 8 + 64];
+            let n = Icmp6SendEcho2(
+                h,
+                std::ptr::null_mut(),
+                None,
+                std::ptr::null(),
+                &src,
+                &dst,
+                PING_DATA.as_ptr().cast(),
+                PING_DATA.len() as u16,
+                std::ptr::null(),
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                ms,
+            );
+            IcmpCloseHandle(h);
+            if n == 0 {
+                return None;
+            }
+            let r: ICMPV6_ECHO_REPLY_LH = std::ptr::read_unaligned(buf.as_ptr() as *const ICMPV6_ECHO_REPLY_LH);
+            (r.Status == 0).then_some(r.RoundTripTime)
+        },
+    }
 }
 
 /// Открыт ли TCP-порт (connect с таймаутом). "0.0.0.0", "::" и "" считаются 127.0.0.1.
 pub fn port_open(host: &str, port: u16, timeout: Duration) -> bool {
-    todo!()
+    let host = if matches!(host, "0.0.0.0" | "::" | "") { "127.0.0.1" } else { host };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let Ok(addrs) = (host, port).to_socket_addrs() else { return false };
+    addrs.into_iter().any(|a| TcpStream::connect_timeout(&a, timeout).is_ok())
+}
+
+fn root(hklm: bool) -> HKEY {
+    if hklm {
+        HKEY_LOCAL_MACHINE
+    } else {
+        HKEY_CURRENT_USER
+    }
 }
 
 /// Чтение/запись строковых значений реестра.
 pub fn reg_get_string(hklm: bool, key: &str, value: &str) -> Option<String> {
-    todo!()
+    let k = wide(key);
+    let v = wide(value);
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
+    let mut size = 0u32;
+    unsafe {
+        let rc = RegGetValueW(root(hklm), k.as_ptr(), v.as_ptr(), flags, std::ptr::null_mut(), std::ptr::null_mut(), &mut size);
+        if rc != ERROR_SUCCESS {
+            return None;
+        }
+        // значение могли поменять между вызовами — пробуем ещё пару раз
+        for _ in 0..3 {
+            let mut buf = vec![0u16; (size as usize).div_ceil(2) + 1];
+            let mut cb = (buf.len() * 2) as u32;
+            let rc = RegGetValueW(root(hklm), k.as_ptr(), v.as_ptr(), flags, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut cb);
+            if rc == ERROR_MORE_DATA {
+                size = cb;
+                continue;
+            }
+            if rc != ERROR_SUCCESS {
+                return None;
+            }
+            buf.truncate((cb as usize) / 2);
+            while buf.last() == Some(&0) {
+                buf.pop();
+            }
+            return Some(String::from_utf16_lossy(&buf));
+        }
+    }
+    None
 }
 
 pub fn reg_set_string(hklm: bool, key: &str, value: &str, data: &str) -> Res<()> {
-    todo!()
+    let k = wide(key);
+    let v = wide(value);
+    let d = wide(data);
+    unsafe {
+        let mut hk: HKEY = std::ptr::null_mut();
+        let rc = RegCreateKeyExW(
+            root(hklm),
+            k.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            std::ptr::null(),
+            &mut hk,
+            std::ptr::null_mut(),
+        );
+        if rc != ERROR_SUCCESS {
+            return Err(Error(format!("не удалось открыть раздел реестра {key}: {}", win_error(rc))));
+        }
+        let rc = RegSetValueExW(hk, v.as_ptr(), 0, REG_SZ, d.as_ptr().cast(), (d.len() * 2) as u32);
+        RegCloseKey(hk);
+        if rc != ERROR_SUCCESS {
+            return Err(Error(format!("не удалось записать {value} в реестр: {}", win_error(rc))));
+        }
+    }
+    Ok(())
 }
 
 /// Удалить значение; если его нет — не ошибка.
 pub fn reg_delete_value(hklm: bool, key: &str, value: &str) -> Res<()> {
-    todo!()
+    let k = wide(key);
+    let v = wide(value);
+    unsafe {
+        let mut hk: HKEY = std::ptr::null_mut();
+        let rc = RegOpenKeyExW(root(hklm), k.as_ptr(), 0, KEY_SET_VALUE, &mut hk);
+        if rc == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        if rc != ERROR_SUCCESS {
+            return Err(Error(format!("не удалось открыть раздел реестра {key}: {}", win_error(rc))));
+        }
+        let rc = RegDeleteValueW(hk, v.as_ptr());
+        RegCloseKey(hk);
+        if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
+            return Err(Error(format!("не удалось удалить {value} из реестра: {}", win_error(rc))));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_captures_output_and_code() {
+        let o = run(&["cmd", "/c", "echo hello& exit 3"], Duration::from_secs(10)).unwrap();
+        assert_eq!(o.code, 3);
+        assert_eq!(o.stdout.trim(), "hello");
+        assert!(!o.stdout.contains('\r'));
+    }
+
+    #[test]
+    fn run_timeout_kills() {
+        let t0 = std::time::Instant::now();
+        let e = run(&["ping", "-n", "30", "127.0.0.1"], Duration::from_millis(1500)).unwrap_err();
+        assert_eq!(e.0, "ping не ответил за 1.5 с");
+        assert!(t0.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn run_missing_exe_is_error() {
+        assert!(run(&["no-such-tool-pipo.exe"], Duration::from_secs(5)).is_err());
+    }
+
+    #[test]
+    fn own_process_is_visible() {
+        let me = std::env::current_exe().unwrap();
+        let name = me.file_name().unwrap().to_string_lossy().to_uppercase();
+        assert!(process_running(&name));
+        assert!(!process_running("no-such-process-pipo.exe"));
+    }
+
+    #[test]
+    fn ping_localhost() {
+        assert!(ping("127.0.0.1", Duration::from_secs(2)).is_some());
+        assert!(ping("", Duration::from_millis(200)).is_none());
+    }
+
+    #[test]
+    fn port_open_sees_listener() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        assert!(port_open("0.0.0.0", port, Duration::from_secs(1)));
+        drop(l);
+        assert!(!port_open("127.0.0.1", port, Duration::from_millis(300)));
+    }
+
+    #[test]
+    fn registry_roundtrip_in_hkcu() {
+        let key = format!(r"Software\PipoAlexeyTest-{}", std::process::id());
+        reg_set_string(false, &key, "v", "значение \"с кавычками\"").unwrap();
+        assert_eq!(reg_get_string(false, &key, "v").as_deref(), Some("значение \"с кавычками\""));
+        reg_delete_value(false, &key, "v").unwrap();
+        reg_delete_value(false, &key, "v").unwrap(); // второй раз — не ошибка
+        assert_eq!(reg_get_string(false, &key, "v"), None);
+        reg_delete_value(false, r"Software\PipoAlexeyNoSuchKey", "v").unwrap();
+        unsafe {
+            windows_sys::Win32::System::Registry::RegDeleteKeyW(HKEY_CURRENT_USER, wide(&key).as_ptr());
+        }
+    }
+
+    #[test]
+    fn curl_path_in_system32() {
+        assert!(curl_path().ends_with(r"System32\curl.exe"));
+    }
+
+    #[test]
+    fn file_version_of_system_exe() {
+        let v = file_version(&PathBuf::from(std::env::var("SystemRoot").unwrap()).join(r"System32\cmd.exe"));
+        assert!(v.is_some_and(|v| v.split('.').count() == 4));
+        assert_eq!(file_version(Path::new(r"C:\no\such.exe")), None);
+    }
+
+    #[test]
+    fn win_error_has_no_suffix() {
+        assert!(!win_error(5).contains("os error"));
+    }
 }

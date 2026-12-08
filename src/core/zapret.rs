@@ -1,18 +1,35 @@
 //! Работа с установленным запретом (ядро zapret2, winws2.exe), наборы стратегий Flowseal и kinlay0,
 //! игровой фильтр, YouTube WS, режим IPSet, служба `zapret`.
-//! КОНТРАКТ: сигнатуры ниже общие; реализация переносится из app/zapret.py.
-//! Службой управлять через API SCM (OpenSCManager/CreateService/ChangeServiceConfig/StartService/
-//! ControlService/DeleteService), а не через sc.exe; поведение и тексты ошибок — как в Python.
-#![allow(unused)]
+//! Перенесено из app/zapret.py. Службой управляем через API SCM (OpenSCManager/CreateService/
+//! ChangeServiceConfig/StartService/ControlService/DeleteService), а не через sc.exe.
+//!
+//! Стратегии берутся из двух наборов, и в интерфейсе это один общий список:
+//!   * Flowseal — основная папка: в ней списки, игровой фильтр, YouTube WS, сплит;
+//!   * kinlay0 — своя папка со своими winws2.exe и lua; её .bat показываются с пометкой « [kinlay0]»,
+//!     а списки и настройки берут из основной папки.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use super::Res;
+use windows_sys::Win32::System::Services::{
+    ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
+    OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceStatus, StartServiceW, QUERY_SERVICE_CONFIGW,
+    SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
+    SERVICE_CHANGE_CONFIG, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONTROL_STOP, SERVICE_DEMAND_START,
+    SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_NO_CHANGE, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS,
+    SERVICE_START, SERVICE_STATUS, SERVICE_STOP, SERVICE_WIN32_OWN_PROCESS,
+};
+
+use super::settings::{self, read_text, write_text_atomic};
+use super::winutil::{self, wide};
+use super::{Error, Res};
+use crate::bail;
 
 pub const SERVICE: &str = "zapret";
 pub const STRATEGY_REG_KEY: &str = r"SYSTEM\CurrentControlSet\Services\zapret";
 pub const STRATEGY_REG_VALUE: &str = "zapret-discord-youtube";
 pub const WINWS_EXE: &str = "winws2.exe";
+/// winws.exe — zapret 1 из Flowseal до 2.0: пока папку не обновили, его ещё можно встретить запущенным
 pub const LEGACY_EXE: &str = "winws.exe";
 pub const FLOWSEAL_REPO: &str = "Flowseal/zapret-discord-youtube";
 pub const FLOWSEAL_VERSION_URL: &str = "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main/.service/version.txt";
@@ -21,42 +38,176 @@ pub const KINLAY_VERSION_URL: &str = "https://raw.githubusercontent.com/kinlay0/
 pub const KINLAY_TAG: &str = " [kinlay0]";
 pub const PLACEHOLDER_IP: &str = "203.0.113.113/32";
 pub const PLACEHOLDER_DOMAIN: &str = "domain.example.abc";
+/// порт-заглушка, которую service.bat подставляет при выключенном игровом фильтре
 pub const GAME_FILTER_OFF_PORT: &str = "12";
 pub const DEFAULT_GAME_RANGE: &str = "1024-65535";
+
+const DRIVERS: [&str; 2] = ["WinDivert", "WinDivert14"];
+const DELETE_ACCESS: u32 = 0x0001_0000;
+const ERROR_SERVICE_ALREADY_RUNNING: u32 = 1056;
 
 pub fn winws_exe(root: &Path) -> PathBuf {
     root.join("bin").join(WINWS_EXE)
 }
 
 pub fn winws_running() -> bool {
-    todo!()
+    [WINWS_EXE, LEGACY_EXE].iter().any(|e| winutil::process_running(e))
 }
 
 pub fn kill_winws() {
-    todo!()
+    for exe in [WINWS_EXE, LEGACY_EXE] {
+        if winutil::process_running(exe) {
+            winutil::kill_process(exe);
+        }
+    }
+}
+
+// ---------- наборы стратегий ----------
+
+/// Сравнимый вид пути: настоящий (если папка есть) или абсолютный, без учёта регистра.
+fn path_key(p: &Path) -> String {
+    let full = std::fs::canonicalize(p).or_else(|_| std::path::absolute(p)).unwrap_or_else(|_| p.to_path_buf());
+    let s = full.to_string_lossy().replace('/', "\\");
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    s.trim_end_matches('\\').to_lowercase()
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    path_key(a) == path_key(b)
 }
 
 /// Папка набора kinlay0; None — если в настройках та же папка, что и основная.
 pub fn kinlay0_dir(zdir: &Path) -> Option<PathBuf> {
-    todo!()
+    kinlay0_of(zdir, &settings::kinlay0_dir())
+}
+
+fn kinlay0_of(zdir: &Path, kdir: &Path) -> Option<PathBuf> {
+    (!same_dir(kdir, zdir)).then(|| kdir.to_path_buf())
 }
 
 pub fn local_version(root: &Path) -> Option<String> {
-    todo!()
+    if let Ok(text) = read_text(&root.join("service.bat")) {
+        if let Some(v) = find_local_version(&text) {
+            return Some(v);
+        }
+    }
+    let v = std::fs::read_to_string(root.join("version.txt")).ok()?;
+    let v = v.trim_start_matches('\u{feff}').trim();
+    (!v.is_empty()).then(|| v.to_owned())
+}
+
+/// `set\s+"LOCAL_VERSION=([^"]+)"` — первое совпадение.
+fn find_local_version(text: &str) -> Option<String> {
+    let mut from = 0;
+    while let Some(i) = text[from..].find("set") {
+        let at = from + i;
+        from = at + 3;
+        let rest = &text[at + 3..];
+        let trimmed = rest.trim_start();
+        if trimmed.len() == rest.len() {
+            continue; // нужен хотя бы один пробел
+        }
+        let Some(val) = trimmed.strip_prefix("\"LOCAL_VERSION=") else { continue };
+        let Some(end) = val.find('"') else { continue };
+        if end == 0 {
+            continue;
+        }
+        return Some(val[..end].trim().to_owned());
+    }
+    None
 }
 
 pub fn is_legacy(root: &Path) -> bool {
-    todo!()
+    root.join("bin").join(LEGACY_EXE).is_file() && !winws_exe(root).is_file()
+}
+
+/// Как в service.bat: числа дополняются нулями до 8 знаков и сравниваются как строки.
+fn natural_key(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 8);
+    let mut digits = String::new();
+    let flush = |digits: &mut String, out: &mut String| {
+        if !digits.is_empty() {
+            for _ in digits.chars().count()..8 {
+                out.push('0');
+            }
+            out.push_str(digits);
+            digits.clear();
+        }
+    };
+    for c in name.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+        } else {
+            flush(&mut digits, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut digits, &mut out);
+    out.to_lowercase()
+}
+
+/// Имена .bat-стратегий набора без расширения, как их показывает service.bat.
+fn pack_names(root: &Path) -> Vec<String> {
+    if !winws_exe(root).is_file() {
+        return Vec::new();
+    }
+    // рядом могли остаться .bat от zapret 1 — их не показываем
+    let check = root.join("bin").join(LEGACY_EXE).is_file();
+    let Ok(rd) = std::fs::read_dir(root) else { return Vec::new() };
+    let mut names: Vec<String> = Vec::new();
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let lower = name.to_lowercase();
+        if !lower.ends_with(".bat") || lower.starts_with("service") {
+            continue;
+        }
+        if !e.path().is_file() {
+            continue;
+        }
+        if check {
+            match read_text(&e.path()) {
+                Ok(t) if t.to_lowercase().contains(WINWS_EXE) => {}
+                _ => continue,
+            }
+        }
+        names.push(name[..name.len() - 4].to_owned());
+    }
+    names.sort_by_key(|n| n.to_lowercase());
+    names.sort_by_cached_key(|n| natural_key(n));
+    names
 }
 
 /// Общий список: сначала Flowseal, потом kinlay0 с пометкой « [kinlay0]».
 pub fn list_strategies(zdir: &Path) -> Vec<String> {
-    todo!()
+    list_in(zdir, kinlay0_dir(zdir).as_deref())
+}
+
+fn list_in(zdir: &Path, kdir: Option<&Path>) -> Vec<String> {
+    let mut names = pack_names(zdir);
+    if let Some(k) = kdir {
+        names.extend(pack_names(k).into_iter().map(|n| n + KINLAY_TAG));
+    }
+    names
 }
 
 pub fn strategy_pack(zdir: &Path, strategy: &str) -> PathBuf {
-    todo!()
+    pack_in(zdir, kinlay0_dir(zdir).as_deref(), strategy)
 }
+
+fn pack_in(zdir: &Path, kdir: Option<&Path>, strategy: &str) -> PathBuf {
+    match kdir {
+        Some(k) if strategy.ends_with(KINLAY_TAG) => k.to_path_buf(),
+        _ => zdir.to_path_buf(),
+    }
+}
+
+fn bat_in(zdir: &Path, kdir: Option<&Path>, strategy: &str) -> PathBuf {
+    let root = pack_in(zdir, kdir, strategy);
+    let name = if root != zdir { &strategy[..strategy.len() - KINLAY_TAG.len()] } else { strategy };
+    root.join(format!("{name}.bat"))
+}
+
+// ---------- игровой фильтр ----------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameFilter {
@@ -72,28 +223,177 @@ impl Default for GameFilter {
     }
 }
 
+impl GameFilter {
+    fn tcp_value(&self) -> &str {
+        if matches!(self.mode.as_str(), "all" | "tcp") { &self.tcp } else { GAME_FILTER_OFF_PORT }
+    }
+
+    fn udp_value(&self) -> &str {
+        if matches!(self.mode.as_str(), "all" | "udp") { &self.udp } else { GAME_FILTER_OFF_PORT }
+    }
+}
+
+/// `^[1-9]\d{0,4}$`
+fn port_number(s: &str) -> Option<u32> {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 5 || b[0] == b'0' || !b.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    s.parse().ok()
+}
+
 /// "1024-65535" / "1024-1934,1936-65535" без пробелов, или None — если неверно.
 pub fn validate_range(value: &str) -> Option<String> {
-    todo!()
+    let value = value.replace(' ', "");
+    if value.is_empty() {
+        return None;
+    }
+    for item in value.split(',') {
+        let (a, b) = match item.split_once('-') {
+            Some((a, b)) => (port_number(a)?, port_number(b)?),
+            None => {
+                let a = port_number(item)?;
+                (a, a)
+            }
+        };
+        if a > 65535 || b > 65535 || a > b {
+            return None;
+        }
+    }
+    Some(value)
+}
+
+fn game_filter_file(zdir: &Path) -> PathBuf {
+    zdir.join("utils").join("game_filter.enabled")
+}
+
+/// Строки как str.splitlines() в Python.
+pub(crate) fn py_lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(text);
+    std::iter::from_fn(move || {
+        let s = rest?;
+        if s.is_empty() {
+            rest = None;
+            return None;
+        }
+        let is_break = |c: char| matches!(c, '\n' | '\r' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' | '\u{85}' | '\u{2028}' | '\u{2029}');
+        match s.char_indices().find(|&(_, c)| is_break(c)) {
+            Some((i, c)) => {
+                let mut next = i + c.len_utf8();
+                if c == '\r' && s[next..].starts_with('\n') {
+                    next += 1;
+                }
+                rest = Some(&s[next..]);
+                Some(&s[..i])
+            }
+            None => {
+                rest = None;
+                Some(s)
+            }
+        }
+    })
 }
 
 pub fn read_game_filter(zdir: &Path) -> GameFilter {
-    todo!()
+    let mut gf = GameFilter::default();
+    let Ok(text) = read_text(&game_filter_file(zdir)) else { return gf };
+    let mut mode = "disabled".to_owned();
+    for raw in py_lines(&text) {
+        let (key, val) = raw.trim().split_once('=').unwrap_or((raw.trim(), ""));
+        let (key, val) = (key.trim().to_lowercase(), val.trim());
+        match key.as_str() {
+            "mode" => mode = val.to_lowercase(),
+            "all" => mode = "all".into(),
+            "tcp" | "udp" => {
+                if val.is_empty() {
+                    mode = key.clone();
+                } else if let Some(v) = validate_range(val) {
+                    if key == "tcp" {
+                        gf.tcp = v;
+                    } else {
+                        gf.udp = v;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    gf.mode = if matches!(mode.as_str(), "all" | "tcp" | "udp") { mode } else { "disabled".into() };
+    gf
 }
 
 pub fn write_game_filter(zdir: &Path, gf: &GameFilter) -> Res<()> {
-    todo!()
+    write_text_atomic(&game_filter_file(zdir), &format!("mode={}\ntcp={}\nudp={}\n", gf.mode, gf.tcp, gf.udp))
 }
+
+// ---------- YouTube WS ----------
 
 pub const YOUTUBE_WS_MODES: [&str; 4] = ["disabled", "ws-disorder", "ws-disorder2", "ws-fake"];
 
+fn youtube_ws_action(mode: &str) -> Option<(&'static str, &'static str)> {
+    Some(match mode {
+        "ws-fake" => (
+            "--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 \
+             --lua-desync=multidisorder:pos=1,midsld:ip_id=zero",
+            "--blob=gz:0x00000000",
+        ),
+        "ws-disorder" => ("--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero", ""),
+        "ws-disorder2" => ("--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero", ""),
+        _ => return None,
+    })
+}
+
+fn youtube_ws_file(zdir: &Path) -> PathBuf {
+    zdir.join("utils").join("youtube_ws.enabled")
+}
+
+/// Режим YouTube WS: если файла ещё нет — ws-disorder (как в service.bat).
 pub fn read_youtube_ws(zdir: &Path) -> String {
-    todo!()
+    let Ok(text) = read_text(&youtube_ws_file(zdir)) else { return "ws-disorder".into() };
+    for raw in py_lines(&text) {
+        let (key, val) = raw.trim().split_once('=').unwrap_or((raw.trim(), ""));
+        if key.trim().to_lowercase() == "mode" {
+            let mode = val.trim().to_lowercase();
+            return if YOUTUBE_WS_MODES.contains(&mode.as_str()) { mode } else { "disabled".into() };
+        }
+    }
+    "disabled".into()
 }
 
 pub fn write_youtube_ws(zdir: &Path, mode: &str) -> Res<()> {
-    todo!()
+    if !YOUTUBE_WS_MODES.contains(&mode) {
+        bail!("неизвестный режим YouTube WS: {mode}");
+    }
+    write_text_atomic(&youtube_ws_file(zdir), &format!("mode={mode}\n"))
 }
+
+fn dir_prefix(p: &Path) -> String {
+    p.to_string_lossy().trim_end_matches(['\\', '/']).to_owned() + "\\"
+}
+
+/// (YoutubeWSOptions, YoutubeWSProfile) — так же, как :youtube_ws_status в service.bat.
+/// Режим — из основной папки zdir, lua-скрипты — из папки набора pack.
+fn youtube_ws_vars(zdir: &Path, pack: &Path) -> (String, String) {
+    let mode = read_youtube_ws(zdir);
+    let Some((actions, extra)) = youtube_ws_action(&mode) else { return (String::new(), String::new()) };
+    let lua = dir_prefix(pack) + "lua\\";
+    let mut opts = format!(
+        "--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@\"{lua}wssize-compensate.lua\" --lua-init=@\"{lua}wssize-retry.lua\""
+    );
+    if !extra.is_empty() {
+        opts.push(' ');
+        opts.push_str(extra);
+    }
+    let prof = format!(
+        "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all \
+         --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate \
+         --in-range=x --lua-desync=wssize:wsize=1:scale=1 \
+         --payload=tls_client_hello {actions} --new"
+    );
+    (opts, prof)
+}
+
+// ---------- режим IPSet ----------
 
 pub fn ipset_all(zdir: &Path) -> PathBuf {
     zdir.join("lists").join("ipset-all.txt")
@@ -101,67 +401,463 @@ pub fn ipset_all(zdir: &Path) -> PathBuf {
 
 /// loaded | none | any — как считает service.bat.
 pub fn ipset_mode(zdir: &Path) -> String {
-    todo!()
+    let Ok(text) = read_text(&ipset_all(zdir)) else { return "any".into() };
+    if text.is_empty() {
+        return "any".into();
+    }
+    if text.contains(PLACEHOLDER_IP) { "none" } else { "loaded" }.into()
 }
 
+// ---------- разбор .bat ----------
+
 /// Аргументы winws2.exe из строки `start ... winws2.exe ... ^` (ошибка — нет такой строки).
+/// Пустые строки внутри команды пропускаем: у zapret2 блоки опций разделены пустыми строками.
 pub fn extract_winws_command(bat_text: &str) -> Res<String> {
-    todo!()
+    let mut parts: Vec<String> = Vec::new();
+    let mut capture = false;
+    for line in py_lines(bat_text) {
+        let mut s = line.trim();
+        if !capture {
+            let lower = s.to_ascii_lowercase();
+            let Some(i) = lower.find("winws2.exe") else { continue };
+            if !s.to_lowercase().starts_with("start") {
+                continue;
+            }
+            capture = true;
+            s = &s[i + "winws2.exe".len()..];
+            if let Some(r) = s.strip_prefix('"') {
+                s = r;
+            }
+        } else if s.is_empty() {
+            continue;
+        }
+        let cont = s.ends_with('^');
+        if cont {
+            s = &s[..s.len() - 1];
+        }
+        if !s.trim().is_empty() {
+            parts.push(s.trim().to_owned());
+        }
+        if !cont {
+            break;
+        }
+    }
+    if !capture {
+        bail!("в файле нет строки запуска winws2.exe");
+    }
+    Ok(parts.join(" "))
+}
+
+/// Снимаем экранирование cmd (^x -> x) вне кавычек.
+fn cmd_unescape(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut in_quote = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let mut c = chars[i];
+        if c == '"' {
+            in_quote = !in_quote;
+        } else if c == '^' && !in_quote && i + 1 < chars.len() {
+            i += 1;
+            c = chars[i];
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+fn split_args(s: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let (mut in_quote, mut has) = (false, false);
+    for c in s.chars() {
+        if c == '"' {
+            in_quote = !in_quote;
+            cur.push(c);
+            has = true;
+        } else if c.is_whitespace() && !in_quote {
+            if has {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            cur.clear();
+            has = false;
+        } else {
+            cur.push(c);
+            has = true;
+        }
+    }
+    if has {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+/// `%([A-Za-z_][A-Za-z0-9_]*)%` → значение; неизвестное имя — ошибка.
+fn substitute_vars(cmd: &str, lookup: impl Fn(&str) -> Res<String>) -> Res<String> {
+    let mut out = String::with_capacity(cmd.len());
+    let mut rest = cmd;
+    while let Some(i) = rest.find('%') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let name_len = after
+            .char_indices()
+            .take_while(|&(j, c)| c == '_' || c.is_ascii_alphabetic() || (j > 0 && c.is_ascii_digit()))
+            .map(|(j, c)| j + c.len_utf8())
+            .last()
+            .unwrap_or(0);
+        if name_len > 0 && after[name_len..].starts_with('%') {
+            out.push_str(&lookup(&after[..name_len])?);
+            rest = &after[name_len + 1..];
+        } else {
+            out.push('%');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 /// Аргументы winws2.exe стратегии (с "--chdir" первым), как build_args в Python.
 pub fn build_args(zdir: &Path, strategy: &str, gf: &GameFilter) -> Res<Vec<String>> {
-    todo!()
+    build_args_in(zdir, kinlay0_dir(zdir).as_deref(), strategy, gf)
+}
+
+fn build_args_in(zdir: &Path, kdir: Option<&Path>, strategy: &str, gf: &GameFilter) -> Res<Vec<String>> {
+    // только .bat из папок наборов: «..\x» в реестр службы не попадёт
+    if !list_in(zdir, kdir).iter().any(|s| s == strategy) {
+        bail!("нет стратегии «{strategy}»");
+    }
+    let pack = pack_in(zdir, kdir, strategy);
+    let bat = bat_in(zdir, kdir, strategy);
+    let bat_name = bat.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let text = read_text(&bat).map_err(|_| Error(format!("не найдена стратегия {bat_name}")))?;
+    let cmd = extract_winws_command(&text)?;
+    let root = dir_prefix(&pack);
+    let lists = dir_prefix(zdir) + "lists\\";
+    let (yws_opts, yws_prof) = youtube_ws_vars(zdir, &pack);
+    let gamefilter = if gf.mode != "udp" { gf.tcp_value() } else { gf.udp_value() };
+    let cmd = cmd.replace("%~dp0", &root);
+    let cmd = substitute_vars(&cmd, |name| {
+        Ok(match name.to_uppercase().as_str() {
+            "BIN" => root.clone() + "bin\\",
+            // общие списки (сплит, игры, *-user.txt) — из основной папки
+            "LISTS" => lists.clone(),
+            // в .bat это ..\lua\ относительно bin — у службы нужен полный путь
+            "LUA" => root.clone() + "lua\\",
+            "GAMEFILTER" => gamefilter.to_owned(),
+            "GAMEFILTERTCP" => gf.tcp_value().to_owned(),
+            "GAMEFILTERUDP" => gf.udp_value().to_owned(),
+            "YOUTUBEWSOPTIONS" => yws_opts.clone(),
+            "YOUTUBEWSPROFILE" => yws_prof.clone(),
+            _ => bail!("неизвестная переменная %{name}% в {bat_name}"),
+        })
+    })?;
+    let cmd = cmd_unescape(&cmd);
+    // lua/blobs.lua ищет .bin относительно текущей папки, а служба стартует из System32.
+    // --chdir без значения — перейти в папку exe (bin)
+    let mut args = vec!["--chdir".to_owned()];
+    for tok in split_args(&cmd) {
+        let plain = tok.replace('"', "");
+        // кавычки нужны только путям с пробелами; иначе пишем как service.bat
+        args.push(if plain.chars().any(char::is_whitespace) { tok } else { plain });
+    }
+    Ok(args)
 }
 
 pub fn build_bin_path(zdir: &Path, strategy: &str, gf: &GameFilter) -> Res<String> {
-    todo!()
+    build_bin_path_in(zdir, kinlay0_dir(zdir).as_deref(), strategy, gf)
+}
+
+fn build_bin_path_in(zdir: &Path, kdir: Option<&Path>, strategy: &str, gf: &GameFilter) -> Res<String> {
+    let args = build_args_in(zdir, kdir, strategy, gf)?;
+    Ok(format!("\"{}\" {}", winws_exe(&pack_in(zdir, kdir, strategy)).display(), args.join(" ")))
+}
+
+// ---------- служба ----------
+
+/// Описатель SCM или службы, закрывается сам.
+struct Sc(SC_HANDLE);
+
+impl Drop for Sc {
+    fn drop(&mut self) {
+        unsafe {
+            CloseServiceHandle(self.0);
+        }
+    }
+}
+
+fn scm(access: u32) -> Res<Sc> {
+    let h = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), access) };
+    if h.is_null() {
+        bail!("нет доступа к диспетчеру служб: {}", winutil::last_error());
+    }
+    Ok(Sc(h))
+}
+
+fn open_service(name: &str, access: u32) -> Res<Sc> {
+    let m = scm(SC_MANAGER_CONNECT)?;
+    let n = wide(name);
+    let h = unsafe { OpenServiceW(m.0, n.as_ptr(), access) };
+    if h.is_null() {
+        bail!("{}", winutil::last_error());
+    }
+    Ok(Sc(h))
+}
+
+fn state_name(code: u32) -> &'static str {
+    match code {
+        1 => "stopped",
+        2 => "start_pending",
+        3 => "stop_pending",
+        4 => "running",
+        5 => "continue_pending",
+        6 => "pause_pending",
+        7 => "paused",
+        _ => "unknown",
+    }
 }
 
 /// Состояние службы: None — не установлена; иначе stopped | start_pending | stop_pending |
 /// running | continue_pending | pause_pending | paused | unknown.
 pub fn service_state(name: &str) -> Option<String> {
-    todo!()
+    let s = open_service(name, SERVICE_QUERY_STATUS).ok()?;
+    let mut st: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+    if unsafe { QueryServiceStatus(s.0, &mut st) } == 0 {
+        return None;
+    }
+    Some(state_name(st.dwCurrentState).to_owned())
+}
+
+fn state() -> Option<String> {
+    service_state(SERVICE)
 }
 
 pub fn installed_strategy() -> Option<String> {
-    todo!()
+    winutil::reg_get_string(true, STRATEGY_REG_KEY, STRATEGY_REG_VALUE)
+}
+
+fn set_installed_strategy(strategy: &str) -> Res<()> {
+    winutil::reg_set_string(true, STRATEGY_REG_KEY, STRATEGY_REG_VALUE, strategy)
+}
+
+fn wait_state(want: &str, timeout: Duration) -> bool {
+    let end = Instant::now() + timeout;
+    while Instant::now() < end {
+        if state().as_deref() == Some(want) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    state().as_deref() == Some(want)
+}
+
+/// Как :tcp_enable в service.bat — нужно части стратегий.
+fn tcp_timestamps_enable() -> Res<()> {
+    let out = winutil::run(&["netsh", "interface", "tcp", "show", "global"], Duration::from_secs(30))?.stdout.to_lowercase();
+    if !out.lines().any(|l| l.contains("timestamps") && l.contains("enabled")) {
+        winutil::run(&["netsh", "interface", "tcp", "set", "global", "timestamps=enabled"], Duration::from_secs(30))?;
+    }
+    Ok(())
 }
 
 /// Some(true) — AUTO_START, None — службы нет.
 pub fn autostart_enabled() -> Option<bool> {
-    todo!()
+    let s = open_service(SERVICE, SERVICE_QUERY_CONFIG).ok()?;
+    let mut need = 0u32;
+    unsafe {
+        QueryServiceConfigW(s.0, std::ptr::null_mut(), 0, &mut need);
+    }
+    if need == 0 {
+        return None;
+    }
+    // буфер из u64 — чтобы структура легла выровненной
+    let mut buf = vec![0u64; (need as usize).div_ceil(8)];
+    let cfg = buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW;
+    if unsafe { QueryServiceConfigW(s.0, cfg, (buf.len() * 8) as u32, &mut need) } == 0 {
+        return None;
+    }
+    Some(unsafe { (*cfg).dwStartType } == SERVICE_AUTO_START)
+}
+
+fn start_type(auto: bool) -> u32 {
+    if auto { SERVICE_AUTO_START } else { SERVICE_DEMAND_START }
+}
+
+/// ChangeServiceConfig: None — не менять.
+fn change_config(bin_path: Option<&str>, start: Option<u32>) -> Res<()> {
+    let s = open_service(SERVICE, SERVICE_CHANGE_CONFIG).map_err(|e| Error(format!("не удалось изменить службу: {e}")))?;
+    let bin = bin_path.map(wide);
+    let ok = unsafe {
+        ChangeServiceConfigW(
+            s.0,
+            SERVICE_NO_CHANGE,
+            start.unwrap_or(SERVICE_NO_CHANGE),
+            SERVICE_NO_CHANGE,
+            bin.as_ref().map_or(std::ptr::null(), |b| b.as_ptr()),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if ok == 0 {
+        bail!("не удалось изменить службу: {}", winutil::last_error());
+    }
+    Ok(())
 }
 
 pub fn set_autostart(enabled: bool) -> Res<()> {
-    todo!()
+    if state().is_none() {
+        bail!("служба не установлена");
+    }
+    change_config(None, Some(start_type(enabled)))
+}
+
+fn create_service(bin_path: &str, auto: bool) -> Res<()> {
+    let m = scm(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE).map_err(|e| Error(format!("не удалось создать службу: {e}")))?;
+    let (name, display, bin) = (wide(SERVICE), wide("zapret"), wide(bin_path));
+    let h = unsafe {
+        CreateServiceW(
+            m.0,
+            name.as_ptr(),
+            display.as_ptr(),
+            SERVICE_ALL_ACCESS,
+            SERVICE_WIN32_OWN_PROCESS,
+            start_type(auto),
+            SERVICE_ERROR_NORMAL,
+            bin.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if h.is_null() {
+        bail!("не удалось создать службу: {}", winutil::last_error());
+    }
+    let s = Sc(h);
+    let mut text = wide("Zapret DPI bypass software");
+    let desc = SERVICE_DESCRIPTIONW { lpDescription: text.as_mut_ptr() };
+    // описание — не главное: как и `sc description`, его ошибку не проверяем
+    unsafe {
+        ChangeServiceConfig2W(s.0, SERVICE_CONFIG_DESCRIPTION, &desc as *const _ as *const core::ffi::c_void);
+    }
+    Ok(())
 }
 
 /// autostart=None — для новой службы выключен, для существующей не меняется.
 pub fn install_service(zdir: &Path, strategy: &str, start: bool, autostart: Option<bool>) -> Res<()> {
-    todo!()
+    let exe = winws_exe(&strategy_pack(zdir, strategy));
+    if !exe.exists() {
+        bail!("нет {}", exe.display());
+    }
+    let bin_path = build_bin_path(zdir, strategy, &read_game_filter(zdir))?;
+    tcp_timestamps_enable()?;
+    if state().is_none() {
+        create_service(&bin_path, autostart == Some(true))?;
+    } else {
+        change_config(Some(&bin_path), autostart.map(start_type))?;
+    }
+    set_installed_strategy(strategy)?;
+    if start {
+        start_service()?;
+    }
+    Ok(())
 }
 
 /// Пересобрать binPath установленной службы. true — служба запущена, нужен перезапуск.
 pub fn reconfigure_service(zdir: &Path) -> Res<bool> {
-    todo!()
+    let strategy = installed_strategy();
+    let Some(strategy) = strategy.filter(|s| !s.is_empty()) else { return Ok(false) };
+    if state().is_none() {
+        return Ok(false);
+    }
+    let bin_path = build_bin_path(zdir, &strategy, &read_game_filter(zdir))?;
+    change_config(Some(&bin_path), None)?;
+    Ok(state().as_deref() == Some("running"))
 }
 
 pub fn start_service() -> Res<()> {
-    todo!()
+    if winws_running() && state().as_deref() != Some("running") {
+        bail!("winws уже запущен отдельно (через .bat). Закройте его или нажмите «Остановить».");
+    }
+    tcp_timestamps_enable()?;
+    let s = open_service(SERVICE, SERVICE_START).map_err(|e| Error(format!("не удалось запустить службу: {e}")))?;
+    if unsafe { StartServiceW(s.0, 0, std::ptr::null()) } == 0 {
+        let code = winutil::last_error_code();
+        if code != ERROR_SERVICE_ALREADY_RUNNING {
+            bail!("не удалось запустить службу: {}", winutil::win_error(code));
+        }
+    }
+    drop(s);
+    if !wait_state("running", Duration::from_secs(10)) {
+        bail!("служба не запустилась — посмотрите «Диагностику» в service.bat");
+    }
+    Ok(())
 }
 
-/// Остановить службу и winws; stop_driver — ещё и WinDivert.
+/// Попросить службу остановиться; ошибки не важны (как `sc stop` в Python).
+fn stop_service(name: &str) {
+    if let Ok(s) = open_service(name, SERVICE_STOP) {
+        let mut st: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+        unsafe {
+            ControlService(s.0, SERVICE_CONTROL_STOP, &mut st);
+        }
+    }
+}
+
+fn delete_service(name: &str) -> Res<()> {
+    let s = open_service(name, DELETE_ACCESS).map_err(|e| Error(format!("не удалось удалить службу: {e}")))?;
+    if unsafe { DeleteService(s.0) } == 0 {
+        bail!("не удалось удалить службу: {}", winutil::last_error());
+    }
+    Ok(())
+}
+
+/// Остановить службу и winws; stop_driver — ещё и WinDivert
+/// (для обновления файлов: драйвер грузится из папки того, кто его запустил).
 pub fn stop_all(stop_driver: bool) -> Res<()> {
-    todo!()
+    if !matches!(state().as_deref(), None | Some("stopped")) {
+        stop_service(SERVICE);
+        wait_state("stopped", Duration::from_secs(15));
+    }
+    if winws_running() {
+        kill_winws();
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    if stop_driver {
+        for drv in DRIVERS {
+            if !matches!(service_state(drv).as_deref(), None | Some("stopped")) {
+                stop_service(drv);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Ok(())
 }
 
 pub fn restart_service() -> Res<()> {
-    todo!()
+    stop_all(false)?;
+    start_service()
 }
 
 pub fn remove_service() -> Res<()> {
-    todo!()
+    stop_all(false)?;
+    if state().is_some() {
+        delete_service(SERVICE)?;
+    }
+    for drv in DRIVERS {
+        if service_state(drv).is_some() {
+            stop_service(drv);
+            let _ = delete_service(drv);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -177,7 +873,31 @@ pub struct Pack {
 }
 
 pub fn packs_info(zdir: &Path) -> Vec<Pack> {
-    todo!()
+    packs_in(zdir, kinlay0_dir(zdir).as_deref())
+}
+
+fn packs_in(zdir: &Path, kdir: Option<&Path>) -> Vec<Pack> {
+    let mut out = vec![Pack {
+        id: "flowseal".into(),
+        title: "Flowseal".into(),
+        dir: zdir.display().to_string(),
+        installed: winws_exe(zdir).is_file(),
+        legacy: is_legacy(zdir),
+        version: local_version(zdir),
+        count: pack_names(zdir).len(),
+    }];
+    if let Some(k) = kdir {
+        out.push(Pack {
+            id: "kinlay0".into(),
+            title: "kinlay0".into(),
+            dir: k.display().to_string(),
+            installed: winws_exe(k).is_file(),
+            legacy: false,
+            version: local_version(k),
+            count: pack_names(k).len(),
+        });
+    }
+    out
 }
 
 /// Всё о запрете для окна (как zapret.status() в Python).
@@ -200,5 +920,343 @@ pub struct Status {
 }
 
 pub fn status(zdir: &Path) -> Status {
-    todo!()
+    let service = state();
+    let kdir = kinlay0_dir(zdir);
+    let strategies = list_in(zdir, kdir.as_deref());
+    let installed = service.is_some();
+    Status {
+        dir: zdir.display().to_string(),
+        exists: !strategies.is_empty(),
+        version: local_version(zdir),
+        packs: packs_in(zdir, kdir.as_deref()),
+        service,
+        strategy: if installed { installed_strategy() } else { None },
+        autostart: installed && autostart_enabled() == Some(true),
+        winws_running: winws_running(),
+        strategies,
+        game_filter: read_game_filter(zdir),
+        ipset_mode: ipset_mode(zdir),
+        youtube_ws: read_youtube_ws(zdir),
+    }
+}
+
+// ---------- для тестов других модулей ----------
+
+/// Временная папка запрета как в tests/test_core.py (make_zapret) — общая для тестов split/suspend.
+#[cfg(test)]
+pub(crate) mod testkit {
+    use std::path::{Path, PathBuf};
+
+    pub const BAT: &str = r#"@echo off
+cd /d "%~dp0"
+set "BIN=%~dp0bin\"
+set "LISTS=%~dp0lists\"
+start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp=80,443,%GameFilterTCP% --wf-udp=443,%GameFilterUDP% ^
+--filter-tcp=443 --hostlist="%LISTS%list-general.txt" --dpi-desync=fake --dpi-desync-fake-tls="%BIN%tls.bin" --new ^
+--filter-udp=%GameFilterUDP% --ipset="%LISTS%ipset-all.txt" --dpi-desync-fake-tls=^! --dpi-desync-cutoff=n2
+"#;
+
+    /// Уникальная пустая папка во временной.
+    pub fn temp_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let d = std::env::temp_dir().join(format!("pipo-test-{tag}-{}-{n}-{t}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    pub fn write(p: &Path, text: &str) {
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(p, text).unwrap();
+    }
+
+    pub fn make_zapret(root: &Path) -> PathBuf {
+        let z = root.join("Zapret");
+        for d in ["bin", "lists", "utils"] {
+            std::fs::create_dir_all(z.join(d)).unwrap();
+        }
+        std::fs::write(z.join("bin").join("winws2.exe"), b"old-winws").unwrap();
+        write(&z.join("service.bat"), "@echo off\nset \"LOCAL_VERSION=1.10.4\"\n");
+        write(&z.join("general.bat"), BAT);
+        write(&z.join("general (ALT).bat"), BAT);
+        let l = z.join("lists");
+        let base: Vec<String> = (1..200).map(|i| format!("10.{i}.0.0/16")).collect();
+        let iracing = ["3.2.66.0/23", "10.5.0.0/16"]; // одна подсеть уже есть в базе
+        write(&l.join("ipset-all.txt.pre-iracing"), &(base.join("\n") + "\n"));
+        let mut merged = base.clone();
+        merged.push("3.2.66.0/23".into());
+        write(&l.join("ipset-all.txt"), &(merged.join("\n") + "\n"));
+        write(&l.join("ipset-all.txt.backup"), &(merged.join("\n") + "\n"));
+        write(&l.join("ipset-iracing.txt"), &(iracing.join("\n") + "\n"));
+        write(&l.join("ipset-exclude-user.txt"), &format!("{}\n", super::PLACEHOLDER_IP));
+        write(&l.join("list-general-user.txt"), "# Never leave this file empty\ndomain.example.abc\nmy-blocked.org\n");
+        write(&l.join("list-exclude-user.txt"), "domain.example.abc\n");
+        write(&l.join("ipset-exclude.txt"), "10.0.0.0/8\n");
+        write(&z.join("utils").join("game_filter.enabled"), "all\n");
+        z
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testkit::*;
+    use super::*;
+
+    /// Как сборка kinlay0: блоки опций разделены пустыми строками, пути относительно bin.
+    const BAT2: &str = r#"@echo off
+set "BIN=%~dp0bin\"
+set "LISTS=..\lists\"
+set "LUA=..\lua\"
+cd /d "%BIN%"
+
+start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% --wf-udp-out=443,%GameFilterUDP% %YoutubeWSOptions% ^
+
+--lua-init=@"%LUA%zapret-lib.lua" ^
+--lua-init=@"%LUA%zapret-antidpi.lua" ^
+
+%YoutubeWSProfile% ^
+--name="domain tls" ^
+--filter-tcp=80,443 ^
+--hostlist="%LISTS%list-general.txt" ^
+--payload=tls_client_hello ^
+--lua-desync=fake:blob=tls_google:repeats=6 ^
+--lua-desync=multisplit:pos=2
+"#;
+
+    struct Fx {
+        tmp: PathBuf,
+        z: PathBuf,
+        z2: PathBuf,
+    }
+
+    impl Drop for Fx {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.tmp);
+        }
+    }
+
+    fn fx() -> Fx {
+        let tmp = temp_dir("zapret");
+        let z = make_zapret(&tmp);
+        let z2 = tmp.join("Zapret2");
+        for d in ["bin", "lists", "lua", "utils"] {
+            std::fs::create_dir_all(z2.join(d)).unwrap();
+        }
+        std::fs::write(z2.join("bin").join("winws2.exe"), b"winws2").unwrap();
+        write(&z2.join("service.bat"), "@echo off\nset \"LOCAL_VERSION=1.1.5\"\n");
+        write(&z2.join("general (SIMPLE FAKE).bat"), BAT2);
+        write(&z2.join("general (ALT14).bat"), BAT2);
+        write(&z2.join("lists").join("ipset-all.txt"), "192.0.2.0/24\n");
+        Fx { tmp, z, z2 }
+    }
+
+    fn gf(mode: &str, tcp: &str, udp: &str) -> GameFilter {
+        GameFilter { mode: mode.into(), tcp: tcp.into(), udp: udp.into() }
+    }
+
+    fn tag(s: &str) -> String {
+        s.to_owned() + KINLAY_TAG
+    }
+
+    #[test]
+    fn strategy_outside_zapret_dir_refused() {
+        let f = fx();
+        write(&f.tmp.join("evil.bat"), BAT);
+        assert!(build_args_in(&f.z, None, "../evil", &gf("all", DEFAULT_GAME_RANGE, DEFAULT_GAME_RANGE)).is_err());
+    }
+
+    #[test]
+    fn args_substitution() {
+        let f = fx();
+        let args = build_args_in(&f.z, None, "general", &gf("udp", "1024-65535", "50000-60000")).unwrap();
+        let joined = args.join(" ");
+        assert!(joined.contains("--wf-tcp=80,443,12"), "{joined}"); // TCP выключен -> заглушка 12
+        assert!(joined.contains("--wf-udp=443,50000-60000"));
+        assert!(args.contains(&format!("--hostlist={}\\lists\\list-general.txt", f.z.display())));
+        assert!(args.contains(&"--dpi-desync-fake-tls=!".to_owned())); // ^! -> !
+        assert!(!joined.contains('^'));
+        assert!(!joined.contains('%'));
+    }
+
+    #[test]
+    fn path_with_spaces_keeps_quotes() {
+        let f = fx();
+        let z2 = f.tmp.join("My Zapret");
+        for d in ["bin", "lists"] {
+            std::fs::create_dir_all(z2.join(d)).unwrap();
+        }
+        std::fs::copy(f.z.join("bin").join("winws2.exe"), z2.join("bin").join("winws2.exe")).unwrap();
+        std::fs::copy(f.z.join("general.bat"), z2.join("general.bat")).unwrap();
+        let args = build_args_in(&z2, None, "general", &GameFilter::default()).unwrap();
+        assert!(args.contains(&format!("--hostlist=\"{}\\lists\\list-general.txt\"", z2.display())), "{args:?}");
+    }
+
+    #[test]
+    fn unknown_variable() {
+        let f = fx();
+        write(&f.z.join("bad.bat"), "start \"x\" \"%BIN%winws2.exe\" --x=%FOO%\n");
+        let e = build_args_in(&f.z, None, "bad", &GameFilter::default()).unwrap_err();
+        assert_eq!(e.0, "неизвестная переменная %FOO% в bad.bat");
+    }
+
+    #[test]
+    fn strategy_order_like_service_bat() {
+        let f = fx();
+        assert_eq!(list_in(&f.z, None), ["general", "general (ALT)"]);
+        write(&f.z.join("general (ALT10).bat"), BAT);
+        write(&f.z.join("general (ALT2).bat"), BAT);
+        write(&f.z.join("service_install.bat"), BAT);
+        assert_eq!(list_in(&f.z, None), ["general", "general (ALT)", "general (ALT2)", "general (ALT10)"]);
+    }
+
+    #[test]
+    fn game_filter_roundtrip_and_legacy() {
+        let f = fx();
+        assert_eq!(read_game_filter(&f.z).mode, "all"); // старый формат «all»
+        write_game_filter(&f.z, &gf("tcp", "1024-2000", "3000")).unwrap();
+        assert_eq!(read_game_filter(&f.z), gf("tcp", "1024-2000", "3000"));
+    }
+
+    #[test]
+    fn range_validation() {
+        assert_eq!(validate_range("1024-1934, 1936-65535").as_deref(), Some("1024-1934,1936-65535"));
+        for bad in ["", "0-5", "70000", "500-100", "abc", "1024-"] {
+            assert_eq!(validate_range(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn merged_list_flowseal_first() {
+        let f = fx();
+        assert_eq!(
+            list_in(&f.z, Some(&f.z2)),
+            ["general".to_owned(), "general (ALT)".into(), tag("general (ALT14)"), tag("general (SIMPLE FAKE)")]
+        );
+    }
+
+    #[test]
+    fn pack_of_strategy() {
+        let f = fx();
+        let k = Some(f.z2.as_path());
+        assert_eq!(pack_in(&f.z, k, "general"), f.z);
+        assert_eq!(pack_in(&f.z, k, &tag("general (ALT14)")), f.z2);
+        assert_eq!(bat_in(&f.z, k, &tag("general (ALT14)")), f.z2.join("general (ALT14).bat"));
+    }
+
+    #[test]
+    fn same_folder_means_no_kinlay0() {
+        let f = fx();
+        assert_eq!(kinlay0_of(&f.z, &f.z), None);
+        assert_eq!(kinlay0_of(&f.z, &PathBuf::from(f.z.display().to_string().to_uppercase() + "\\")), None);
+        assert_eq!(kinlay0_of(&f.z, &f.z2), Some(f.z2.clone()));
+    }
+
+    #[test]
+    fn kinlay0_not_installed() {
+        let f = fx();
+        std::fs::remove_file(f.z2.join("bin").join("winws2.exe")).unwrap();
+        assert_eq!(list_in(&f.z, Some(&f.z2)), ["general", "general (ALT)"]);
+    }
+
+    #[test]
+    fn legacy_zapret1_hidden() {
+        let f = fx();
+        std::fs::rename(f.z.join("bin").join("winws2.exe"), f.z.join("bin").join("winws.exe")).unwrap();
+        for n in ["general.bat", "general (ALT).bat"] {
+            let p = f.z.join(n);
+            let t = std::fs::read_to_string(&p).unwrap().replace("winws2.exe", "winws.exe");
+            std::fs::write(&p, t).unwrap();
+        }
+        assert!(is_legacy(&f.z));
+        assert_eq!(list_in(&f.z, Some(&f.z2)), [tag("general (ALT14)"), tag("general (SIMPLE FAKE)")]);
+        let packs = packs_in(&f.z, Some(&f.z2));
+        assert!(packs[0].legacy);
+        assert_eq!(packs[1].count, 2);
+        assert_eq!(packs.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["flowseal", "kinlay0"]);
+        assert_eq!(packs[1].version.as_deref(), Some("1.1.5"));
+    }
+
+    #[test]
+    fn kinlay0_pack_files_and_shared_lists() {
+        let f = fx();
+        let args = build_args_in(&f.z, Some(&f.z2), &tag("general (SIMPLE FAKE)"), &gf("tcp", "1024-65535", DEFAULT_GAME_RANGE)).unwrap();
+        let (k, z) = (format!("{}\\", f.z2.display()), format!("{}\\", f.z.display()));
+        assert!(args.contains(&format!("--lua-init=@{k}lua\\zapret-lib.lua")), "{args:?}");
+        assert!(args.contains(&format!("--hostlist={z}lists\\list-general.txt")));
+        assert!(args.contains(&"--name=\"domain tls\"".to_owned()));
+        assert_eq!(args.last().unwrap(), "--lua-desync=multisplit:pos=2");
+        assert!(args.contains(&"--wf-tcp-out=80,443,1024-65535".to_owned()));
+        assert!(args.contains(&"--wf-udp-out=443,12".to_owned()));
+        assert!(!args.iter().any(|a| a.contains("..\\") || a.contains('%')));
+        assert_eq!(args[0], "--chdir");
+    }
+
+    #[test]
+    fn youtube_ws_lua_from_pack() {
+        let f = fx();
+        write_youtube_ws(&f.z, "ws-disorder").unwrap();
+        let args = build_args_in(&f.z, Some(&f.z2), &tag("general (ALT14)"), &GameFilter::default()).unwrap();
+        assert!(args.contains(&format!("--lua-init=@{}\\lua\\wssize-retry.lua", f.z2.display())), "{args:?}");
+        assert!(args.contains(&"--name=GooglevideoWS".to_owned()));
+        assert!(write_youtube_ws(&f.z, "nope").is_err());
+    }
+
+    #[test]
+    fn youtube_ws_default_and_unknown() {
+        let f = fx();
+        assert_eq!(read_youtube_ws(&f.z), "ws-disorder"); // файла нет — как service.bat
+        write(&f.z.join("utils").join("youtube_ws.enabled"), "mode=weird\n");
+        assert_eq!(read_youtube_ws(&f.z), "disabled");
+        write_youtube_ws(&f.z, "disabled").unwrap();
+        let args = build_args_in(&f.z, Some(&f.z2), &tag("general (ALT14)"), &GameFilter::default()).unwrap();
+        assert!(!args.iter().any(|a| a.contains("Googlevideo")));
+    }
+
+    #[test]
+    fn bin_path_uses_pack_exe() {
+        let f = fx();
+        let k = Some(f.z2.as_path());
+        let p = build_bin_path_in(&f.z, k, &tag("general (ALT14)"), &GameFilter::default()).unwrap();
+        assert!(p.starts_with(&format!("\"{}\" ", f.z2.join("bin").join("winws2.exe").display())));
+        let p = build_bin_path_in(&f.z, k, "general", &GameFilter::default()).unwrap();
+        assert!(p.starts_with(&format!("\"{}\" --chdir ", f.z.join("bin").join("winws2.exe").display())));
+    }
+
+    #[test]
+    fn untagged_name_of_kinlay0_refused() {
+        let f = fx();
+        assert!(build_args_in(&f.z, Some(&f.z2), "general (ALT14)", &GameFilter::default()).is_err());
+    }
+
+    #[test]
+    fn versions_and_ipset_modes() {
+        let f = fx();
+        assert_eq!(local_version(&f.z).as_deref(), Some("1.10.4"));
+        assert_eq!(ipset_mode(&f.z), "loaded");
+        write(&ipset_all(&f.z), &format!("{PLACEHOLDER_IP}\n"));
+        assert_eq!(ipset_mode(&f.z), "none");
+        write(&ipset_all(&f.z), "");
+        assert_eq!(ipset_mode(&f.z), "any");
+        std::fs::remove_file(ipset_all(&f.z)).unwrap();
+        assert_eq!(ipset_mode(&f.z), "any");
+        std::fs::remove_file(f.z.join("service.bat")).unwrap();
+        write(&f.z.join("version.txt"), " 2.0 \n");
+        assert_eq!(local_version(&f.z).as_deref(), Some("2.0"));
+    }
+
+    #[test]
+    fn extract_command_needs_start_line() {
+        assert!(extract_winws_command("@echo off\nwinws2.exe --x\n").is_err());
+        assert_eq!(extract_winws_command("START \"\" \"C:\\bin\\WINWS2.EXE\" --a ^\n--b\n--c").unwrap(), "--a --b");
+    }
+
+    #[test]
+    fn service_state_of_missing_service_is_none() {
+        assert_eq!(service_state("pipo-no-such-service"), None);
+        assert!(service_state("Dhcp").is_some());
+    }
 }

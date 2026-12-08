@@ -10,7 +10,10 @@ fn main() {
     let release = std::env::var("PROFILE").as_deref() == Ok("release");
     // Релиз просит права администратора: без них нельзя управлять службой и писать списки.
     // Отладочная сборка — без UAC, чтобы `cargo run` работал из обычной консоли (только просмотр).
-    let level = if release { "requireAdministrator" } else { "asInvoker" };
+    // PIPO_AS_INVOKER=1 — релиз без UAC, только для замеров памяти и скриншотов.
+    println!("cargo:rerun-if-env-changed=PIPO_AS_INVOKER");
+    let invoker = std::env::var("PIPO_AS_INVOKER").is_ok_and(|v| v == "1");
+    let level = if release && !invoker { "requireAdministrator" } else { "asInvoker" };
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let manifest = std::fs::read_to_string(root.join("res/app.manifest.in")).unwrap().replace("{LEVEL}", level);

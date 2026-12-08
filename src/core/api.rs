@@ -1,2 +1,502 @@
-//! Интерфейс ядра для окна (бывший HTTP API). Пишется после модулей.
-#![allow(unused)]
+//! Интерфейс ядра для окна и трея (бывший HTTP API).
+//!
+//! Два правила живут здесь, а не в каждом обработчике:
+//!   * менять что-либо можно только с правами администратора (`need_admin`);
+//!   * пока фоновая задача держит запрет на паузе, изменения запрещены (`guard`) — читать и
+//!     остановить задачу можно.
+//! Функции блокирующие: окно зовёт их из фоновых потоков.
+
+use std::path::{Path, PathBuf};
+
+use super::jobs::{self, Job, Kind, Output};
+use super::{dnscheck, evolve, hosts, net, presets, scan, settings, split, suspend, tgproxy, updater, winutil, zapret, Error, Res};
+use crate::bail;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Clone)]
+pub struct Status {
+    pub admin: bool,
+    pub zapret: zapret::Status,
+    pub tg: tgproxy::Status,
+}
+
+/// Состояние запрета и прокси. Обращается к службам и диску — не из потока окна.
+pub fn status() -> Status {
+    let z = settings::zapret_dir();
+    Status { admin: winutil::is_admin(), zapret: zapret::status(&z), tg: tgproxy::status() }
+}
+
+fn zdir() -> PathBuf {
+    settings::zapret_dir()
+}
+
+/// Сейчас идёт задача — изменения отклоняются.
+fn guard() -> Res<()> {
+    if let Some(j) = jobs::current() {
+        bail!("Сейчас идёт {} — дождитесь окончания или остановите", j.kind().busy_name());
+    }
+    Ok(())
+}
+
+fn need_admin() -> Res<()> {
+    if !winutil::is_admin() {
+        bail!("нужны права администратора — запустите Пипо Алексея заново и разрешите запрос");
+    }
+    Ok(())
+}
+
+/// Обычная проверка перед изменением: права и отсутствие задачи.
+fn change() -> Res<()> {
+    need_admin()?;
+    guard()
+}
+
+fn running() -> bool {
+    zapret::service_state(zapret::SERVICE).as_deref() == Some("running")
+}
+
+// ---------- служба запрета ----------
+
+pub fn zapret_install(strategy: &str, start: bool) -> Res<zapret::Status> {
+    change()?;
+    zapret::install_service(&zdir(), strategy, start, None)?;
+    Ok(zapret::status(&zdir()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ZAction {
+    Start,
+    Stop,
+    Restart,
+    Remove,
+}
+
+pub fn zapret_action(a: ZAction) -> Res<zapret::Status> {
+    change()?;
+    match a {
+        ZAction::Start => zapret::start_service()?,
+        ZAction::Stop => zapret::stop_all(false)?,
+        ZAction::Restart => zapret::restart_service()?,
+        ZAction::Remove => zapret::remove_service()?,
+    }
+    Ok(zapret::status(&zdir()))
+}
+
+pub fn zapret_autostart(enabled: bool) -> Res<zapret::Status> {
+    change()?;
+    zapret::set_autostart(enabled)?;
+    Ok(zapret::status(&zdir()))
+}
+
+/// Игровой фильтр. Возвращает (статус, нужен перезапуск).
+pub fn game_filter(mode: &str, tcp: &str, udp: &str) -> Res<(zapret::Status, bool)> {
+    change()?;
+    if !["disabled", "all", "tcp", "udp"].contains(&mode) {
+        bail!("режим: disabled, all, tcp, udp");
+    }
+    let (Some(vt), Some(vu)) = (zapret::validate_range(tcp), zapret::validate_range(udp)) else {
+        bail!("порты: например 1024-65535 или 1024-1934,1936-65535");
+    };
+    let z = zdir();
+    zapret::write_game_filter(&z, &zapret::GameFilter { mode: mode.into(), tcp: vt, udp: vu })?;
+    let restart = zapret::reconfigure_service(&z)?;
+    Ok((zapret::status(&z), restart))
+}
+
+pub fn ipset_mode(mode: &str) -> Res<(zapret::Status, bool)> {
+    change()?;
+    split::set_ipset_mode(&zdir(), mode)?;
+    Ok((zapret::status(&zdir()), running()))
+}
+
+// ---------- сплит ----------
+
+pub fn split_get() -> Res<split::Snapshot> {
+    split::snapshot(&zdir())
+}
+
+/// Ответ изменений сплита: снимок и «запрет работает, нужен перезапуск».
+fn split_resp() -> Res<(split::Snapshot, bool)> {
+    Ok((split::snapshot(&zdir())?, running()))
+}
+
+pub fn rule_add(value: &str, route: &str, note: &str, kind: Option<&str>) -> Res<(split::Snapshot, bool)> {
+    change()?;
+    split::add_rule(&zdir(), value, route, note, kind)?;
+    split_resp()
+}
+
+pub fn rule_patch(rule_id: &str, patch: split::RulePatch) -> Res<(split::Snapshot, bool)> {
+    change()?;
+    split::update_rule(&zdir(), rule_id, &patch)?;
+    split_resp()
+}
+
+pub fn rule_delete(rule_id: &str) -> Res<(split::Snapshot, bool)> {
+    change()?;
+    split::delete_rule(&zdir(), rule_id)?;
+    split_resp()
+}
+
+/// Свой профиль игры (из формы).
+pub fn profile_add(name: &str, networks: &str, route: &str, domains: &str, asns: &str) -> Res<(split::Snapshot, bool)> {
+    change()?;
+    let domains = split::parse_domains(domains)?;
+    let asns = split::parse_asns(asns)?;
+    split::add_profile(&zdir(), name, networks, route, &domains, &asns, None)?;
+    split_resp()
+}
+
+/// Профиль из каталога; route=None — маршрут пресета по умолчанию.
+pub fn preset_add(preset_id: &str, route: Option<&str>) -> Res<(split::Snapshot, bool)> {
+    change()?;
+    let Some(pr) = presets::get(preset_id) else { bail!("нет такого пресета") };
+    let domains: Vec<String> = pr.domains.iter().map(|d| d.to_string()).collect();
+    let asns: Vec<u32> = pr.asns.iter().map(|a| a.asn).collect();
+    split::add_profile(&zdir(), pr.name, "", route.unwrap_or(pr.default_route), &domains, &asns, Some(preset_id))?;
+    split_resp()
+}
+
+pub fn profile_patch(profile_id: &str, patch: split::ProfilePatch) -> Res<(split::Snapshot, bool)> {
+    change()?;
+    split::update_profile(&zdir(), profile_id, &patch)?;
+    split_resp()
+}
+
+pub fn profile_delete(profile_id: &str) -> Res<(split::Snapshot, bool)> {
+    change()?;
+    split::delete_profile(&zdir(), profile_id)?;
+    split_resp()
+}
+
+pub fn profiles_refresh() -> Res<Job> {
+    change()?;
+    let z = zdir();
+    jobs::start(Kind::Asn, move |j| {
+        let n = split::refresh_profile_asns(&z, None, &|t| j.say(t))?;
+        Ok(Output::Count(n))
+    })
+}
+
+/// Каталог пресетов: (пресет, уже добавлен).
+pub fn presets_list(snap: Option<&split::Snapshot>) -> Vec<(&'static presets::Preset, bool)> {
+    let added: Vec<String> = snap
+        .map(|s| s.profiles.iter().filter_map(|p| p.profile.preset.clone()).collect())
+        .unwrap_or_default();
+    presets::PRESETS.iter().map(|p| (p, added.iter().any(|a| a == p.id))).collect()
+}
+
+/// Открывается ли сайт прямо сейчас. Второе значение — работает ли запрет.
+pub fn check_host(host: &str) -> Res<(net::HostCheck, bool)> {
+    let (kind, value) = split::normalize(host)?;
+    let r = net::check_host(&value, kind == "domain");
+    Ok((r, running() || zapret::winws_running()))
+}
+
+// ---------- TG WS Proxy ----------
+
+fn tg_exe() -> Res<PathBuf> {
+    tgproxy::find_exe().ok_or_else(|| Error("TG WS Proxy не найден — установите его во вкладке «Обновления»".into()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TgAction {
+    Start,
+    Stop,
+    OpenLink,
+}
+
+pub fn tg_action(a: TgAction) -> Res<tgproxy::Status> {
+    guard()?;
+    let exe = tg_exe()?;
+    match a {
+        TgAction::Start => {
+            tgproxy::start(&exe)?;
+            for _ in 0..16 {
+                if tgproxy::running(Some(&exe)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+        TgAction::Stop => tgproxy::stop(Some(&exe)),
+        TgAction::OpenLink => {
+            let Some(link) = tgproxy::status().link else {
+                bail!("в конфиге TG WS Proxy нет secret — запустите прокси хотя бы раз");
+            };
+            winutil::open_url(&link);
+        }
+    }
+    Ok(tgproxy::status())
+}
+
+pub fn tg_autostart(enabled: bool) -> Res<tgproxy::Status> {
+    guard()?;
+    tgproxy::set_autostart(&tg_exe()?, enabled)?;
+    Ok(tgproxy::status())
+}
+
+// ---------- обновления ----------
+
+pub fn updates(force: bool) -> updater::Updates {
+    updater::check(force)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UpdateTarget {
+    Zapret,
+    Kinlay0,
+    Tg,
+    Ipset,
+}
+
+/// Запустить обновление (пользователь уже подтвердил). version — версия, которую он видел.
+pub fn update_run(target: UpdateTarget, version: Option<String>) -> Res<Job> {
+    change()?;
+    let z = zdir();
+    match target {
+        UpdateTarget::Zapret => jobs::start(Kind::Zapret, move |j| Ok(Output::Update(updater::update_pack(j, "zapret", version.as_deref())?))),
+        UpdateTarget::Kinlay0 => jobs::start(Kind::Kinlay0, move |j| Ok(Output::Update(updater::update_pack(j, "kinlay0", version.as_deref())?))),
+        UpdateTarget::Tg => jobs::start(Kind::Tg, move |j| Ok(Output::Update(updater::update_tg(j, version.as_deref())?))),
+        UpdateTarget::Ipset => jobs::start(Kind::Ipset, move |j| Ok(Output::Count(updater::update_ipset(j, &z)?))),
+    }
+}
+
+// ---------- сервисы через hosts ----------
+
+pub fn hosts_get() -> hosts::Overview {
+    hosts::overview()
+}
+
+pub fn hosts_refresh() -> Res<(hosts::Overview, Vec<String>)> {
+    guard()?;
+    let errors = hosts::refresh();
+    Ok((hosts::overview(), errors))
+}
+
+pub fn hosts_apply(source: &str, sections: &[String]) -> Res<hosts::Overview> {
+    guard()?;
+    need_admin()?;
+    hosts::apply(source, sections)?;
+    Ok(hosts::overview())
+}
+
+pub fn hosts_remove() -> Res<hosts::Overview> {
+    guard()?;
+    need_admin()?;
+    hosts::remove()?;
+    Ok(hosts::overview())
+}
+
+pub fn hosts_check(domain: &str) -> Res<hosts::HostCheck> {
+    let (_, value) = split::normalize(domain)?;
+    hosts::check(&value)
+}
+
+// ---------- подбор стратегии ----------
+
+pub struct ScanInfo {
+    pub targets: Vec<scan::Target>,
+    pub strategies: Vec<String>,
+    pub current: Option<String>,
+    pub last: Option<scan::ScanResult>,
+}
+
+pub fn scan_info() -> ScanInfo {
+    let z = zdir();
+    ScanInfo {
+        targets: scan::available_targets(&z),
+        strategies: zapret::list_strategies(&z),
+        current: zapret::installed_strategy(),
+        last: scan::load_last(),
+    }
+}
+
+fn scan_targets(z: &Path, ids: &[String], custom: &str, dpi: bool) -> Res<Vec<scan::Target>> {
+    let known = scan::available_targets(z);
+    let mut out: Vec<scan::Target> = ids.iter().filter_map(|i| known.iter().find(|t| &t.id == i).cloned()).collect();
+    out.extend(scan::parse_custom(custom));
+    if dpi {
+        out.extend(scan::dpi_suite().map_err(|e| Error(format!("не удалось скачать набор 16–20 КБ: {e}")))?);
+    }
+    Ok(out)
+}
+
+pub fn scan_run(strategies: Vec<String>, target_ids: &[String], custom: &str, dpi: bool) -> Res<Job> {
+    change()?;
+    let z = zdir();
+    let targets = scan_targets(&z, target_ids, custom, dpi)?;
+    if targets.is_empty() {
+        bail!("выберите хотя бы одну цель");
+    }
+    jobs::start(Kind::Scan, move |j| Ok(Output::Scan(scan::run_scan(j, &z, &strategies, targets)?)))
+}
+
+// ---------- эволюция ----------
+
+pub struct EvolveInfo {
+    pub kinlay0: bool,
+    pub targets: Vec<scan::Target>,
+    pub last: Option<evolve::Summary>,
+    pub can_resume: bool,
+    pub current: Option<String>,
+    pub imports: Vec<evolve::Import>,
+}
+
+pub fn evolve_info() -> EvolveInfo {
+    let z = zdir();
+    EvolveInfo {
+        kinlay0: evolve::kinlay0_ready(&z),
+        targets: scan::available_targets(&z),
+        last: evolve::load_last(),
+        can_resume: evolve::can_resume(),
+        current: zapret::installed_strategy(),
+        imports: evolve::load_imports(),
+    }
+}
+
+pub fn evolve_run(target_ids: &[String], custom: &str, dpi: bool, hours: f64, resume: bool) -> Res<Job> {
+    change()?;
+    if !(0.05..=12.0).contains(&hours) {
+        bail!("время поиска: от 3 минут до 12 часов");
+    }
+    let z = zdir();
+    let targets = if resume { Vec::new() } else { scan_targets(&z, target_ids, custom, dpi)? };
+    if !resume && targets.is_empty() {
+        bail!("выберите хотя бы одну цель");
+    }
+    jobs::start(Kind::Evolve, move |j| Ok(Output::Evolve(evolve::run_evolve(j, &z, targets, hours, resume)?)))
+}
+
+/// Код от друга — в стартовое поколение.
+pub fn evolve_import(code: &str) -> Res<Vec<evolve::Import>> {
+    change()?;
+    evolve::add_import(code)?;
+    Ok(evolve::load_imports())
+}
+
+pub fn evolve_imports_clear() -> Res<()> {
+    change()?;
+    evolve::clear_imports();
+    Ok(())
+}
+
+/// Сохранённая стратегия: имя, домены, добавленные в сплит, статус запрета.
+pub struct Saved {
+    pub strategy: String,
+    pub added: Vec<String>,
+    pub status: zapret::Status,
+}
+
+/// Код от друга — сразу стратегией в набор kinlay0.
+pub fn evolve_import_save(code: &str) -> Res<Saved> {
+    change()?;
+    let z = zdir();
+    let sh = evolve::parse_code(code)?;
+    let name = evolve::save_bat(&z, &sh.steps)?;
+    let added = route_through_zapret(&z, &sh.domains)?;
+    Ok(Saved { strategy: name, added, status: zapret::status(&z) })
+}
+
+/// Найденную цепочку — в general (PIPO EVO N).bat. Домены своих целей — в сплит «через запрет».
+pub fn evolve_save(key: &str) -> Res<Saved> {
+    change()?;
+    let z = zdir();
+    let Some((steps, domains)) = evolve::saved_candidate(key) else {
+        bail!("такой стратегии нет в результатах — запустите эволюцию заново");
+    };
+    let name = evolve::save_bat(&z, &steps)?;
+    let added = route_through_zapret(&z, &domains)?;
+    Ok(Saved { strategy: name, added, status: zapret::status(&z) })
+}
+
+fn route_through_zapret(z: &Path, domains: &[String]) -> Res<Vec<String>> {
+    let have: Vec<String> = split::load(z)?.rules.into_iter().map(|r| r.value).collect();
+    let added: Vec<String> = domains.iter().filter(|d| !have.contains(d)).cloned().collect();
+    for d in &added {
+        split::add_rule(z, d, "zapret", "эволюция", None)?;
+    }
+    Ok(added)
+}
+
+// ---------- диагностика ----------
+
+pub fn dns_last() -> Option<dnscheck::Report> {
+    dnscheck::load_last()
+}
+
+/// Несколько секунд: сотни DNS-запросов параллельно. Ничего в системе не меняет.
+pub fn dns_run(domains: &str) -> Res<dnscheck::Report> {
+    guard()?;
+    let mut extra = Vec::new();
+    for raw in domains.replace(',', " ").split_whitespace() {
+        let (kind, value) = split::normalize(raw)?;
+        if kind != "domain" {
+            bail!("{raw}: нужен домен, а не IP");
+        }
+        extra.push(value);
+    }
+    extra.truncate(10);
+    let r = dnscheck::run(&extra);
+    dnscheck::save_last(&r);
+    Ok(r)
+}
+
+// ---------- настройки ----------
+
+/// Папки и путь к TG WS Proxy (поля «Настроек»). Пустой tg_exe — искать самому.
+pub fn settings_save(zapret_dir: &str, zapret2_dir: &str, tg_exe: &str) -> Res<settings::Settings> {
+    guard()?;
+    let (zd, kd, tg) = (zapret_dir.trim(), zapret2_dir.trim(), tg_exe.trim());
+    if zd.is_empty() {
+        bail!("укажите папку запрета");
+    }
+    if kd.is_empty() {
+        bail!("укажите папку набора kinlay0");
+    }
+    if !Path::new(zd).join("service.bat").is_file() {
+        bail!("в этой папке нет service.bat");
+    }
+    if !tg.is_empty() && !Path::new(tg).is_file() {
+        bail!("файл TG WS Proxy не найден");
+    }
+    let same = match (std::fs::canonicalize(zd), std::fs::canonicalize(kd)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => zd.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(kd.trim_end_matches(['\\', '/'])),
+    };
+    if same {
+        bail!("у Flowseal и kinlay0 должны быть разные папки: у наборов свои winws2.exe и lua");
+    }
+    settings::update(|s| {
+        s.zapret_dir = zd.into();
+        s.zapret2_dir = kd.into();
+        s.tg_exe = (!tg.is_empty()).then(|| tg.to_string());
+    })
+}
+
+// ---------- запуск ----------
+
+/// Прошлый запуск закрыли посреди подбора/обновления — вернуть службу и IPSet; настройки от схемы
+/// с двумя движками — перенести. Обычной задачей: пока она идёт, другие задачи не стартуют.
+pub fn recover_after_crash() {
+    if !winutil::is_admin() {
+        return;
+    }
+    let pending = suspend::pending();
+    let legacy = settings::legacy_engine().is_some();
+    if !(pending || legacy) {
+        return;
+    }
+    let kind = if pending { Kind::Recover } else { Kind::Migrate };
+    let _ = jobs::start(kind, move |j| {
+        let log = |t: &str, l: jobs::Level| j.say_level(t, l);
+        if pending {
+            suspend::recover(&log);
+        }
+        if legacy {
+            super::migrate::run(&log);
+        }
+        Ok(Output::Nothing)
+    });
+}

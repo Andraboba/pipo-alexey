@@ -1,0 +1,454 @@
+//! «Игры»: игровой фильтр, профили игр и каталог готовых.
+
+use std::collections::BTreeMap;
+
+use crate::app::App;
+use crate::core::api;
+use crate::core::split::{self, ProfilePatch, ProfileView};
+use crate::ui::gfx::Rect;
+use crate::ui::ui::{id, id2, Btn, Ui};
+
+use super::{card, cols2, domains, fmt, hint, inline_banner, intro, label, nets, plural, title, two_cols, Row, GAP};
+
+#[derive(Default)]
+pub struct Form {
+    domains: String,
+    asns: String,
+    networks: String,
+}
+
+#[derive(Default)]
+pub struct State {
+    /// режим, выбранный в сегментах (пока фильтр выключен, запоминается здесь)
+    mode: String,
+    tcp: Option<String>,
+    udp: Option<String>,
+    ports_open: bool,
+    /// открытые формы правки профилей
+    forms: BTreeMap<String, Form>,
+    custom_open: bool,
+    name: String,
+    c_domains: String,
+    c_asns: String,
+    c_networks: String,
+}
+
+const MODES: [(&str, &str); 3] = [("all", "TCP + UDP"), ("tcp", "Только TCP"), ("udp", "Только UDP")];
+const PROFILE_ROUTES: [(&str, &str); 3] = [("off", "Не трогать"), ("direct", "Напрямую"), ("zapret", "Через запрет")];
+
+fn route_label(r: &str) -> &'static str {
+    match r {
+        "direct" => "напрямую",
+        "zapret" => "через запрет",
+        _ => "не трогать",
+    }
+}
+
+pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
+    let gap = ui.px(GAP);
+    let mut y = intro(
+        ui,
+        x,
+        y,
+        w,
+        "Игры",
+        "Заблокированную игру — через запрет вместе с игровым фильтром. Незаблокированную — напрямую, чтобы запрет не трогал её трафик и пинг.",
+    ) + ui.px(20.0);
+    y = card(app, ui, x, y, w, game_filter) + gap;
+
+    // предупреждения
+    if let (Some(split), Some(st)) = (&app.split, &app.status) {
+        let z = &st.zapret;
+        let through: Vec<&ProfileView> = split.profiles.iter().filter(|p| p.profile.route == "zapret").collect();
+        let mut msgs = Vec::new();
+        if let Some(p) = through.first() {
+            if z.game_filter.mode == "disabled" {
+                msgs.push(format!("«{}» идёт через запрет, но игровой фильтр выключен — обходиться будут только порты 80 и 443", p.profile.name));
+            }
+            if z.ipset_mode != "loaded" {
+                msgs.push(format!("Режим IPSet «{}» — профили «через запрет» по IP сейчас не действуют", if z.ipset_mode == "none" { "Никакие" } else { "Все" }));
+            }
+        }
+        if !msgs.is_empty() {
+            y = inline_banner(ui, x, y, w, &msgs.join("\n"), ui.th.red_soft) + gap;
+        }
+    }
+
+    // профили
+    let profiles = app.split.as_ref().map(|s| s.profiles.clone()).unwrap_or_default();
+    if profiles.is_empty() {
+        y = card(app, ui, x, y, w, |_, ui, x, y, w| {
+            let f = ui.font(14.0, false);
+            y + ui.para(x, y, w, f, ui.th.faint, "Профилей нет — добавьте игру из каталога ниже")
+        }) + gap;
+    } else {
+        let (c1, _) = cols2(ui, w);
+        let two = two_cols(ui, w);
+        let mut col_y = [y, y];
+        for p in &profiles {
+            let ci = if two && col_y[1] < col_y[0] { 1 } else { 0 };
+            let cx = x + ci as i32 * (c1 + gap);
+            let b = card(app, ui, cx, col_y[ci], if two { c1 } else { w }, |app, ui, x, y, w| profile(app, ui, x, y, w, p));
+            col_y[ci] = b + gap;
+            if !two {
+                col_y[1] = col_y[0];
+            }
+        }
+        y = col_y[0].max(col_y[1]);
+    }
+
+    // каталог
+    y += ui.px(16.0);
+    let fh = ui.font(20.0, true);
+    ui.text(x, y, fh, ui.th.text, "Каталог игр");
+    let l = "Обновить подсети по ASN";
+    let busy = app.job_running() || app.is_busy("asn");
+    if ui.button(id("asn-refresh"), x + w - ui.btn_w(l, false), y, l, Btn::Normal, !busy, false).1 {
+        app.run("asn", api::profiles_refresh, |app, j| app.watch(j));
+    }
+    y += ui.btn_h(false).max(ui.lh(fh)) + ui.px(4.0);
+    y = hint(ui, x, y, w, "Подсети берутся из RIPEstat по номерам сетей (ASN) издателей и игровых хостингов. Облака AWS, Google, Azure и Cloudflare целиком не добавляются — у таких игр работают домены");
+    y = catalog(app, ui, x, y, w, &profiles) + gap;
+    card(app, ui, x, y, w, custom_game)
+}
+
+fn game_filter(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
+    let th = ui.th;
+    let Some(gf) = app.status.as_ref().map(|s| s.zapret.game_filter.clone()) else { return y };
+    let on = gf.mode != "disabled";
+    let st = &mut app.pages.games;
+    if on {
+        st.mode = gf.mode.clone();
+    } else if st.mode.is_empty() {
+        st.mode = "all".into();
+    }
+    let tcp = st.tcp.get_or_insert_with(|| gf.tcp.clone()).clone();
+    let udp = st.udp.get_or_insert_with(|| gf.udp.clone()).clone();
+    let busy = app.is_busy("gf") || app.job_running();
+    let sw_w = ui.px(160.0);
+    let ty = title(ui, x, y, "Игровой фильтр", "");
+    let f = ui.font(13.0, false);
+    let hb = ty + ui.para(x, ty, w - sw_w - ui.px(16.0), f, th.muted, "Обход на портах выше 1024 для адресов из IPSet. Без него игре помогают только порты 80 и 443");
+    let (_, sw) = ui.switch(id("gf-on"), x + w - sw_w, y, on, !busy, if on { "Включён" } else { "Выключен" });
+    let mut save: Option<(String, String)> = None;
+    if let Some(v) = sw {
+        save = Some((if v { app.pages.games.mode.clone() } else { "disabled".into() }, if v { "Игровой фильтр включён".into() } else { "Игровой фильтр выключен".into() }));
+    }
+    let y = hb + ui.px(16.0);
+    let (r, v) = ui.seg(id("gf-mode"), x, y, &MODES, &app.pages.games.mode, !busy);
+    if let Some(m) = v {
+        app.pages.games.mode = m.clone();
+        if on {
+            let l = MODES.iter().find(|x| x.0 == m).map(|x| x.1).unwrap_or("");
+            save = Some((m, format!("Игровой фильтр: {l}")));
+        }
+    }
+    let fl = ui.font(12.0, true);
+    let px_ = r.r() + ui.px(16.0);
+    let open = app.pages.games.ports_open;
+    if ui.button(id("gf-ports"), px_, y + (r.h - ui.lh(fl)) / 2, if open { "Скрыть порты" } else { "Порты" }, Btn::Link, true, true).1 {
+        app.pages.games.ports_open = !open;
+    }
+    let mut b = r.b();
+    if open {
+        let py = b + ui.px(10.0);
+        let fm = ui.font(13.0, false);
+        let iw = ui.px(160.0);
+        let h = ui.px(32.0);
+        let mut cx = x;
+        for (lbl, key, which) in [("TCP", "gf-tcp", 0), ("UDP", "gf-udp", 1)] {
+            let lw = ui.text(cx, py + (h - ui.lh(fm)) / 2, fm, th.muted, lbl);
+            cx += lw + ui.px(8.0);
+            let st = &mut app.pages.games;
+            let s = if which == 0 { st.tcp.get_or_insert_with(String::new) } else { st.udp.get_or_insert_with(String::new) };
+            ui.edit(id(key), Rect::new(cx, py, iw, h), s, "", true);
+            cx += iw + ui.px(16.0);
+        }
+        if ui.button(id("gf-save-ports"), cx, py + (h - ui.btn_h(true)) / 2, "Сохранить порты", Btn::Normal, !busy, true).1 {
+            save = Some((gf.mode.clone(), "Порты сохранены".into()));
+        }
+        b = py + h;
+    }
+    if let Some((mode, msg)) = save {
+        let (t, u) = (app.pages.games.tcp.clone().unwrap_or(tcp), app.pages.games.udp.clone().unwrap_or(udp));
+        app.run("gf", move || api::game_filter(&mode, &t, &u), move |app, (z, restart)| {
+            app.set_zapret(z);
+            if restart {
+                app.restart_needed = true;
+            }
+            app.toast(msg);
+        });
+    }
+    b
+}
+
+fn remove_profile(app: &mut App, p: &ProfileView) {
+    let (pid, name, preset) = (p.profile.id.clone(), p.profile.name.clone(), p.profile.preset.is_some());
+    let go = move |app: &mut App| {
+        let (pid, name) = (pid.clone(), name.clone());
+        app.run("split", move || api::profile_delete(&pid), move |app, r| {
+            app.apply_split(r);
+            app.toast(if preset { format!("Убрано: {name}. Вернуть можно из каталога ниже") } else { format!("Удалено: {name}") });
+        });
+    };
+    if preset {
+        go(app);
+    } else {
+        let body = if p.profile.created_by_app { "Файл со своими подсетями тоже будет удалён.".to_string() } else { format!("Профиль исчезнет из списка, файл lists/{} останется.", p.file) };
+        app.confirm(format!("Удалить профиль «{}»?", p.profile.name), body, "Удалить", true, go);
+    }
+}
+
+fn patch(app: &mut App, pid: String, patch: ProfilePatch, msg: Option<String>) {
+    app.run("split", move || api::profile_patch(&pid, patch), move |app, r| {
+        app.apply_split(r);
+        if let Some(m) = msg {
+            app.toast(m);
+        }
+    });
+}
+
+fn profile(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) -> i32 {
+    let th = ui.th;
+    let pr = &p.profile;
+    let busy = app.is_busy("split") || app.job_running();
+    let fh = ui.font(16.0, true);
+    let ib = ui.px(28.0);
+    ui.text_fit(x, y, w - ib - ui.px(8.0), fh, th.text, &pr.name);
+    let dr = Rect::new(x + w - ib, y - ui.px(2.0), ib, ib);
+    let dk = id2(id("prof-del"), &pr.id);
+    let hot = ui.hover(dr);
+    if hot {
+        ui.rrect(dr, 6.0, th.raised, None);
+    }
+    let under = ui.under;
+    if hot {
+        ui.under = th.raised;
+    }
+    ui.glyph(dr.x + (ib - ui.px(14.0)) / 2, dr.y + (ib - ui.lh(ui.icons(14.0))) / 2, 14.0, if hot { th.red } else { th.muted }, '\u{E74D}');
+    ui.under = under;
+    ui.tooltip(dk, dr, "Убрать игру");
+    if !busy && ui.click(dk, dr) {
+        remove_profile(app, p);
+    }
+    let mut y = y + ui.lh(fh) + ui.px(4.0);
+    let f = ui.font(13.0, false);
+    let mut stat = format!("{} {}", fmt(p.total), nets(p.total));
+    if !pr.domains.is_empty() {
+        stat += &format!(" · {} {}", pr.domains.len(), domains(pr.domains.len()));
+    }
+    if !pr.asns.is_empty() {
+        stat += &format!(" · {} ASN", pr.asns.len());
+    }
+    ui.text(x, y, f, th.muted, &stat);
+    y += ui.lh(f) + ui.px(8.0);
+    if !pr.domains.is_empty() || !pr.asns.is_empty() {
+        let mut row = Row::new(ui, x, y, w);
+        row.h = ui.px(20.0);
+        for d in &pr.domains {
+            let tw = (ui.tw(ui.mono(12.0), d) + ui.px(16.0)).min(w);
+            let (tx, ty) = row.place(ui, tw, ui.px(20.0));
+            ui.tag(tx, ty, d, None, None);
+        }
+        for a in &pr.asns {
+            let n = p.asn_counts.get(a).copied().unwrap_or(0);
+            let s = if n > 0 { format!("AS{a}") } else { format!("AS{a} · не загружен") };
+            let tw = ui.tw(ui.mono(12.0), &s) + ui.px(16.0);
+            let (tx, ty) = row.place(ui, tw, ui.px(20.0));
+            let r = ui.tag(tx, ty, &s, None, None);
+            ui.tooltip(id2(id2(id("asn"), &pr.id), &a.to_string()), r, &format!("{n} префиксов"));
+        }
+        y = row.bottom() + ui.px(12.0);
+    }
+    let (r, v) = ui.seg(id2(id("prof-route"), &pr.id), x, y, &PROFILE_ROUTES, &pr.route, !busy);
+    if let Some(route) = v {
+        let msg = format!("{}: {}", pr.name, route_label(&route));
+        patch(app, pr.id.clone(), ProfilePatch { route: Some(route), ..Default::default() }, Some(msg));
+    }
+    y = r.b() + ui.px(10.0);
+    let mut explain = match pr.route.as_str() {
+        "direct" => "Запрет гарантированно не трогает трафик к этим серверам".to_string(),
+        "zapret" => "Подсети в IPSet, домены в списке запрета. Для игровых портов нужен игровой фильтр".to_string(),
+        _ => "Запрет поступает с этими адресами так, как решат общие списки".to_string(),
+    };
+    if pr.route == "off" && p.covered_by_base > 0 {
+        let gf_on = app.status.as_ref().is_some_and(|s| s.zapret.game_filter.mode != "disabled");
+        explain += &format!(" · {} из {} {} уже в общем IPSet{}", p.covered_by_base, p.total, plural(p.total, "подсети", "подсетей", "подсетей"), if gf_on { " и обрабатываются" } else { "" });
+    }
+    y += ui.para(x, y, w, f, th.muted, &explain) + ui.px(10.0);
+
+    let open = app.pages.games.forms.contains_key(&pr.id);
+    if !open {
+        if ui.button(id2(id("prof-edit"), &pr.id), x, y, "Изменить", Btn::Link, !busy, true).1 {
+            app.pages.games.forms.insert(
+                pr.id.clone(),
+                Form { domains: pr.domains.join("\n"), asns: pr.asns.iter().map(|a| format!("AS{a}")).collect::<Vec<_>>().join(" "), networks: p.networks.join("\n") },
+            );
+        }
+        return y + ui.lh(ui.font(12.0, true));
+    }
+    let form = app.pages.games.forms.get_mut(&pr.id).unwrap();
+    y = label(ui, x, y, "Домены");
+    let r = Rect::new(x, y, w, ui.px(72.0));
+    ui.textarea(id2(id("pf-dom"), &pr.id), r, &mut form.domains, "", true);
+    y = label(ui, x, r.b() + ui.px(10.0), "ASN");
+    let r = Rect::new(x, y, w, ui.px(36.0));
+    ui.edit(id2(id("pf-asn"), &pr.id), r, &mut form.asns, "", true);
+    y = label(ui, x, r.b() + ui.px(10.0), &format!("Свои подсети · lists/{}", p.file));
+    let r = Rect::new(x, y, w, ui.px(130.0));
+    ui.textarea(id2(id("pf-nets"), &pr.id), r, &mut form.networks, "", true);
+    y = r.b() + ui.px(12.0);
+    let mut row = Row::new(ui, x, y, w);
+    let small = true;
+    let mut act = 0;
+    for (i, (l, k)) in [("Сохранить", Btn::Solid), ("Отмена", Btn::Ghost), ("Удалить профиль", Btn::Danger)].into_iter().enumerate() {
+        let (bx, by) = row.place(ui, ui.btn_w(l, small), ui.btn_h(small));
+        if ui.button(id2(id2(id("pf-btn"), &pr.id), l), bx, by, l, k, !busy || i == 1, small).1 {
+            act = i + 1;
+        }
+    }
+    match act {
+        1 => {
+            let f = app.pages.games.forms.get(&pr.id).unwrap();
+            let parsed = split::parse_domains(&f.domains).and_then(|d| split::parse_asns(&f.asns).map(|a| (d, a)));
+            match parsed {
+                Ok((d, a)) => {
+                    let pp = ProfilePatch { domains: Some(d), asns: Some(a), networks: Some(f.networks.clone()), ..Default::default() };
+                    let pid = pr.id.clone();
+                    let pid2 = pid.clone();
+                    app.run("split", move || api::profile_patch(&pid, pp), move |app, r| {
+                        app.apply_split(r);
+                        app.pages.games.forms.remove(&pid2);
+                        app.toast("Профиль сохранён");
+                    });
+                }
+                Err(e) => app.toast_err(e.0),
+            }
+        }
+        2 => {
+            app.pages.games.forms.remove(&pr.id);
+        }
+        3 => remove_profile(app, p),
+        _ => {}
+    }
+    row.bottom()
+}
+
+fn catalog(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, profiles: &[ProfileView]) -> i32 {
+    let th = ui.th;
+    let list = api::presets_list(app.split.as_ref());
+    let gap = ui.px(GAP);
+    let cols = ((w + gap) / ui.px(300.0)).max(1);
+    let cw = (w - (cols - 1) * gap) / cols;
+    let mut col_y = vec![y; cols as usize];
+    let busy = app.is_busy("split") || app.job_running();
+    for (p, added) in list {
+        let ci = (0..cols as usize).min_by_key(|&i| col_y[i]).unwrap_or(0);
+        let cx = x + ci as i32 * (cw + gap);
+        let b = card(app, ui, cx, col_y[ci], cw, |app, ui, x, y, w| {
+            let fb = ui.font(14.0, true);
+            let fs = ui.font(11.0, false);
+            let (conf, cc) = match p.confidence {
+                "high" => ("точный", th.green),
+                "medium" => ("проверен частично", th.amber),
+                _ => ("приблизительный", th.faint),
+            };
+            let cwid = ui.tw(fs, conf);
+            ui.text_fit(x, y, w - cwid - ui.px(12.0), fb, th.text, p.name);
+            ui.text(x + w - cwid, y + ui.px(2.0), fs, cc, conf);
+            let mut row = Row::new(ui, x, y + ui.lh(fb) + ui.px(8.0), w);
+            row.h = ui.px(20.0);
+            let shown = p.domains.len().min(3);
+            let mut tags: Vec<(String, String)> = p.domains[..shown].iter().map(|d| (d.to_string(), String::new())).collect();
+            if p.domains.len() > shown {
+                tags.push((format!("+{}", p.domains.len() - shown), p.domains[shown..].join("\n")));
+            }
+            tags.extend(p.asns.iter().map(|a| (format!("AS{}", a.asn), a.holder.to_string())));
+            for (t, tip) in &tags {
+                let tw = (ui.tw(ui.mono(12.0), t) + ui.px(16.0)).min(w);
+                let (tx, ty) = row.place(ui, tw, ui.px(20.0));
+                let r = ui.tag(tx, ty, t, None, None);
+                if !tip.is_empty() {
+                    ui.tooltip(id2(id2(id("pre-tag"), p.id), t), r, tip);
+                }
+            }
+            let mut y = row.bottom() + ui.px(10.0);
+            if !p.note.is_empty() {
+                let f = ui.font(13.0, false);
+                y += ui.para(x, y, w, f, th.muted, p.note) + ui.px(10.0);
+            }
+            if added {
+                let f = ui.font(13.0, true);
+                ui.text(x, y + (ui.btn_h(true) - ui.lh(f)) / 2, f, th.green, "В профилях");
+                if let Some(pv) = profiles.iter().find(|v| v.profile.preset.as_deref() == Some(p.id)) {
+                    let bw = ui.btn_w("Убрать", true);
+                    if ui.button(id2(id("pre-rm"), p.id), x + w - bw, y, "Убрать", Btn::Ghost, !busy, true).1 {
+                        remove_profile(app, pv);
+                    }
+                }
+            } else {
+                let l = if p.default_route == "direct" { "Добавить напрямую" } else { "Добавить через запрет" };
+                if ui.button(id2(id("pre-add"), p.id), x, y, l, Btn::Normal, !busy, true).1 {
+                    let (pid, route, name) = (p.id, p.default_route, p.name);
+                    app.run("split", move || api::preset_add(pid, Some(route)), move |app, r| {
+                        app.apply_split(r);
+                        app.toast(format!("{name}: {}", route_label(route)));
+                    });
+                }
+            }
+            y + ui.btn_h(true)
+        });
+        col_y[ci] = b + gap;
+    }
+    col_y.into_iter().max().unwrap_or(y) - gap
+}
+
+fn custom_game(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
+    let th = ui.th;
+    let open = app.pages.games.custom_open;
+    let f = ui.font(14.0, true);
+    let hr = Rect::new(x, y, w, ui.lh(f));
+    if ui.click(id("custom-toggle"), hr) {
+        app.pages.games.custom_open = !open;
+    }
+    ui.glyph(x, y + ui.px(2.0), 12.0, th.muted, if open { '\u{E70D}' } else { '\u{E76C}' });
+    ui.text(x + ui.px(20.0), y, f, th.text, "Своя игра");
+    if !open {
+        return hr.b();
+    }
+    let st = &mut app.pages.games;
+    let mut y = label(ui, x, hr.b() + ui.px(16.0), "Название");
+    let r = Rect::new(x, y, w, ui.px(36.0));
+    ui.edit(id("pf-name"), r, &mut st.name, "Например, Le Mans Ultimate", true);
+    y = r.b() + ui.px(12.0);
+    let (c1, c2) = cols2(ui, w);
+    let two = two_cols(ui, w);
+    let ly = label(ui, x, y, "Домены, по одному в строке");
+    let dr = Rect::new(x, ly, c1, ui.px(96.0));
+    ui.textarea(id("pf-domains"), dr, &mut st.c_domains, "example-game.com", true);
+    let (ax, ay) = if two { (x + c1 + ui.px(GAP), y) } else { (x, dr.b() + ui.px(12.0)) };
+    let ay = label(ui, ax, ay, "ASN через пробел");
+    let ar = Rect::new(ax, ay, c2, ui.px(36.0));
+    ui.edit(id("pf-asns"), ar, &mut st.c_asns, "AS49544 AS199524", true);
+    y = dr.b().max(ar.b()) + ui.px(12.0);
+    y = label(ui, x, y, "Подсети, по одной в строке");
+    let nr = Rect::new(x, y, w, ui.px(120.0));
+    ui.textarea(id("pf-networks"), nr, &mut st.c_networks, "185.38.120.0/24\n2a05:d014::/32", true);
+    y = nr.b() + ui.px(16.0);
+    let can = !st.name.trim().is_empty() && !app.is_busy("split") && !app.job_running();
+    if ui.button(id("pf-create"), x, y, "Создать", Btn::Solid, can, false).1 {
+        let st = &app.pages.games;
+        let (n, nw, d, a) = (st.name.trim().to_string(), st.c_networks.clone(), st.c_domains.clone(), st.c_asns.clone());
+        app.run("split", move || api::profile_add(&n, &nw, "zapret", &d, &a), |app, r| {
+            app.apply_split(r);
+            let st = &mut app.pages.games;
+            st.name.clear();
+            st.c_domains.clear();
+            st.c_asns.clear();
+            st.c_networks.clear();
+            st.custom_open = false;
+            app.toast("Профиль создан");
+        });
+    }
+    y + ui.btn_h(false)
+}

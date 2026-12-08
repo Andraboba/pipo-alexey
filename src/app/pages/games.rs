@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use crate::app::App;
 use crate::core::api;
 use crate::core::split::{self, ProfilePatch, ProfileView};
-use crate::ui::gfx::Rect;
+use crate::ui::gfx::{Icon, Rect};
 use crate::ui::ui::{id, id2, Btn, Ui};
 
 use super::{card, cols2, domains, fmt, hint, inline_banner, intro, label, nets, plural, title, two_cols, Row, GAP};
@@ -225,7 +225,7 @@ fn profile(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) 
     if hot {
         ui.under = th.raised;
     }
-    ui.glyph(dr.x + (ib - ui.px(14.0)) / 2, dr.y + (ib - ui.lh(ui.icons(14.0))) / 2, 14.0, if hot { th.red } else { th.muted }, '\u{E74D}');
+    ui.icon(dr.x + (ib - ui.px(16.0)) / 2, dr.y + (ib - ui.px(16.0)) / 2, 16.0, if hot { th.red } else { th.muted }, Icon::Trash);
     ui.under = under;
     ui.tooltip(dk, dr, "Убрать игру");
     if !busy && ui.click(dk, dr) {
@@ -411,7 +411,7 @@ fn custom_game(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     if ui.click(id("custom-toggle"), hr) {
         app.pages.games.custom_open = !open;
     }
-    ui.glyph(x, y + ui.px(2.0), 12.0, th.muted, if open { '\u{E70D}' } else { '\u{E76C}' });
+    ui.icon(x, y + ui.px(2.0), 16.0, th.muted, if open { Icon::ChevronDown } else { Icon::ChevronRight });
     ui.text(x + ui.px(20.0), y, f, th.text, "Своя игра");
     if !open {
         return hr.b();

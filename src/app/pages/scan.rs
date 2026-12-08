@@ -208,7 +208,7 @@ fn strategies(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, running: bool)
             flip = Some(s.clone());
         }
         let hot = !running && ui.hover(r);
-        let (bg, fg, line) = if on { (th.amber_soft, th.text, th.amber.with_alpha(0.5)) } else { (Color(0), th.muted, if hot { th.line2 } else { th.line }) };
+        let (bg, fg, line) = if on { (th.raised, th.text, th.amber.with_alpha(0.5)) } else { (Color(0), th.muted, if hot { th.line2 } else { th.line }) };
         ui.rrect(r, 14.0, bg, Some(line));
         let under = ui.under;
         ui.under = bg.over(th.panel);

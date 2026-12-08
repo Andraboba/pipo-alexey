@@ -271,7 +271,6 @@ fn routes(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
 fn lane(ui: &mut Ui, x: i32, y: i32, w: i32, route: &str, name: &str, flows: &[Flow]) -> i32 {
     let th = ui.th;
     let c = if route == "zapret" { th.amber } else { th.teal };
-    let soft = if route == "zapret" { th.amber_soft } else { th.teal_soft };
     let idx = ui.reserve();
     let pad = ui.px(14.0);
     let (ix, iw) = (x + pad, w - 2 * pad);
@@ -280,7 +279,7 @@ fn lane(ui: &mut Ui, x: i32, y: i32, w: i32, route: &str, name: &str, flows: &[F
     let f = ui.font(13.0, false);
     let fs = ui.font(12.0, false);
     let under = ui.under;
-    ui.under = soft.over(th.panel);
+    ui.under = th.panel;
     ui.text(ix, cy, fb, c, name);
     let total = net_total(flows);
     if total > 0 {
@@ -312,8 +311,9 @@ fn lane(ui: &mut Ui, x: i32, y: i32, w: i32, route: &str, name: &str, flows: &[F
     }
     let r = Rect::new(x, y, w, cy - y + pad - ui.px(4.0));
     let rad = ui.px(10.0);
-    let b = (c.with_alpha(0.25), ui.px(1.0).max(1));
-    ui.fill_reserved(idx, crate::ui::gfx::Cmd::RRect(r, rad, soft, Some(b)));
+    // 60-30-10: карточка нейтральная, акцент — только полоска слева и шкалы
+    ui.fill_reserved(idx, crate::ui::gfx::Cmd::RRect(r, rad, th.panel, Some((th.line, ui.px(1.0).max(1)))));
+    ui.rrect(Rect::new(r.x, r.y + rad, ui.px(3.0).max(2), r.h - 2 * rad), 1.5, c, None);
     ui.under = under;
     r.b()
 }

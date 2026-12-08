@@ -1,13 +1,20 @@
 //! Рисование окна без WebView и без GPU.
 //!
-//! Кадр — это список команд (прямоугольники, скругления, круги, текст). Выводится он полосами:
+//! Кадр — это список команд (прямоугольники, скругления, круги, текст, иконки). Выводится он полосами:
 //! буфер всего на BAND строк пикселей, а не на всё окно — так окно 1360×900 держит ~0,5 МБ вместо 5–11 МБ.
-//! Фигуры рисуем сами (сглаживание углов), текст — GDI с ClearType поверх уже нарисованного фона.
+//! Фигуры и иконки рисуем сами, текст растеризует DirectWrite (как браузер в старом интерфейсе),
+//! а смешиваем его с фоном тоже сами — с гамма-коррекцией.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
+use windows::core::{Interface, BOOL, PCWSTR};
+use windows::Win32::Graphics::DirectWrite::*;
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::*;
+
+pub use super::icons::Icon;
 
 /// Высота полосы в пикселях.
 const BAND: i32 = 96;
@@ -100,19 +107,18 @@ impl Rect {
     }
 }
 
-/// Шрифт кадра: семейство, кегль в пикселях, жирность.
+/// Шрифт кадра: семейство, кегль в пикселях, вес (400 — обычный, 500 — средний, как font-weight в CSS).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Font {
     pub family: Family,
     pub px: i32,
-    pub bold: bool,
+    pub weight: u16,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Family {
     Sans,
     Mono,
-    Icons,
 }
 
 #[derive(Clone, Debug)]
@@ -121,8 +127,10 @@ pub enum Cmd {
     /// скруглённый прямоугольник: радиус, заливка, (цвет рамки, толщина)
     RRect(Rect, i32, Color, Option<(Color, i32)>),
     Circle(i32, i32, i32, Color),
-    /// текст: левый верх строки, шрифт, цвет, фон под текстом (для смешивания полупрозрачного цвета)
-    Text(i32, i32, Font, Color, Color, String),
+    /// текст: левый верх, шрифт, цвет (с прозрачностью), строка
+    Text(i32, i32, Font, Color, String),
+    /// иконка: левый верх, размер, цвет
+    Icon(i32, i32, i32, Color, Icon),
     Clip(Option<Rect>),
     /// значок приложения из ресурсов: x, y, размер
     AppIcon(i32, i32, i32),
@@ -135,8 +143,9 @@ impl Cmd {
         match self {
             Cmd::Rect(r, _) | Cmd::RRect(r, ..) => Some((r.y, r.b())),
             Cmd::Circle(_, cy, rad, _) => Some((cy - rad - 1, cy + rad + 1)),
-            Cmd::Text(_, y, f, ..) => Some((*y, y + fonts.metrics(*f).height + 2)),
-            Cmd::AppIcon(_, y, s) => Some((*y, y + s)),
+            // хвосты букв и диакритика выходят за строку — с запасом
+            Cmd::Text(_, y, f, ..) => Some((y - f.px / 2, y + fonts.metrics(*f).height + f.px / 2)),
+            Cmd::Icon(_, y, s, ..) | Cmd::AppIcon(_, y, s) => Some((*y, y + s)),
             Cmd::Clip(_) | Cmd::Nop => None,
         }
     }
@@ -147,82 +156,130 @@ pub struct Metrics {
     pub ascent: i32,
 }
 
-/// Шрифты GDI и измерение текста. Живут, пока открыто окно.
+/// Начертание: грань DirectWrite и кеш знаков (глиф и ширина в пикселях).
+struct Face {
+    face: IDWriteFontFace,
+    face1: Option<IDWriteFontFace1>,
+    em: f32,
+    ascent: f32,
+    descent: f32,
+    glyphs: RefCell<HashMap<char, (u16, f32)>>,
+}
+
+/// Шрифты DirectWrite, измерение текста и маски иконок. Живут, пока открыто окно.
 pub struct Fonts {
-    dc: HDC,
-    cache: std::cell::RefCell<HashMap<Font, (HFONT, Metrics)>>,
-    sans: Vec<u16>,
-    mono: Vec<u16>,
-    icons: Vec<u16>,
+    factory: IDWriteFactory,
+    sans: Option<IDWriteFontFamily>,
+    mono: Option<IDWriteFontFamily>,
+    faces: RefCell<HashMap<Font, Rc<Face>>>,
+    icons: RefCell<HashMap<(Icon, i32), Rc<Vec<u8>>>>,
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn font_exists(dc: HDC, name: &str) -> bool {
-    unsafe extern "system" fn cb(_: *const LOGFONTW, _: *const TEXTMETRICW, _: u32, found: isize) -> i32 {
-        *(found as *mut bool) = true;
-        0
+fn family(coll: &IDWriteFontCollection, names: &[&str]) -> Option<IDWriteFontFamily> {
+    for n in names {
+        let w: Vec<u16> = n.encode_utf16().chain(std::iter::once(0)).collect();
+        let (mut idx, mut exists) = (0u32, BOOL(0));
+        unsafe {
+            if coll.FindFamilyName(PCWSTR(w.as_ptr()), &mut idx, &mut exists).is_ok() && exists.as_bool() {
+                if let Ok(f) = coll.GetFontFamily(idx) {
+                    return Some(f);
+                }
+            }
+        }
     }
-    let mut lf: LOGFONTW = unsafe { std::mem::zeroed() };
-    lf.lfCharSet = DEFAULT_CHARSET as u8;
-    for (i, c) in name.encode_utf16().take(31).enumerate() {
-        lf.lfFaceName[i] = c;
-    }
-    let mut found = false;
-    unsafe { EnumFontFamiliesExW(dc, &lf, Some(cb), &mut found as *mut bool as isize, 0) };
-    found
+    None
 }
 
 impl Fonts {
     pub fn new() -> Self {
-        let dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
-        let pick = |names: &[&str]| {
-            let n = names.iter().find(|n| font_exists(dc, n)).unwrap_or(names.last().unwrap());
-            wide(n)
-        };
+        let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.expect("DirectWrite недоступен");
+        let mut coll = None;
+        unsafe {
+            let _ = factory.GetSystemFontCollection(&mut coll, false);
+        }
+        let coll = coll.expect("нет системных шрифтов");
         Fonts {
-            dc,
-            cache: Default::default(),
-            sans: pick(&["Segoe UI Variable Text", "Segoe UI"]),
-            mono: pick(&["Cascadia Mono", "Consolas"]),
-            icons: pick(&["Segoe Fluent Icons", "Segoe MDL2 Assets"]),
+            sans: family(&coll, &["Segoe UI Variable Text", "Segoe UI"]),
+            mono: family(&coll, &["Cascadia Mono", "Cascadia Code", "Consolas"]),
+            factory,
+            faces: Default::default(),
+            icons: Default::default(),
         }
     }
 
-    fn get(&self, f: Font) -> HFONT {
-        if let Some((h, _)) = self.cache.borrow().get(&f) {
-            return *h;
+    fn face(&self, f: Font) -> Rc<Face> {
+        if let Some(x) = self.faces.borrow().get(&f) {
+            return x.clone();
         }
-        let face = match f.family {
-            Family::Sans => &self.sans,
-            Family::Mono => &self.mono,
-            Family::Icons => &self.icons,
+        let fam = match f.family {
+            Family::Sans => self.sans.as_ref(),
+            Family::Mono => self.mono.as_ref(),
+        }
+        .or(self.sans.as_ref())
+        .expect("нет шрифта");
+        let px = f.px.max(1) as f32;
+        // именованное начертание семейства (Regular/Semibold с оптикой «Text») — так выбирал шрифт WebView2
+        let face = unsafe {
+            let font = fam.GetFirstMatchingFont(DWRITE_FONT_WEIGHT(f.weight as i32), DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL).expect("нет начертания");
+            font.CreateFontFace().expect("нет грани шрифта")
         };
-        let mut lf: LOGFONTW = unsafe { std::mem::zeroed() };
-        lf.lfHeight = -f.px.max(1);
-        lf.lfWeight = if f.bold { FW_SEMIBOLD as i32 } else { FW_NORMAL as i32 };
-        lf.lfCharSet = DEFAULT_CHARSET as u8;
-        lf.lfQuality = CLEARTYPE_QUALITY as u8;
-        for (i, c) in face.iter().take(31).enumerate() {
-            lf.lfFaceName[i] = *c;
+        let mut m = DWRITE_FONT_METRICS::default();
+        unsafe { face.GetMetrics(&mut m) };
+        let k = px / m.designUnitsPerEm as f32;
+        let x = Rc::new(Face {
+            face1: face.cast::<IDWriteFontFace1>().ok().filter(|f1| unsafe { f1.HasKerningPairs().as_bool() }),
+            face,
+            em: px,
+            ascent: m.ascent as f32 * k,
+            descent: m.descent as f32 * k,
+            glyphs: Default::default(),
+        });
+        self.faces.borrow_mut().insert(f, x.clone());
+        x
+    }
+
+    /// Глифы строки и их ширины (с кернингом). Третий массив — сколько UTF-16 знаков на глиф.
+    fn shape(&self, face: &Face, s: &str) -> (Vec<u16>, Vec<f32>, Vec<u8>) {
+        let mut ids = Vec::with_capacity(s.len());
+        let mut adv = Vec::with_capacity(s.len());
+        let mut units = Vec::with_capacity(s.len());
+        let mut cache = face.glyphs.borrow_mut();
+        for ch in s.chars() {
+            let (g, a) = *cache.entry(ch).or_insert_with(|| unsafe {
+                let cp = ch as u32;
+                let mut g = 0u16;
+                let _ = face.face.GetGlyphIndices(&cp, 1, &mut g);
+                let mut gm = DWRITE_GLYPH_METRICS::default();
+                let _ = face.face.GetDesignGlyphMetrics(&g, 1, &mut gm, false);
+                let mut m = DWRITE_FONT_METRICS::default();
+                face.face.GetMetrics(&mut m);
+                (g, gm.advanceWidth as f32 * face.em / m.designUnitsPerEm as f32)
+            });
+            ids.push(g);
+            adv.push(a);
+            units.push(ch.len_utf16() as u8);
         }
-        let h = unsafe { CreateFontIndirectW(&lf) };
-        let mut tm: TEXTMETRICW = unsafe { std::mem::zeroed() };
-        unsafe {
-            SelectObject(self.dc, h);
-            GetTextMetricsW(self.dc, &mut tm);
+        if let Some(f1) = &face.face1 {
+            if ids.len() > 1 {
+                let mut adj = vec![0i32; ids.len()];
+                unsafe {
+                    if f1.GetKerningPairAdjustments(ids.len() as u32, ids.as_ptr(), adj.as_mut_ptr()).is_ok() {
+                        let mut m = DWRITE_FONT_METRICS::default();
+                        face.face.GetMetrics(&mut m);
+                        let k = face.em / m.designUnitsPerEm as f32;
+                        for (a, d) in adv.iter_mut().zip(adj) {
+                            *a += d as f32 * k;
+                        }
+                    }
+                }
+            }
         }
-        self.cache.borrow_mut().insert(f, (h, Metrics { height: tm.tmHeight, ascent: tm.tmAscent }));
-        h
+        (ids, adv, units)
     }
 
     pub fn metrics(&self, f: Font) -> Metrics {
-        self.get(f);
-        let c = self.cache.borrow();
-        let m = &c.get(&f).unwrap().1;
-        Metrics { height: m.height, ascent: m.ascent }
+        let x = self.face(f);
+        Metrics { height: (x.ascent + x.descent).round() as i32, ascent: x.ascent.round() as i32 }
     }
 
     /// Ширина строки в пикселях.
@@ -230,29 +287,28 @@ impl Fonts {
         if s.is_empty() {
             return 0;
         }
-        let w: Vec<u16> = s.encode_utf16().collect();
-        let mut size = windows_sys::Win32::Foundation::SIZE { cx: 0, cy: 0 };
-        unsafe {
-            SelectObject(self.dc, self.get(f));
-            GetTextExtentPoint32W(self.dc, w.as_ptr(), w.len() as i32, &mut size);
-        }
-        size.cx
+        let x = self.face(f);
+        self.shape(&x, s).1.iter().sum::<f32>().ceil() as i32
     }
 
     /// Смещения после каждого UTF-16 знака (для курсора в поле ввода).
     pub fn offsets(&self, f: Font, s: &str) -> Vec<i32> {
-        let w: Vec<u16> = s.encode_utf16().collect();
-        if w.is_empty() {
-            return Vec::new();
+        let x = self.face(f);
+        let (_, adv, units) = self.shape(&x, s);
+        let mut out = Vec::with_capacity(s.len());
+        let mut acc = 0.0;
+        for (a, u) in adv.iter().zip(units) {
+            acc += a;
+            for _ in 0..u {
+                out.push(acc.round() as i32);
+            }
         }
-        let mut dx = vec![0i32; w.len()];
-        let mut fit = 0;
-        let mut size = windows_sys::Win32::Foundation::SIZE { cx: 0, cy: 0 };
-        unsafe {
-            SelectObject(self.dc, self.get(f));
-            GetTextExtentExPointW(self.dc, w.as_ptr(), w.len() as i32, i32::MAX, &mut fit, dx.as_mut_ptr(), &mut size);
-        }
-        dx
+        out
+    }
+
+    /// Маска иконки нужного размера (из кеша).
+    fn icon(&self, i: Icon, size: i32) -> Rc<Vec<u8>> {
+        self.icons.borrow_mut().entry((i, size)).or_insert_with(|| Rc::new(super::icons::render(i, size))).clone()
     }
 
     /// Перенос по словам в пределах ширины. Явные \n — тоже переносы.
@@ -301,17 +357,6 @@ impl Fonts {
             }
         }
         "…".into()
-    }
-}
-
-impl Drop for Fonts {
-    fn drop(&mut self) {
-        unsafe {
-            for (h, _) in self.cache.borrow().values() {
-                DeleteObject(*h);
-            }
-            DeleteDC(self.dc);
-        }
     }
 }
 
@@ -388,7 +433,8 @@ impl Band {
                 Cmd::Rect(r, col) => self.fill(px, *r, *col),
                 Cmd::RRect(r, rad, fill, border) => self.rrect(px, *r, *rad, *fill, *border),
                 Cmd::Circle(cx, cy, rad, col) => self.circle(px, *cx, *cy, *rad, *col),
-                Cmd::Text(x, y, f, col, under, s) => self.text(fonts, *x, *y, *f, col.over(*under), s),
+                Cmd::Text(x, y, f, col, s) => self.text(px, fonts, *x, *y, *f, *col, s),
+                Cmd::Icon(x, y, s, col, i) => self.icon(px, fonts, *x, *y, *s, *col, *i),
                 Cmd::Clip(r) => {
                     self.clip = r.map(|r| r.intersect(&self.full())).unwrap_or(self.full());
                     unsafe {
@@ -488,15 +534,80 @@ impl Band {
         }
     }
 
-    fn text(&self, fonts: &Fonts, x: i32, y: i32, f: Font, col: Color, s: &str) {
-        let w: Vec<u16> = s.encode_utf16().collect();
-        unsafe {
-            SelectObject(self.dc, fonts.get(f));
-            SetTextColor(self.dc, col.colorref());
-            TextOutW(self.dc, x, y - self.y0, w.as_ptr(), w.len() as i32);
+    /// Строка: DirectWrite даёт покрытие по субпикселям (ClearType), смешиваем в линейном свете.
+    #[allow(clippy::too_many_arguments)]
+    fn text(&self, px: &mut [u32], fonts: &Fonts, x: i32, y: i32, f: Font, col: Color, s: &str) {
+        if s.is_empty() || col.a() == 0 {
+            return;
+        }
+        let face = fonts.face(f);
+        let (ids, adv, _) = fonts.shape(&face, s);
+        let run = DWRITE_GLYPH_RUN {
+            fontFace: std::mem::ManuallyDrop::new(Some(face.face.clone())),
+            fontEmSize: face.em,
+            glyphCount: ids.len() as u32,
+            glyphIndices: ids.as_ptr(),
+            glyphAdvances: adv.as_ptr(),
+            glyphOffsets: std::ptr::null(),
+            isSideways: BOOL(0),
+            bidiLevel: 0,
+        };
+        // строка во всю высоту, как в CSS: базовая линия = верх + подъём
+        let baseline = (y - self.y0) as f32 + face.ascent.round();
+        // оттенки серого без ClearType — так рисовал WebView2 в старом интерфейсе
+        let ana = unsafe {
+            match fonts.factory.cast::<IDWriteFactory2>() {
+                Ok(f2) => f2.CreateGlyphRunAnalysis(
+                    &run,
+                    None,
+                    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                    DWRITE_GRID_FIT_MODE_DEFAULT,
+                    DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+                    x as f32,
+                    baseline,
+                ),
+                Err(e) => Err(e),
+            }
+        };
+        let mut run = run;
+        unsafe { std::mem::ManuallyDrop::drop(&mut run.fontFace) };
+        let Ok(ana) = ana else { return };
+        let Ok(b) = (unsafe { ana.GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1) }) else { return };
+        let (w, h) = (b.right - b.left, b.bottom - b.top);
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let mut cov = vec![0u8; (w * h) as usize];
+        let rect = windows::Win32::Foundation::RECT { left: b.left, top: b.top, right: b.right, bottom: b.bottom };
+        if unsafe { ana.CreateAlphaTexture(DWRITE_TEXTURE_ALIASED_1x1, &rect, &mut cov) }.is_err() {
+            return;
+        }
+        // смешиваем в sRGB, как Chromium: светлые буквы на тёмном фоне не истончаются
+        for j in 0..h {
+            for i in 0..w {
+                let m = cov[(j * w + i) as usize];
+                if m > 0 {
+                    self.put(px, b.left + i, self.y0 + b.top + j, col, m as f32 / 255.0);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn icon(&self, px: &mut [u32], fonts: &Fonts, x: i32, y: i32, size: i32, col: Color, i: Icon) {
+        let mask = fonts.icon(i, size);
+        for j in 0..size {
+            for k in 0..size {
+                let m = mask[(j * size + k) as usize];
+                if m > 0 {
+                    self.put(px, x + k, y + j, col, m as f32 / 255.0);
+                }
+            }
         }
     }
 }
+
 
 impl Drop for Band {
     fn drop(&mut self) {
@@ -505,5 +616,17 @@ impl Drop for Band {
             DeleteObject(self.bmp);
             DeleteDC(self.dc);
         }
+    }
+}
+
+#[cfg(test)]
+mod dw_tests {
+    use super::*;
+
+    #[test]
+    fn semibold_is_wider() {
+        let f = Fonts::new();
+        let w = |wt| f.width(Font { family: Family::Sans, px: 28, weight: wt }, "Остановлен Запустить");
+        assert!(w(400) < w(600), "полужирное начертание не нашлось");
     }
 }

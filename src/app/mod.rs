@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::core::jobs::{self, Job, Output, State};
 use crate::core::{api, settings, split, updater, Res};
-use crate::ui::gfx::{Color, Rect};
+use crate::ui::gfx::{Color, Icon, Rect};
 use crate::ui::ui::{id, id2, Btn, Ui};
 
 // ---------- почтовый ящик фоновых задач ----------
@@ -58,17 +58,17 @@ pub enum Tab {
     Settings,
 }
 
-pub const TABS: [(Tab, &str, char); 10] = [
-    (Tab::Panel, "Пульт", '\u{E80F}'),
-    (Tab::Scan, "Подбор", '\u{E721}'),
-    (Tab::Telegram, "Прокси Telegram", '\u{E724}'),
-    (Tab::Services, "Сервисы", '\u{E774}'),
-    (Tab::Games, "Игры", '\u{E7FC}'),
-    (Tab::Split, "Сплит", '\u{E8AB}'),
-    (Tab::Diag, "Диагностика", '\u{E9D9}'),
-    (Tab::Evolve, "Эволюция", '\u{E945}'),
-    (Tab::Updates, "Обновления", '\u{E896}'),
-    (Tab::Settings, "Настройки", '\u{E713}'),
+pub const TABS: [(Tab, &str, Icon); 10] = [
+    (Tab::Panel, "Пульт", Icon::Panel),
+    (Tab::Scan, "Подбор", Icon::Scan),
+    (Tab::Telegram, "Прокси Telegram", Icon::Telegram),
+    (Tab::Services, "Сервисы", Icon::Services),
+    (Tab::Games, "Игры", Icon::Games),
+    (Tab::Split, "Сплит", Icon::Split),
+    (Tab::Diag, "Диагностика", Icon::Diag),
+    (Tab::Evolve, "Эволюция", Icon::Evolve),
+    (Tab::Updates, "Обновления", Icon::Updates),
+    (Tab::Settings, "Настройки", Icon::Settings),
 ];
 
 pub fn tab_label(t: Tab) -> &'static str {
@@ -620,9 +620,8 @@ fn nav(app: &mut App, ui: &mut Ui, r: Rect, collapsed: bool) {
         }
         ui.under = if active { th.raised } else if hot { th.panel } else { th.sunk };
         let gc = if active { th.amber } else if hot { th.text } else { th.muted };
-        let gs = ui.icons(16.0);
-        let gx = if collapsed { ir.x + (ir.w - ui.px(16.0)) / 2 } else { ir.x + ui.px(12.0) };
-        ui.glyph(gx, ir.y + (ih - ui.lh(gs)) / 2, 16.0, gc, glyph);
+        let gx = if collapsed { ir.x + (ir.w - ui.px(20.0)) / 2 } else { ir.x + ui.px(10.0) };
+        ui.icon(gx, ir.y + (ih - ui.px(20.0)) / 2, 20.0, gc, glyph);
         if !collapsed {
             ui.text_fit(ir.x + ui.px(38.0), ir.y + (ih - ui.lh(f)) / 2, ir.w - ui.px(50.0), f, if active || hot { th.text } else { th.muted }, label);
         } else {
@@ -648,9 +647,8 @@ fn nav(app: &mut App, ui: &mut Ui, r: Rect, collapsed: bool) {
         ui.rrect(tr, 8.0, th.panel, None);
     }
     ui.under = if hot { th.panel } else { th.sunk };
-    let gs = ui.icons(16.0);
-    let gx = if collapsed { tr.x + (tr.w - ui.px(16.0)) / 2 } else { tr.x + ui.px(12.0) };
-    ui.glyph(gx, tr.y + (ih - ui.lh(gs)) / 2, 16.0, if hot { th.text } else { th.muted }, if collapsed { '\u{E76C}' } else { '\u{E76B}' });
+    let gx = if collapsed { tr.x + (tr.w - ui.px(20.0)) / 2 } else { tr.x + ui.px(10.0) };
+    ui.icon(gx, tr.y + (ih - ui.px(20.0)) / 2, 20.0, if hot { th.text } else { th.muted }, if collapsed { Icon::NavExpand } else { Icon::NavCollapse });
     if !collapsed {
         ui.text(tr.x + ui.px(38.0), tr.y + (ih - ui.lh(f)) / 2, f, if hot { th.text } else { th.muted }, label);
     } else {
@@ -866,7 +864,7 @@ fn tour(app: &mut App, ui: &mut Ui, nav_w: i32, header_h: i32) {
     let y = ui.height - ch - ui.px(32.0);
     let r = Rect::new(x, y, cw, ch);
     ui.rrect(Rect::new(r.x, r.y + ui.px(4.0), r.w, r.h), 14.0, Color::rgba(0, 0, 0, 0.3), None);
-    ui.rrect(r, 14.0, th.panel, Some(th.amber.with_alpha(0.6)));
+    ui.rrect(r, 14.0, th.panel, Some(th.line2));
     ui.under = th.panel;
     let mut cy = r.y + ui.px(20.0);
     let fs = ui.font(12.0, false);

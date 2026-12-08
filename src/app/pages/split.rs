@@ -4,7 +4,7 @@ use crate::app::App;
 use crate::core::api;
 use crate::core::net::HostCheck;
 use crate::core::split::{RulePatch, RuleView};
-use crate::ui::gfx::Rect;
+use crate::ui::gfx::{Icon, Rect};
 use crate::ui::ui::{id, id2, Btn, Ui};
 
 use super::{card, fmt, hint, intro, nets, title, GAP};
@@ -203,7 +203,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         if ui.click(id("sp-map"), r) {
             app.pages.split.map_open = !open;
         }
-        ui.glyph(x, y + ui.px(2.0), 12.0, th.muted, if open { '\u{E70D}' } else { '\u{E76C}' });
+        ui.icon(x, y + ui.px(2.0), 16.0, th.muted, if open { Icon::ChevronDown } else { Icon::ChevronRight });
         ui.text(x + ui.px(20.0), y, f, th.text, "Куда это записывается");
         let mut y = r.b();
         if open {
@@ -278,7 +278,7 @@ fn rules(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, busy: bool) -> i32 
         }
         let mut ix = x + w - ui.px(10.0) - tools_w;
         let iy = y + (rh - ib) / 2;
-        let mut icon = |ui: &mut Ui, key: &str, glyph: char, tip: &str, danger: bool| -> bool {
+        let mut icon = |ui: &mut Ui, key: &str, glyph: Icon, tip: &str, danger: bool| -> bool {
             let ir = Rect::new(ix, iy, ib, ib);
             ix += ib + ui.px(4.0);
             let k = id2(id2(id("rule-ico"), key), &rule.id);
@@ -288,18 +288,18 @@ fn rules(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, busy: bool) -> i32 
                 ui.rrect(ir, 6.0, th.raised, None);
             }
             ui.under = if hot { th.raised } else { th.sunk };
-            ui.glyph(ir.x + (ib - ui.px(14.0)) / 2, ir.y + (ib - ui.lh(ui.icons(14.0))) / 2, 14.0, if hot && danger { th.red } else if hot { th.text } else { th.muted }, glyph);
+            ui.icon(ir.x + (ib - ui.px(16.0)) / 2, ir.y + (ib - ui.px(16.0)) / 2, 16.0, if hot && danger { th.red } else if hot { th.text } else { th.muted }, glyph);
             ui.under = th.sunk;
             ui.tooltip(k, ir, tip);
             go
         };
-        if rule.kind == "domain" && icon(ui, "check", '\u{E73E}', "Проверить доступ", false) {
+        if rule.kind == "domain" && icon(ui, "check", Icon::Check, "Проверить доступ", false) {
             action = Some((rule.value.clone(), 3, None));
         }
-        if icon(ui, "toggle", if rule.enabled { '\u{E769}' } else { '\u{E768}' }, if rule.enabled { "Выключить" } else { "Включить" }, false) {
+        if icon(ui, "toggle", if rule.enabled { Icon::Pause } else { Icon::Play }, if rule.enabled { "Выключить" } else { "Включить" }, false) {
             action = Some((rule.id.clone(), 1, Some((!rule.enabled).to_string())));
         }
-        if icon(ui, "del", '\u{E74D}', "Удалить", true) {
+        if icon(ui, "del", Icon::Trash, "Удалить", true) {
             action = Some((rule.id.clone(), 2, Some(rule.value.clone())));
         }
         // слева: значение и подробности

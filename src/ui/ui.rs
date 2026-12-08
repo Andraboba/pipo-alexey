@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use super::gfx::{Cmd, Color, Family, Font, Fonts, Rect};
+use super::gfx::{Cmd, Color, Family, Font, Fonts, Icon, Rect};
 use super::theme::Theme;
 
 pub type Id = u64;
@@ -190,16 +190,14 @@ impl<'a> Ui<'a> {
     }
 
     pub fn font(&self, size: f32, bold: bool) -> Font {
-        Font { family: Family::Sans, px: self.px(size), bold }
+        // в CSS было 500, но WebView2 подбирал ближайшее именованное начертание — Semibold
+        Font { family: Family::Sans, px: self.px(size), weight: if bold { 600 } else { 400 } }
     }
 
     pub fn mono(&self, size: f32) -> Font {
-        Font { family: Family::Mono, px: self.px(size), bold: false }
+        Font { family: Family::Mono, px: self.px(size), weight: 400 }
     }
 
-    pub fn icons(&self, size: f32) -> Font {
-        Font { family: Family::Icons, px: self.px(size), bold: false }
-    }
 
     pub fn tw(&self, f: Font, s: &str) -> i32 {
         self.fonts.width(f, s)
@@ -286,7 +284,7 @@ impl<'a> Ui<'a> {
         }
         let m = self.fonts.metrics(f);
         let ty = y + (self.lh(f) - m.height) / 2;
-        self.cmds.push(Cmd::Text(x, ty, f, c, self.under, s.to_string()));
+        self.cmds.push(Cmd::Text(x, ty, f, c, s.to_string()));
         self.tw(f, s)
     }
 
@@ -322,9 +320,10 @@ impl<'a> Ui<'a> {
         self.text(x, y, f, c, &t);
     }
 
-    pub fn glyph(&mut self, x: i32, y: i32, size: f32, c: Color, ch: char) {
-        let f = self.icons(size);
-        self.text(x, y, f, c, &ch.to_string());
+    /// Иконка size×size (в CSS-пикселях) с левым верхом в (x, y).
+    pub fn icon(&mut self, x: i32, y: i32, size: f32, c: Color, i: Icon) {
+        let s = self.px(size);
+        self.cmds.push(Cmd::Icon(x, y, s, c, i));
     }
 
     pub fn push_clip(&mut self, r: Rect) {
@@ -369,8 +368,11 @@ impl<'a> Ui<'a> {
         self.rect(Rect::new(x, y, w, t), c);
     }
 
+    /// Знак: монограмма «П» янтарём на плашке, как Logo в старом интерфейсе.
     pub fn app_icon(&mut self, x: i32, y: i32, size: i32) {
-        self.cmds.push(Cmd::AppIcon(x, y, size));
+        let r = Rect::new(x, y, size, size);
+        self.rrect(r, size as f32 / 4.0 / self.s, self.th.raised, None);
+        self.cmds.push(Cmd::Icon(x, y, size, self.th.amber, Icon::Logo));
     }
 
     // ---------- виджеты ----------
@@ -460,7 +462,7 @@ impl<'a> Ui<'a> {
             self.rrect(box_r, 4.0, t.text.with_alpha(a), None);
             let under = self.under;
             self.under = t.text;
-            self.glyph(box_r.x + self.px(2.0), box_r.y - self.px(1.0), 12.0, t.bg, '\u{E73E}');
+            self.icon(box_r.x, box_r.y, 16.0, t.bg, Icon::Tick);
             self.under = under;
         } else {
             self.rrect(box_r, 4.0, Color(0), Some(t.line2.with_alpha(a * 2.0)));
@@ -591,7 +593,7 @@ impl<'a> Ui<'a> {
         self.under = t.sunk.over(under);
         let pad = self.px(12.0);
         self.text_fit(r.x + pad, r.y + (r.h - self.lh(f)) / 2, r.w - 2 * pad - self.px(16.0), f, t.text.with_alpha(if enabled { 1.0 } else { 0.5 }), &label);
-        self.glyph(r.r() - pad - self.px(12.0), r.y + (r.h - self.lh(self.icons(10.0))) / 2, 10.0, t.muted, '\u{E70D}');
+        self.icon(r.r() - pad - self.px(16.0), r.y + (r.h - self.px(16.0)) / 2, 16.0, t.muted, Icon::ChevronDown);
         self.under = under;
         out
     }

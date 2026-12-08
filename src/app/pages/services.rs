@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::app::App;
 use crate::core::api;
 use crate::core::hosts::{HostCheck, Overview, SectionView};
-use crate::ui::gfx::{Color, Rect};
+use crate::ui::gfx::{Color, Icon, Rect};
 use crate::ui::ui::{id, id2, Btn, Ui};
 
 use super::{card, domains, hint, inline_banner, intro, plural, title, when, GAP};
@@ -230,7 +230,7 @@ fn sections(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, all: &[SectionVi
                 flip = Some(s.name.clone());
             }
             let hot = ui.hover(r);
-            let (bg, line) = if on { (th.amber_soft, th.amber.with_alpha(0.5)) } else { (Color(0), if hot { th.line2 } else { th.line }) };
+            let (bg, line) = if on { (th.raised, th.amber.with_alpha(0.5)) } else { (Color(0), if hot { th.line2 } else { th.line }) };
             ui.rrect(r, 10.0, bg, Some(line));
             let under = ui.under;
             ui.under = bg.over(th.panel);
@@ -238,7 +238,7 @@ fn sections(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, all: &[SectionVi
             let br = Rect::new(cx + ui.px(12.0), cy + (ch - b) / 2, b, b);
             if on {
                 ui.rrect(br, 4.0, th.text, None);
-                ui.glyph(br.x + ui.px(2.0), br.y - ui.px(1.0), 12.0, th.bg, '\u{E73E}');
+                ui.icon(br.x, br.y, 16.0, th.bg, Icon::Tick);
             } else {
                 ui.rrect(br, 4.0, Color(0), Some(th.line2.with_alpha(0.9)));
             }

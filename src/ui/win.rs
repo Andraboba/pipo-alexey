@@ -29,6 +29,7 @@ use crate::app::{self, tg_view, zapret_view, App, Tab};
 use crate::core::{api, jobs};
 
 use super::gfx::{self, Cmd, Fonts};
+use super::popup::{self, Row};
 use super::theme;
 use super::ui::{Cursor, Input, Key, Persist, Ui};
 
@@ -107,7 +108,9 @@ pub fn run() {
     unsafe {
         let name = wide("Local\\PipoAlexey");
         let _mutex = CreateMutexW(null_mut(), 0, name.as_ptr());
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        // отладочный показ меню трея может идти рядом с рабочей копией
+        let demo = cfg!(debug_assertions) && std::env::var_os("PIPO_DEMO_MENU").is_some();
+        if GetLastError() == ERROR_ALREADY_EXISTS && !demo {
             let cls = wide(HIDDEN_CLASS);
             let other = FindWindowW(cls.as_ptr(), null_mut());
             if !other.is_null() {
@@ -147,6 +150,11 @@ pub fn run() {
         let taskbar_created = RegisterWindowMessageW(tb.as_ptr());
         MAIN.with(|m| *m.borrow_mut() = Some(Main { app: App::new(), win: None, icon, taskbar_created }));
         tray_add(hw, icon_sm);
+        // только для отладки: сразу показать меню трея (снимок без щелчка по значку)
+        #[cfg(debug_assertions)]
+        if std::env::var_os("PIPO_DEMO_MENU").is_some() {
+            PostMessageW(hw, WM_APP_TRAY, 0, WM_RBUTTONUP as LPARAM);
+        }
 
         app::set_waker(wake_mail);
         jobs::set_notify(wake_job);
@@ -200,24 +208,22 @@ fn tray_menu() {
     let s = api::status();
     let (z, t) = (zapret_view(&s.zapret), tg_view(&s.tg));
     with(|m| m.app.status = Some(s.clone()));
-    unsafe {
-        let menu = CreatePopupMenu();
-        let item = |id: usize, text: &str, enabled: bool| {
-            let w = wide(text);
-            AppendMenuW(menu, MF_STRING | if enabled { 0 } else { MF_GRAYED }, id, w.as_ptr());
-        };
-        item(1, &format!("Запрет — {}", if z.on { "включён" } else { "выключен" }), s.admin);
-        item(2, &format!("Прокси Telegram — {}", if t.on { "включён" } else { "выключен" }), true);
-        AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
-        item(3, "Открыть Пипо Алексея", true);
-        item(4, "Выход", true);
-        SetMenuDefaultItem(menu, 3, 0);
-        let mut pt: POINT = std::mem::zeroed();
-        GetCursorPos(&mut pt);
-        SetForegroundWindow(hidden());
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, hidden(), null_mut());
-        DestroyMenu(menu);
-        PostMessageW(hidden(), WM_NULL, 0, 0);
+    // своё меню в стиле окна вместо серого системного
+    let (th, scale) = with(|m| (theme::pick(&m.app.settings.ui_theme), m.app.settings.scale())).unwrap_or((theme::DARK, 1.0));
+    let state = |on: bool| if on { "вкл" } else { "выкл" }.to_string();
+    let rows = vec![
+        Row::Head("Пипо Алексей".into()),
+        Row::Sep,
+        Row::Toggle { id: 1, lamp: z.lamp.into(), label: "Запрет".into(), state: state(z.on), on: z.on, enabled: s.admin },
+        Row::Toggle { id: 2, lamp: t.lamp.into(), label: "Прокси Telegram".into(), state: state(t.on), on: t.on, enabled: true },
+        Row::Sep,
+        Row::Item { id: 3, label: "Открыть Пипо Алексея".into(), danger: false },
+        Row::Item { id: 4, label: "Выход".into(), danger: true },
+    ];
+    let mut pt: POINT = unsafe { std::mem::zeroed() };
+    unsafe { GetCursorPos(&mut pt) };
+    let cmd = popup::track(rows, pt, th, scale, hidden()).unwrap_or(0);
+    {
         match cmd {
             1 => {
                 let installed = s.zapret.service.is_some();

@@ -508,7 +508,7 @@ fn topbar(app: &mut App, ui: &mut Ui, r: Rect) {
             let ly = br.y + (br.h - ui.lh(fl)) / 2;
             let lw = ui.text(tx, ly, fl, th.muted, label);
             ui.text(tx + lw + ui.px(8.0), ly, fb, th.text, state);
-            ui.tooltip(key, br, "Клик — открыть вкладку, правая кнопка — включить или выключить");
+            ui.tooltip(key, br, "Клик — открыть вкладку, правая кнопка — меню: запустить или остановить");
             ui.under = th.sunk;
         }
     }
@@ -747,9 +747,10 @@ fn lamp_menu(app: &mut App, ui: &mut Ui, kind: Lamp, anchor: Rect) {
     ui.text(ir.x + ui.px(10.0), ir.y + (row - ui.lh(f)) / 2, f, th.text, open_label);
     ui.under = th.bg;
 
-    // щелчок мимо меню и мимо его лампы — закрыть
-    let _ = anchor;
-    if (ui.inp.pressed || ui.inp.right) && !r.contains(ui.inp.mx, ui.inp.my) {
+    // щелчок мимо меню и мимо его лампы — закрыть. Лампу исключаем: правый клик по ней меню и открыл,
+    // а без этого оно закрывалось в том же кадре и казалось, что кнопка не работает.
+    let (mx, my) = (ui.inp.mx, ui.inp.my);
+    if (ui.inp.pressed || ui.inp.right) && !r.contains(mx, my) && !anchor.contains(mx, my) {
         app.lamp_menu = None;
         app.dirty = true;
     }

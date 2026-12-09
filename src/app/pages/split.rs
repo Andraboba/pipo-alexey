@@ -194,6 +194,9 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     // список правил
     y = card(app, ui, x, y, w, |app, ui, x, y, w| rules(app, ui, x, y, w, busy)) + gap;
 
+    // игры: их подсети и домены тоже идут через запрет или напрямую — показываем здесь же
+    y = card(app, ui, x, y, w, |app, ui, x, y, w| games(app, ui, x, y, w, busy)) + gap;
+
     // куда записывается
     card(app, ui, x, y, w, |app, ui, x, y, w| {
         let th = ui.th;
@@ -355,6 +358,79 @@ fn rules(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, busy: bool) -> i32 
             }
             _ => check(app, rid),
         }
+    }
+    y - ui.px(6.0)
+}
+
+/// Игровые профили: маршрут, подсети, домены. Маршрут меняется прямо здесь, остальное — во вкладке «Игры».
+fn games(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, busy: bool) -> i32 {
+    use super::games::{patch, route_label, PROFILE_ROUTES};
+    use crate::core::split::ProfilePatch;
+    let th = ui.th;
+    let Some(split) = app.split.clone() else { return title(ui, x, y, "Игры", "загрузка…") };
+    let n = split.profiles.len();
+    let lw = ui.btn_w("Настроить игры", true);
+    let y0 = title(ui, x, y, "Игры", &if n > 0 { n.to_string() } else { String::new() });
+    if ui.button(id("sp-games"), x + w - lw, y, "Настроить игры", crate::ui::ui::Btn::Link, true, true).1 {
+        app.go(crate::app::Tab::Games);
+    }
+    let mut y = y0 + ui.px(12.0);
+    if n == 0 {
+        let f = ui.font(14.0, false);
+        return y + ui.para(x, y, w, f, th.faint, "Игр пока нет. Добавьте их во вкладке «Игры» — их серверы и домены появятся здесь");
+    }
+    let filter = app.pages.split.filter.clone();
+    let fv = ui.font(14.0, true);
+    let fs = ui.font(12.0, false);
+    let rh = ui.px(52.0);
+    let mut shown = 0;
+    for p in split.profiles.iter().filter(|p| filter == "all" || p.profile.route == filter) {
+        shown += 1;
+        let pr = &p.profile;
+        let row = Rect::new(x, y, w, rh);
+        if !ui.visible(row) {
+            y += rh + ui.px(6.0);
+            continue;
+        }
+        ui.rrect(row, 10.0, th.sunk, Some(th.line));
+        let bar_c = match pr.route.as_str() {
+            "direct" => th.teal,
+            "zapret" => th.amber,
+            _ => th.faint,
+        };
+        ui.rrect(Rect::new(x + ui.px(6.0), y + ui.px(10.0), ui.px(3.0), rh - ui.px(20.0)), 2.0, bar_c, None);
+        let under = ui.under;
+        ui.under = th.sunk;
+        let segw = {
+            let f = ui.font(12.0, false);
+            PROFILE_ROUTES.iter().map(|(_, l)| ui.tw(f, l) + ui.px(16.0)).sum::<i32>() + ui.px(6.0)
+        };
+        let sx = x + w - ui.px(10.0) - segw;
+        let (_, v) = ui.seg_sized(id2(id("sp-prof-route"), &pr.id), sx, y + (rh - ui.px(32.0)) / 2, &PROFILE_ROUTES, &pr.route, !busy, true);
+        if let Some(route) = v {
+            let msg = format!("{}: {}", pr.name, route_label(&route));
+            patch(app, pr.id.clone(), ProfilePatch { route: Some(route), ..Default::default() }, Some(msg));
+        }
+        let tx = x + ui.px(20.0);
+        let tw = sx - tx - ui.px(12.0);
+        ui.text_fit(tx, y + ui.px(8.0), tw, fv, th.text, &pr.name);
+        let mut meta = format!("{} {}", fmt(p.total), nets(p.total));
+        if !pr.domains.is_empty() {
+            meta += &format!(" · {}", pr.domains.join(", "));
+        }
+        let fl = ui.lh(fv);
+        let tip_r = Rect::new(tx, y + ui.px(8.0) + fl, tw, ui.lh(fs));
+        ui.text_fit(tx, tip_r.y, tw, fs, th.faint, &meta);
+        // полный список доменов — в подсказке, если не влез
+        if !pr.domains.is_empty() && ui.tw(fs, &meta) > tw {
+            ui.tooltip(id2(id("sp-prof-dom"), &pr.id), tip_r, &pr.domains.join("\n"));
+        }
+        ui.under = under;
+        y += rh + ui.px(6.0);
+    }
+    if shown == 0 {
+        let f = ui.font(14.0, false);
+        return y + ui.para(x, y, w, f, th.faint, "Под этот фильтр игр не попадает");
     }
     y - ui.px(6.0)
 }

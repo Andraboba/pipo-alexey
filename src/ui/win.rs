@@ -109,7 +109,7 @@ pub fn run() {
         let name = wide("Local\\PipoAlexey");
         let _mutex = CreateMutexW(null_mut(), 0, name.as_ptr());
         // отладочный показ меню трея может идти рядом с рабочей копией
-        let demo = cfg!(debug_assertions) && std::env::var_os("PIPO_DEMO_MENU").is_some();
+        let demo = cfg!(debug_assertions) && (std::env::var_os("PIPO_DEMO_MENU").is_some() || std::env::var_os("PIPO_DATA_DIR").is_some());
         if GetLastError() == ERROR_ALREADY_EXISTS && !demo {
             let cls = wide(HIDDEN_CLASS);
             let other = FindWindowW(cls.as_ptr(), null_mut());

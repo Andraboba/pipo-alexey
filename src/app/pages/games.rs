@@ -34,9 +34,9 @@ pub struct State {
 }
 
 const MODES: [(&str, &str); 3] = [("all", "TCP + UDP"), ("tcp", "Только TCP"), ("udp", "Только UDP")];
-const PROFILE_ROUTES: [(&str, &str); 3] = [("off", "Не трогать"), ("direct", "Напрямую"), ("zapret", "Через запрет")];
+pub const PROFILE_ROUTES: [(&str, &str); 3] = [("off", "Не трогать"), ("direct", "Напрямую"), ("zapret", "Через запрет")];
 
-fn route_label(r: &str) -> &'static str {
+pub fn route_label(r: &str) -> &'static str {
     match r {
         "direct" => "напрямую",
         "zapret" => "через запрет",
@@ -199,7 +199,7 @@ fn remove_profile(app: &mut App, p: &ProfileView) {
     }
 }
 
-fn patch(app: &mut App, pid: String, patch: ProfilePatch, msg: Option<String>) {
+pub fn patch(app: &mut App, pid: String, patch: ProfilePatch, msg: Option<String>) {
     app.run("split", move || api::profile_patch(&pid, patch), move |app, r| {
         app.apply_split(r);
         if let Some(m) = msg {

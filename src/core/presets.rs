@@ -1,5 +1,5 @@
 //! Каталог игровых пресетов: домены + ASN серверов + адреса для проверки.
-//! Данные перенесены из app/presets.py без изменений.
+//! ASN и домены сверены по RIPEstat и документации издателей в декабре 2026.
 //!
 //! Префиксы ASN подтягиваются из RIPEstat при добавлении и кнопкой «Обновить подсети».
 //! Гигантские облака (AWS, Google, Azure, Cloudflare, Akamai) сюда сознательно не входят.
@@ -46,8 +46,8 @@ pub static PRESETS: &[Preset] = &[
         default_route: "direct",
         probe: &["www.ea.com", "accounts.ea.com", "www.respawn.com"],
         domains: &["ea.com", "origin.com", "respawn.com", "tnt-ea.com"],
-        asns: &[a(35028, "Multiplay (Unity)")],
-        note: "Сервера Multiplay; часть матчей идёт через AWS и Google Cloud. Через запрет может ломаться вход в аккаунт EA",
+        asns: &[],
+        note: "Только домены: хостинг Multiplay закрыт в апреле 2026, матчи в AWS и Google Cloud. Через запрет может ломаться вход в аккаунт EA",
     },
     Preset {
         id: "valve",
@@ -65,9 +65,9 @@ pub static PRESETS: &[Preset] = &[
         confidence: "high",
         default_route: "zapret",
         probe: &["auth.riotgames.com", "playvalorant.com", "www.leagueoflegends.com"],
-        domains: &["riotgames.com", "leagueoflegends.com", "playvalorant.com", "pvp.net", "riotcdn.net", "lolstatic.com"],
+        domains: &["riotgames.com", "leagueoflegends.com", "playvalorant.com", "pvp.net", "riotcdn.net", "riotcdn.com", "rgpub.io", "lolstatic.com"],
         asns: &[a(6507, "Riot Games (Riot Direct)"), a(62830, "Riot Games (corporate)")],
-        note: "Авторизация и pvp.net — за Cloudflare, их покрывают домены",
+        note: "Сеть Riot Direct; вход (auth, clientconfig) за Cloudflare, сайты в AWS — их покрывают домены",
     },
     Preset {
         id: "fortnite",
@@ -77,7 +77,7 @@ pub static PRESETS: &[Preset] = &[
         probe: &["www.epicgames.com", "www.fortnite.com", "account-public-service-prod.ol.epicgames.com"],
         domains: &["epicgames.com", "epicgames.dev", "fortnite.com", "unrealengine.com", "epicgames.net"],
         asns: &[a(4356, "Epic Games")],
-        note: "Игровые сервера в AWS — основное покрывают домены",
+        note: "AS Epic — только офисная сеть; игровые сервера в AWS — основное покрывают домены, включая античит EAC",
     },
     Preset {
         id: "pubg",
@@ -86,8 +86,8 @@ pub static PRESETS: &[Preset] = &[
         default_route: "zapret",
         probe: &["www.pubg.com", "accounts.pubg.com"],
         domains: &["pubg.com", "playbattlegrounds.com", "krafton.com"],
-        asns: &[a(18321, "Krafton"), a(35028, "Multiplay (Unity)")],
-        note: "Европейские сервера Multiplay; часть в Azure и AWS",
+        asns: &[a(18321, "Krafton")],
+        note: "Сервера в Azure и AWS — основное покрывают домены; AS Krafton — корпоративная сеть",
     },
     Preset {
         id: "r6s",
@@ -95,7 +95,7 @@ pub static PRESETS: &[Preset] = &[
         confidence: "medium",
         default_route: "zapret",
         probe: &["www.ubisoft.com", "public-ubiservices.ubi.com", "connect.ubisoft.com"],
-        domains: &["ubi.com", "ubisoft.com", "ubisoftconnect.com", "ubisoft.org", "uplay.com"],
+        domains: &["ubi.com", "ubisoft.com", "ubisoftconnect.com", "ubisoft.org", "uplay.com", "battleye.com"],
         asns: &[],
         note: "Сервера в Azure, у ASN Ubisoft нет анонсов — только домены",
     },
@@ -105,9 +105,9 @@ pub static PRESETS: &[Preset] = &[
         confidence: "medium",
         default_route: "zapret",
         probe: &["www.ea.com", "accounts.ea.com", "gateway.ea.com"],
-        domains: &["ea.com", "origin.com", "tnt-ea.com"],
+        domains: &["ea.com", "origin.com", "tnt-ea.com", "easports.com"],
         asns: &[a(57052, "Electronic Arts Ireland"), a(22220, "Electronic Arts"), a(393349, "Electronic Arts (Santa Clara)"), a(393342, "Electronic Arts (Ashburn)"), a(31223, "Electronic Arts (London)")],
-        note: "Онлайн-сервисы EA; EA FC частично в Google Cloud",
+        note: "Онлайн-сервисы EA; Battlefield 6 и EA FC в основном в облаках (AWS, Google Cloud)",
     },
     Preset {
         id: "cod",
@@ -115,7 +115,7 @@ pub static PRESETS: &[Preset] = &[
         confidence: "low",
         default_route: "zapret",
         probe: &["s.activision.com", "profile.callofduty.com"],
-        domains: &["activision.com", "callofduty.com", "demonware.net", "battle.net"],
+        domains: &["activision.com", "callofduty.com", "demonware.net", "battle.net", "blizzard.com"],
         asns: &[a(40551, "Activision Publishing"), a(60229, "Demonware"), a(57976, "Blizzard Entertainment")],
         note: "Бэкенд Demonware и сеть Activision Blizzard; хостинг матчей не задокументирован",
     },
@@ -135,7 +135,7 @@ pub static PRESETS: &[Preset] = &[
         confidence: "low",
         default_route: "zapret",
         probe: &["www.escapefromtarkov.com", "launcher.escapefromtarkov.com", "prod.escapefromtarkov.com"],
-        domains: &["escapefromtarkov.com", "battlestategames.com", "tarkov.com"],
+        domains: &["escapefromtarkov.com", "battlestategames.com", "tarkov.com", "battleye.com"],
         asns: &[a(199524, "G-Core Labs")],
         note: "Европейские сервера в Gcore — это большой хостинг, через запрет пойдёт и чужое",
     },
@@ -146,7 +146,7 @@ pub static PRESETS: &[Preset] = &[
         default_route: "zapret",
         probe: &["wargaming.net", "worldoftanks.eu", "worldofwarships.eu"],
         domains: &["wargaming.net", "worldoftanks.eu", "worldofwarships.eu", "worldoftanks.com", "worldofwarships.com", "wotblitz.com"],
-        asns: &[a(210366, "Wargaming Group"), a(203663, "Wargaming Group (HQ)"), a(199524, "G-Core Labs")],
+        asns: &[a(210366, "Wargaming Group (US)"), a(203663, "Wargaming Group (HQ)"), a(199524, "G-Core Labs")],
         note: "Европейские сервера Wargaming; домены отвечают из Gcore",
     },
     Preset {
@@ -176,8 +176,8 @@ pub static PRESETS: &[Preset] = &[
         default_route: "zapret",
         probe: &["www.hoyoverse.com", "genshin.hoyoverse.com", "www.hoyolab.com"],
         domains: &["hoyoverse.com", "mihoyo.com", "hoyolab.com", "yuanshen.com", "hoyo.link"],
-        asns: &[a(203923, "HoYoverse Network")],
-        note: "Свой ASN HoYoverse; диспетчер за Cloudflare — его покрывают домены",
+        asns: &[],
+        note: "Только домены: своей сети с игровыми серверами у HoYoverse нет, сайты в AWS, диспетчер за Cloudflare",
     },
     Preset {
         id: "roblox",

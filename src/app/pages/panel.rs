@@ -165,7 +165,11 @@ fn engine(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     if installed {
         let fl = ui.font(12.0, true);
         let lx = x + w - ui.tw(fl, "Удалить службу");
-        if ui.button(id("remove"), lx, y, "Удалить службу", Btn::LinkDanger, !busy, true).1 {
+        let (br, del) = ui.button(id("remove"), lx, y, "Удалить службу", Btn::LinkDanger, !busy, true);
+        // остановленная служба всё равно зарегистрирована в Windows — поэтому кнопка видна и тогда
+        ui.tooltip(id("remove"), br, "Убирает службу zapret из Windows (она есть, даже когда запрет выключен) и драйвер WinDivert.
+Папки запрета и ваши списки остаются. Чтобы вернуть — выберите стратегию.");
+        if del {
             app.confirm(
                 "Удалить службу zapret?",
                 "Запрет остановится, служба и драйвер WinDivert будут удалены. Файлы в папке запрета и ваши списки останутся.",

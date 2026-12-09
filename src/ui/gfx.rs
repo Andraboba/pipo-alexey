@@ -630,3 +630,14 @@ mod dw_tests {
         assert!(w(400) < w(600), "полужирное начертание не нашлось");
     }
 }
+
+/// Отрисовать кадр целиком в память, без окна (для замеров).
+#[cfg(test)]
+pub fn render_offscreen(cmds: &[Cmd], fonts: &Fonts, width: i32, height: i32, bg: Color) {
+    let mut band = Band::new(std::ptr::null_mut(), width);
+    let mut y = 0;
+    while y < height {
+        band.render(y, cmds, fonts, bg, std::ptr::null_mut());
+        y += BAND;
+    }
+}

@@ -910,3 +910,52 @@ fn tour(app: &mut App, ui: &mut Ui, nav_w: i32, header_h: i32) {
         app.dirty = true;
     }
 }
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    use crate::ui::gfx::{self, Fonts};
+    use crate::ui::theme;
+    use crate::ui::ui::{Input, Persist, Ui};
+    use std::time::Instant;
+
+    /// Время кадра вкладки «Сплит» на настоящих данных пользователя.
+    #[test]
+    #[ignore]
+    fn split_frame_time() {
+        let mut app = App::new();
+        app.split = Some(api::split_get().expect("сплит"));
+        app.status = Some(api::status());
+        let rules = &app.split.as_ref().unwrap().rules;
+        let mut kinds = std::collections::BTreeMap::new();
+        for r in rules.iter() {
+            *kinds.entry((r.rule.kind.clone(), r.rule.route.clone(), r.rule.note.clone())).or_insert(0) += 1;
+        }
+        eprintln!("правил: {} {:?}", rules.len(), kinds);
+        for r in rules.iter().take(3) {
+            eprintln!("  {:?}", r.rule);
+        }
+        app.tab = Tab::Split;
+        let fonts = Fonts::new();
+        let mut st = Persist::default();
+        let (w, h) = (1360, 900);
+        for scroll in [0, 200, 400] {
+            let mut layout = std::time::Duration::ZERO;
+            let mut paint = std::time::Duration::ZERO;
+            let mut ncmd = 0;
+            for _ in 0..5 {
+                let inp = Input { wheel: if scroll > 0 { -120 } else { 0 }, mx: 700, my: 500, inside: true, ..Default::default() };
+                let t = Instant::now();
+                let mut ui = Ui::new(&fonts, theme::DARK, 1.0, &inp, &mut st, w, h);
+                draw(&mut app, &mut ui);
+                let cmds = ui.finish().cmds;
+                layout += t.elapsed();
+                ncmd = cmds.len();
+                let t = Instant::now();
+                gfx::render_offscreen(&cmds, &fonts, w, h, theme::DARK.bg);
+                paint += t.elapsed();
+            }
+            eprintln!("scroll {scroll}: команд {ncmd}, разметка {:?}/кадр, отрисовка {:?}/кадр", layout / 5, paint / 5);
+        }
+    }
+}

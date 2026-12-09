@@ -335,6 +335,13 @@ impl<'a> Ui<'a> {
         self.cmds.push(Cmd::Clip(Some(r)));
     }
 
+    /// Виден ли прямоугольник (с учётом текущей области отсечения и окна). Длинные списки
+    /// рисуют только видимые строки, остальные лишь занимают место.
+    pub fn visible(&self, r: Rect) -> bool {
+        let view = self.clip.last().copied().unwrap_or(Rect::new(0, 0, self.width, self.height));
+        r.b() > view.y && r.y < view.b()
+    }
+
     pub fn pop_clip(&mut self) {
         self.clip.pop();
         self.cmds.push(Cmd::Clip(self.clip.last().copied()));

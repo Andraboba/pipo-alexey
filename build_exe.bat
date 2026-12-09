@@ -3,36 +3,23 @@ rem cmd читает .bat в кодировке консоли: переключ
 rem только номер: "Active code page: 866" или "Aktive Codepage: 850." (с точкой) — set /a отбросит пробелы
 for /f "tokens=2 delims=:." %%a in ('chcp') do set /a "OLD_CP=%%a" >nul
 chcp 65001 >nul
-rem Собирает dist\PipoAlexey.exe:
-rem   1) React-интерфейс  2) сервер pipo-server.exe (PyInstaller)  3) окно с треем на Tauri (Rust),
-rem   в которое сервер вшивается — на выходе снова один exe.
-rem Нет Rust (cargo) — собирается прежнее окно на pywebview, без значка в трее.
+rem Собирает dist\PipoAlexey.exe — один нативный exe на Rust, без Python и WebView.
+rem Данные (правила сплита, настройки) лежат в dist\data рядом с exe и при пересборке не трогаются.
 cd /d "%~dp0"
 
-echo [1/3] UI...
-pushd frontend
-call npm install --no-fund --no-audit || goto :fail
-call npm run build || goto :fail
-popd
+where cargo >nul 2>&1 || (echo Нужен Rust: https://rustup.rs & goto :fail)
 
-where cargo >nul 2>&1 || goto :legacy
+echo Сборка...
+cargo build --release || goto :fail
+if not exist dist mkdir dist
+rem запущенный exe нельзя перезаписать, но можно переименовать — сборка не ждёт выхода из программы
+if exist "dist\PipoAlexey.exe" (
+    del /q "dist\PipoAlexey.old.exe" 2>nul
+    move /y "dist\PipoAlexey.exe" "dist\PipoAlexey.old.exe" >nul || goto :fail
+)
+copy /y "target\release\PipoAlexey.exe" "dist\PipoAlexey.exe" >nul || goto :fail
+del /q "dist\PipoAlexey.old.exe" 2>nul
 
-echo [2/3] Сервер...
-".venv\Scripts\python.exe" -m PyInstaller pipo-server.spec --noconfirm --clean || goto :fail
-
-echo [3/3] Окно и трей...
-pushd desktop
-cargo build --release || (popd & goto :fail)
-popd
-copy /y "desktop\target\release\pipo-alexey.exe" "dist\PipoAlexey.exe" >nul || goto :fail
-goto :done
-
-:legacy
-echo cargo не найден — собираю окно на pywebview без трея (Rust: https://rustup.rs)
-echo [2/2] EXE...
-".venv\Scripts\python.exe" -m PyInstaller pipo.spec --noconfirm --clean || goto :fail
-
-:done
 echo.
 echo Готово: %~dp0dist\PipoAlexey.exe
 chcp %OLD_CP% >nul

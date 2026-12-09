@@ -257,6 +257,11 @@ fn rules(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, busy: bool) -> i32 
     for r in list {
         let rule = &r.rule;
         let row = Rect::new(x, y, w, rh);
+        // тысячи правил (страна, импорт) — рисуем только видимые строки
+        if !ui.visible(row) {
+            y += rh + ui.px(6.0);
+            continue;
+        }
         ui.rrect(row, 10.0, th.sunk, Some(th.line));
         let bar_c = if !rule.enabled { th.faint } else if rule.route == "direct" { th.teal } else { th.amber };
         ui.rrect(Rect::new(x + ui.px(6.0), y + ui.px(10.0), ui.px(3.0), rh - ui.px(20.0)), 2.0, bar_c, None);

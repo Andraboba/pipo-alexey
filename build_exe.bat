@@ -13,12 +13,13 @@ echo Сборка...
 cargo build --release || goto :fail
 if not exist dist mkdir dist
 rem запущенный exe нельзя перезаписать, но можно переименовать — сборка не ждёт выхода из программы
+rem старая копия, которая ещё запущена, не удалится — тогда берём свободное имя
+del /q "dist\PipoAlexey.old*.exe" 2>nul
 if exist "dist\PipoAlexey.exe" (
-    del /q "dist\PipoAlexey.old.exe" 2>nul
-    move /y "dist\PipoAlexey.exe" "dist\PipoAlexey.old.exe" >nul || goto :fail
+    move /y "dist\PipoAlexey.exe" "dist\PipoAlexey.old-%RANDOM%.exe" >nul || goto :fail
 )
 copy /y "target\release\PipoAlexey.exe" "dist\PipoAlexey.exe" >nul || goto :fail
-del /q "dist\PipoAlexey.old.exe" 2>nul
+del /q "dist\PipoAlexey.old*.exe" 2>nul
 
 echo.
 echo Готово: %~dp0dist\PipoAlexey.exe

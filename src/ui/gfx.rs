@@ -190,6 +190,14 @@ fn family(coll: &IDWriteFontCollection, names: &[&str]) -> Option<IDWriteFontFam
     None
 }
 
+/// Флаг-эмодзи (пара «региональных букв» 🇬🇪) в шрифтах Windows не нарисовать — показываем буквы: GE.
+fn display_char(ch: char) -> char {
+    match ch as u32 {
+        c @ 0x1F1E6..=0x1F1FF => char::from(b'A' + (c - 0x1F1E6) as u8),
+        _ => ch,
+    }
+}
+
 impl Fonts {
     pub fn new() -> Self {
         let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.expect("DirectWrite недоступен");
@@ -246,13 +254,21 @@ impl Fonts {
         let mut cache = face.glyphs.borrow_mut();
         for ch in s.chars() {
             let (g, a) = *cache.entry(ch).or_insert_with(|| unsafe {
-                let cp = ch as u32;
-                let mut g = 0u16;
-                let _ = face.face.GetGlyphIndices(&cp, 1, &mut g);
+                let index = |c: char| {
+                    let mut g = 0u16;
+                    let _ = face.face.GetGlyphIndices(&(c as u32), 1, &mut g);
+                    g
+                };
+                let mut g = index(display_char(ch));
                 let mut gm = DWRITE_GLYPH_METRICS::default();
                 let _ = face.face.GetDesignGlyphMetrics(&g, 1, &mut gm, false);
                 let mut m = DWRITE_FONT_METRICS::default();
                 face.face.GetMetrics(&mut m);
+                if g == 0 && !ch.is_control() {
+                    // знака нет в шрифте (эмодзи) — не рисуем ромбик-заглушку
+                    g = index(' ');
+                    return (g, 0.0);
+                }
                 (g, gm.advanceWidth as f32 * face.em / m.designUnitsPerEm as f32)
             });
             ids.push(g);
@@ -634,6 +650,16 @@ impl Drop for Band {
 #[cfg(test)]
 mod dw_tests {
     use super::*;
+
+    #[test]
+    fn flags_become_letters_and_missing_emoji_take_no_space() {
+        assert_eq!(display_char('\u{1F1EC}'), 'G');
+        assert_eq!(display_char('\u{1F1EA}'), 'E');
+        let f = Fonts::new();
+        let font = Font { family: Family::Sans, px: 14, weight: 400 };
+        assert_eq!(f.width(font, "Fastly \u{1F1EC}\u{1F1EA}"), f.width(font, "Fastly GE"));
+        assert_eq!(f.width(font, "Self check \u{1F9E0}"), f.width(font, "Self check "));
+    }
 
     #[test]
     fn semibold_is_wider() {

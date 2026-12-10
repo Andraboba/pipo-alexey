@@ -2013,7 +2013,7 @@ mod tests {
     fn iracing_bootstrap_has_domain() {
         let f = fx();
         let prof = f.snap().profiles.remove(0);
-        assert_eq!((prof.profile.domains.clone(), prof.profile.preset.clone()), (s(&["iracing.com"]), Some("iracing".into())));
+        assert_eq!((prof.profile.domains.clone(), prof.profile.preset.clone()), (s(&["iracing.com", "tradingpaints.com", "tradingpaints.gg"]), Some("iracing".into())));
         assert_eq!(prof.profile.asns, [397127, 398123]);
         assert_eq!(prof.asn_counts, BTreeMap::from([(397127, 0), (398123, 0)]));
         f.upd_profile(&prof.profile.id, route("zapret")).unwrap();

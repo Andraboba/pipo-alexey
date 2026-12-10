@@ -34,10 +34,10 @@ pub static PRESETS: &[Preset] = &[
         name: "iRacing",
         confidence: "high",
         default_route: "zapret",
-        probe: &["members-ng.iracing.com", "www.iracing.com"],
-        domains: &["iracing.com"],
+        probe: &["members-ng.iracing.com", "www.iracing.com", "www.tradingpaints.com"],
+        domains: &["iracing.com", "tradingpaints.com", "tradingpaints.gg"],
         asns: &[a(397127, "iRacing.com Motorsport Simulations"), a(398123, "iRacing.com Motorsport Simulations (corporate)")],
-        note: "Свои ASN iRacing плюс 333 подсети серверов из lists/ipset-iracing.txt (AWS)",
+        note: "Свои ASN iRacing плюс 333 подсети серверов из lists/ipset-iracing.txt (AWS). Домены Trading Paints — раскраски машин: сайт и загрузчик (dl, fetch, update на tradingpaints.gg)",
     },
     Preset {
         id: "apex",

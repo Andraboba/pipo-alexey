@@ -336,7 +336,7 @@ fn profile(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) 
 
 fn catalog(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, profiles: &[ProfileView]) -> i32 {
     let th = ui.th;
-    let list = api::presets_list(app.split.as_ref());
+    let list = api::presets_list(app.split.as_deref());
     let gap = ui.px(GAP);
     let cols = ((w + gap) / ui.px(300.0)).max(1);
     let cw = (w - (cols - 1) * gap) / cols;

@@ -545,10 +545,11 @@ impl Grader {
         let helped = b.iter().filter(|&&t| part(t) > self.baseline[t] / self.cap[t] + 1e-9).count();
         let broke = ctl.iter().filter(|&&t| part(t) < 1.0 - 1e-9).count();
         let ms = if c.ms.is_empty() { 0.0 } else { c.ms.iter().sum::<u64>() as f64 / c.ms.len() as f64 };
-        // сломать открытое так же плохо, как не починить закрытое; короче и быстрее — лучше при равенстве
+        // сломать открытое так же плохо, как не починить закрытое; короче лучше при равенстве;
+        // задержка соединения — заметный штраф: среди одинаково чинящих выигрывает быстрая
         let fit = b.iter().map(|&t| part(t)).sum::<f64>() - ctl.iter().map(|&t| 1.0 - part(t)).sum::<f64>()
             - 0.02 * c.genome.len() as f64
-            - 0.00001 * ms;
+            - latency_penalty(ms);
         Score { fitness: py_round(fit, 5), fixed, broke, helped }
     }
 }
@@ -634,6 +635,9 @@ pub struct State {
     pub baseline: Ordered<f64>,
     #[serde(default, deserialize_with = "lenient")]
     pub summary: Option<Summary>,
+    /// ms в пуле — задержка TLS-соединения (раньше там было время всей проверки)
+    #[serde(default)]
+    pub lat: bool,
     #[serde(default, deserialize_with = "lenient")]
     pub targets: Option<Vec<Target>>,
 }
@@ -652,6 +656,22 @@ struct StateHead {
 // ---------- движок ----------
 
 /// Результат прогона: id цели → балл и суммарное время. None — winws2 не запустился.
+/// Штраф за задержку TLS-соединения: 0,05 за каждые 100 мс, не больше 0,3 — меньше одной
+/// починенной цели, но больше разницы в длине цепочки.
+pub fn latency_penalty(ms: f64) -> f64 {
+    (ms / 100.0 * 0.05).min(0.3)
+}
+
+
+/// Медиана (0 — замеров нет: ни один сайт не открылся).
+fn median(mut v: Vec<u64>) -> u64 {
+    if v.is_empty() {
+        return 0;
+    }
+    v.sort_unstable();
+    v[v.len() / 2]
+}
+/// (балл каждой цели, задержка соединения в мс — медиана по открывшимся сайтам)
 pub type EvalResult = Option<(BTreeMap<String, f64>, u64)>;
 
 /// Всё, что движку нужно от мира, — подменяется в тестах (без сети и winws).
@@ -1037,8 +1057,9 @@ struct RowView<'c>(&'c [f64], &'c [String]);
 impl Serialize for StateView<'_, '_, '_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let e = self.e;
-        let mut st = s.serialize_struct("State", 7)?;
+        let mut st = s.serialize_struct("State", 8)?;
         st.serialize_field("pool", &PoolView(e))?;
+        st.serialize_field("lat", &true)?;
         st.serialize_field("generation", &e.gen)?;
         st.serialize_field("history", &e.history)?;
         st.serialize_field("elapsed", &self.elapsed)?;
@@ -1124,7 +1145,8 @@ pub fn evolve(job: &Job, mut p: Params) -> Res<Summary> {
     };
     e.started = e.now();
     if let Some(st) = state {
-        // продолжаем прошлый запуск
+        // продолжаем прошлый запуск; старое ms (время всей проверки) с задержкой не сравнить — перемерим
+        let old_ms = !st.lat;
         for (k, d) in st.pool.0 {
             let genome: Option<Genome> = d.steps.iter().map(|s| parse_step(s)).collect();
             let Some(genome) = genome else { continue };
@@ -1132,7 +1154,7 @@ pub fn evolve(job: &Job, mut p: Params) -> Res<Summary> {
                 continue;
             }
             let evals = d.evals.iter().map(|m| e.aligned(m)).collect();
-            e.insert(k, Cand { genome, evals, ms: d.ms, invalid: d.invalid, origin: d.origin, born: d.born });
+            e.insert(k, Cand { genome, evals, ms: if old_ms { Vec::new() } else { d.ms }, invalid: d.invalid, origin: d.origin, born: d.born });
         }
         e.gen = st.generation;
         e.history = st.history;
@@ -1352,7 +1374,7 @@ pub fn run_evolve(job: &Job, zdir: &Path, targets: Vec<Target>, hours: f64, resu
                 let proc = proc?; // трижды не запустился — winws2 не принимает эти аргументы
                 let res = scan::check_all(t_ref, p_ref);
                 scan::stop_winws(Some(proc));
-                let ms = res.values().map(|r| r.ms).sum();
+                let ms = median(res.values().filter_map(|r| r.lat).collect());
                 Some((res.into_iter().map(|(k, r)| (k, r.score)).collect(), ms))
             },
             baseline,
@@ -1648,6 +1670,16 @@ mod tests {
 
     /// «Игрушечный DPI»: пробивает фейк с tcp_md5 перед разрезанием посередине домена (midsld);
     /// фейк без обмана ломает открытый сайт.
+    #[test]
+    fn latency_ranks_equal_candidates_but_never_beats_a_fix() {
+        assert_eq!(median(vec![300, 100, 200]), 200);
+        assert_eq!(median(Vec::new()), 0);
+        // +100 мс весят больше лишнего шага цепочки (0,02), но потолок меньше одной починенной цели
+        assert!(latency_penalty(100.0) > 0.02);
+        assert!(latency_penalty(5000.0) < 1.0);
+        assert!(latency_penalty(150.0) < latency_penalty(400.0));
+    }
+
     fn toy_dpi(g: &[Step]) -> EvalResult {
         let fakes: Vec<&Step> = g.iter().filter(|s| s.func == "fake").collect();
         let term = g.last().filter(|s| s.func != "fake");

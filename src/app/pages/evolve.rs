@@ -337,6 +337,14 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summary, jo
         mx += ui.text(mx, my, f, if all_ok { th.green } else { th.text }, &fixed) + ui.px(16.0);
         let broke = if b.broke > 0 { format!("ломает {}", b.broke) } else { "ничего не ломает".into() };
         mx += ui.text(mx, my, f, if b.broke > 0 { th.red } else { th.muted }, &broke) + ui.px(16.0);
+        // задержка соединения: сколько ждёт браузер, пока стратегия «пробивает» TLS
+        if let Some(ms) = b.ms.filter(|m| *m > 0) {
+            let c = if ms >= 400 { th.red } else if ms >= 200 { th.amber } else { th.muted };
+            let lr = Rect::new(mx, my, ui.tw(f, "соединение 0000 мс"), ui.lh(f));
+            mx += ui.text(mx, my, f, c, &format!("соединение {ms} мс")) + ui.px(16.0);
+            ui.tooltip(id2(id("evo-lat"), &b.key), lr, "Сколько в среднем занимает установка защищённого соединения через эту стратегию.
+Чем меньше, тем быстрее открываются сайты и меньше задержка в играх и звонках");
+        }
         let ev = if b.evals > 1 { format!("проверено {} раза", b.evals) } else { "проверено 1 раз".into() };
         ui.text_fit(mx, my, sx0 + steps_w - mx, f, th.faint, &format!("{ev} · {}", b.origin));
         my += ui.lh(f);

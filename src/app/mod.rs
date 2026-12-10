@@ -100,7 +100,8 @@ pub enum Lamp {
 pub struct App {
     pub settings: settings::Settings,
     pub status: Option<api::Status>,
-    pub split: Option<split::Snapshot>,
+    /// Rc: вкладки берут снимок каждый кадр — копировать тысячи правил незачем
+    pub split: Option<std::rc::Rc<split::Snapshot>>,
     pub updates: Option<updater::Updates>,
     /// задача, за которой следим (уведомление по окончании)
     pub job: Option<Job>,
@@ -223,7 +224,7 @@ impl App {
     }
 
     pub fn load_split(&mut self) {
-        self.run("split-load", api::split_get, |app, s| app.split = Some(s));
+        self.run("split-load", api::split_get, |app, s| app.split = Some(std::rc::Rc::new(s)));
     }
 
     pub fn check_updates(&mut self, force: bool) {
@@ -232,7 +233,7 @@ impl App {
 
     /// Ответ изменений сплита: снимок и флаг «нужен перезапуск».
     pub fn apply_split(&mut self, (snap, restart): (split::Snapshot, bool)) {
-        self.split = Some(snap);
+        self.split = Some(std::rc::Rc::new(snap));
         if restart {
             self.restart_needed = true;
         }
@@ -924,7 +925,7 @@ mod perf_tests {
     #[ignore]
     fn split_frame_time() {
         let mut app = App::new();
-        app.split = Some(api::split_get().expect("сплит"));
+        app.split = Some(std::rc::Rc::new(api::split_get().expect("сплит")));
         app.status = Some(api::status());
         let rules = &app.split.as_ref().unwrap().rules;
         let mut kinds = std::collections::BTreeMap::new();
@@ -942,6 +943,7 @@ mod perf_tests {
         for scroll in [0, 200, 400] {
             let mut layout = std::time::Duration::ZERO;
             let mut paint = std::time::Duration::ZERO;
+            let mut paint_nt = std::time::Duration::ZERO;
             let mut ncmd = 0;
             for _ in 0..5 {
                 let inp = Input { wheel: if scroll > 0 { -120 } else { 0 }, mx: 700, my: 500, inside: true, ..Default::default() };
@@ -954,8 +956,12 @@ mod perf_tests {
                 let t = Instant::now();
                 gfx::render_offscreen(&cmds, &fonts, w, h, theme::DARK.bg);
                 paint += t.elapsed();
+                let no_text: Vec<_> = cmds.iter().filter(|c| !matches!(c, gfx::Cmd::Text(..))).cloned().collect();
+                let t = Instant::now();
+                gfx::render_offscreen(&no_text, &fonts, w, h, theme::DARK.bg);
+                paint_nt += t.elapsed();
             }
-            eprintln!("scroll {scroll}: команд {ncmd}, разметка {:?}/кадр, отрисовка {:?}/кадр", layout / 5, paint / 5);
+            eprintln!("scroll {scroll}: команд {ncmd}, разметка {:?}/кадр, отрисовка {:?}/кадр, без текста {:?}", layout / 5, paint / 5, paint_nt / 5);
         }
     }
 }

@@ -491,8 +491,20 @@ impl Band {
             return;
         }
         let radf = rad as f32;
+        // внутри (дальше радиуса и рамки от краёв) покрытие полное: там сплошная заливка строкой,
+        // формулу скругления считаем только у краёв и в углах — карточка во всё окно в разы дешевле
+        let inset = rad.max(bw) + 1;
+        let (ix0, ix1) = ((r.x + inset).max(span.x), (r.r() - inset).min(span.r()));
         for y in span.y..span.b() {
-            for x in span.x..span.r() {
+            let mid = y >= r.y + inset && y < r.b() - inset && ix0 < ix1;
+            let (a, b) = if mid { (ix0, ix1) } else { (span.r(), span.r()) };
+            if mid && fill.a() > 0 {
+                let row = ((y - self.y0) * self.w) as usize;
+                for p in &mut px[row + ix0 as usize..row + ix1 as usize] {
+                    *p = blend(*p, fill.0, fill.a());
+                }
+            }
+            for x in (span.x..a).chain(b..span.r()) {
                 // расстояние от пикселя до скруглённой фигуры (отрицательное — внутри)
                 let fx = x as f32 + 0.5;
                 let fy = y as f32 + 0.5;

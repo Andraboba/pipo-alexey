@@ -756,7 +756,11 @@ pub(crate) fn load_at(d: &Path, zdir: &Path) -> Res<State> {
             let parsed = std::str::from_utf8(&bytes)
                 .ok()
                 .and_then(|t| serde_json::from_str::<State>(t.trim_start_matches('\u{feff}')).ok());
-            if let Some(st) = parsed {
+            if let Some(mut st) = parsed {
+                // прошлые версии импортировали тысячи подсетей отдельными правилами — собрать в набор
+                if bundle_imported_ips(&mut st, zdir)? {
+                    save_state(d, &st)?;
+                }
                 return Ok(st);
             }
             // битый файл не затираем молча: откладываем рядом, правила можно достать руками.
@@ -798,6 +802,32 @@ fn pretty(slug: &str) -> String {
 }
 
 /// Первый запуск: импортируем то, что уже есть в пользовательских списках запрета.
+
+/// Тысячи импортированных IP-правил — это не ручные правила, а развёрнутые страны или игры
+/// прошлой установки: строки-правила бесполезны и тяжелы. Кладём их одним набором со своим
+/// файлом — маршрут тот же «напрямую», а убрать или переключить его можно одной кнопкой.
+/// true — состояние изменилось.
+fn bundle_imported_ips(st: &mut State, zdir: &Path) -> Res<bool> {
+    let is_imp = |r: &Rule| r.kind == "ip" && r.route == "direct" && r.note == "импорт";
+    let n = st.rules.iter().filter(|r| is_imp(r)).count();
+    if n <= IMPORT_AS_RULES_MAX {
+        return Ok(false);
+    }
+    let nets: Vec<String> = st.rules.iter().filter(|r| is_imp(r) && r.enabled).map(|r| r.value.clone()).collect();
+    let mut taken: HashSet<String> = st.profiles.iter().map(|p| p.slug.clone()).collect();
+    taken.extend(ipset_files(zdir).into_iter().map(|(s, _)| s));
+    let mut p = new_profile(format!("Импорт: {} подсетей напрямую", nets.len()), slugify("import-direct", &taken));
+    p.route = "direct".into();
+    p.created_by_app = true;
+    p.note = "из lists/ipset-exclude-user.txt прошлой установки".into();
+    write_profile_networks(zdir, &p, &nets.join("\n"))?;
+    st.profiles.push(p);
+    st.rules.retain(|r| !is_imp(r));
+    Ok(true)
+}
+/// Больше стольких IP при первом запуске — это не ручные правила, а сгенерированный список.
+const IMPORT_AS_RULES_MAX: usize = 50;
+
 fn bootstrap(d: &Path, zdir: &Path) -> Res<State> {
     let l = lists_dir(zdir);
     let mut st = State::default();
@@ -833,16 +863,21 @@ fn bootstrap(d: &Path, zdir: &Path) -> Res<State> {
     let exclude_list = read_list(&l.join("ipset-exclude-user.txt"));
     let exclude_user: HashSet<String> = exclude_list.iter().cloned().collect();
     let mut seen = HashSet::new();
+    let mut ips = Vec::new();
     for line in &exclude_list {
         if line == PLACEHOLDER_IP || !seen.insert(line.clone()) {
             continue;
         }
         if !profile_sets.values().any(|s| s.contains(line)) {
             if let Ok((kind, val)) = normalize(line) {
-                st.rules.push(new_rule(val, &kind, "direct", "импорт"));
+                ips.push((kind, val));
             }
         }
     }
+    for (kind, val) in ips {
+        st.rules.push(new_rule(val, &kind, "direct", "импорт"));
+    }
+    bundle_imported_ips(&mut st, zdir)?;
     let current_all =
         read_list(&if zapret::ipset_mode(zdir) == "loaded" { zapret::ipset_all(zdir) } else { l.join("ipset-all.txt.backup") });
     for p in st.profiles.iter_mut() {
@@ -1822,6 +1857,38 @@ mod tests {
         assert_eq!(snap.rules.iter().map(|r| r.rule.value.as_str()).collect::<Vec<_>>(), ["my-blocked.org"]);
     }
 
+
+
+    #[test]
+    fn old_state_with_thousands_of_imported_ips_is_bundled_on_load() {
+        let f = fx();
+        let mut st = load_at(&f.d, &f.z).unwrap();
+        for i in 0..120 {
+            st.rules.push(new_rule(format!("10.9.{i}.0/24"), "ip", "direct", "импорт"));
+        }
+        st.rules.push(new_rule("1.2.3.4".into(), "ip", "direct", "моё"));
+        save_state(&f.d, &st).unwrap();
+        let st = load_at(&f.d, &f.z).unwrap();
+        assert_eq!(st.rules.iter().filter(|r| r.kind == "ip").map(|r| r.value.as_str()).collect::<Vec<_>>(), ["1.2.3.4"]);
+        assert!(st.profiles.iter().any(|p| p.slug.starts_with("import-direct") && p.route == "direct"));
+        // второй раз ничего не меняется
+        assert_eq!(load_at(&f.d, &f.z).unwrap().profiles.len(), st.profiles.len());
+    }
+    #[test]
+    fn bootstrap_bundles_large_ip_import_into_one_profile() {
+        let f = fx();
+        // список прошлой установки: страна, развёрнутая в тысячи подсетей
+        let nets: Vec<String> = (0..300).map(|i| format!("10.{}.{}.0/24", i / 256, i % 256)).collect();
+        let text = format!("{PLACEHOLDER_IP}\n{}\n", nets.join("\n"));
+        settings::write_text_atomic(&lists_dir(&f.z).join("ipset-exclude-user.txt"), &text).unwrap();
+        let snap = f.snap();
+        assert!(snap.rules.iter().all(|r| r.rule.kind != "ip"), "IP не должны стать отдельными правилами");
+        let imp = snap.profiles.iter().find(|p| p.profile.slug.starts_with("import-direct")).expect("набор импорта");
+        assert_eq!((imp.profile.route.as_str(), imp.total), ("direct", 300));
+        // маршрут не изменился: подсети остаются в исключениях
+        let excl = f.lines("ipset-exclude-user.txt");
+        assert!(excl.contains(&"10.0.5.0/24".to_owned()));
+    }
     #[test]
     fn state_file_format_is_python_compatible() {
         let f = fx();

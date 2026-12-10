@@ -14,10 +14,18 @@ pub fn data_dir() -> PathBuf {
         if let Some(d) = std::env::var_os("PIPO_DATA_DIR").filter(|d| !d.is_empty()) {
             return PathBuf::from(d);
         }
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("data")))
-            .unwrap_or_else(|| PathBuf::from("data"))
+        // папка data рядом с exe — если она уже есть (старые версии, переносная установка).
+        // Иначе постоянное место в профиле: exe можно скачать заново или переложить в другую
+        // папку, и правила сплита не потеряются (а «первый запуск» не импортирует наши же
+        // сгенерированные списки как тысячи правил)
+        let beside = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("data")));
+        if let Some(b) = beside.as_ref().filter(|b| b.join("settings.json").exists() || b.join("split.json").exists()) {
+            return b.clone();
+        }
+        match std::env::var_os("LOCALAPPDATA").filter(|d| !d.is_empty()) {
+            Some(l) => PathBuf::from(l).join("PipoAlexey"),
+            None => beside.unwrap_or_else(|| PathBuf::from("data")),
+        }
     })
     .clone()
 }

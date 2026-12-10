@@ -52,6 +52,9 @@ pub struct CheckRes {
     pub score: f64,
     pub detail: String,
     pub ms: u64,
+    /// время установки TLS-соединения (мс) — задержка, которую добавляет стратегия
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lat: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -336,16 +339,24 @@ fn check_url_with(t: &Target, payload: Option<&Path>, curl: Curl) -> CheckRes {
     let url = t.url.as_deref().unwrap_or("");
     let mut parts: Vec<String> = Vec::new();
     let mut oks = 0.0;
+    let mut lat: Option<u64> = None;
     let t0 = Instant::now();
     let timeout = URL_TIMEOUT.to_string();
     for (label, extra) in [("TLS1.2", ["--tlsv1.2", "--tls-max", "1.2"]), ("TLS1.3", ["--tlsv1.3", "--tls-max", "1.3"])] {
-        let mut args = vec!["-I", "-s", "-S", "-m", &timeout, "--connect-timeout", "2", "-o", "NUL", "-w", "%{http_code}"];
+        let mut args = vec!["-I", "-s", "-S", "-m", &timeout, "--connect-timeout", "2", "-o", "NUL", "-w", "%{http_code} %{time_appconnect}"];
         args.extend_from_slice(&extra);
         args.push(url);
         let (code, out, err) = curl(&args, Duration::from_secs(URL_TIMEOUT + 3));
         if code == 0 {
             oks += 1.0;
-            parts.push(format!("{label} {out}"));
+            let mut w = out.split_whitespace();
+            let http = w.next().unwrap_or("");
+            // лучшее из TLS1.2 и TLS1.3: столько ждёт браузер, прежде чем пойдут данные
+            if let Some(s) = w.next().and_then(|s| s.parse::<f64>().ok()).filter(|s| *s > 0.0) {
+                let m = (s * 1000.0).round() as u64;
+                lat = Some(lat.map_or(m, |x| x.min(m)));
+            }
+            parts.push(format!("{label} {http}"));
         } else if is_cert_error(&err) {
             parts.push(format!("{label} подмена сертификата"));
         } else if code == 35 && is_unsupported(&err) {
@@ -365,7 +376,7 @@ fn check_url_with(t: &Target, payload: Option<&Path>, curl: Curl) -> CheckRes {
             }
         }
     }
-    CheckRes { score, detail: parts.join("; "), ms: ms_since(t0) }
+    CheckRes { score, detail: parts.join("; "), ms: ms_since(t0), lat }
 }
 
 /// "%{http_code} %{size_upload} %{size_download} %{time_total}" → (код, отправлено, получено, секунды).
@@ -407,7 +418,7 @@ fn check_dpi_with(t: &Target, payload: &Path, curl: Curl) -> CheckRes {
     let t0 = Instant::now();
     let host = t.host.as_deref().unwrap_or("");
     let (_, answered, detail) = freeze_probe(&format!("https://{host}"), payload, curl);
-    CheckRes { score: if answered { 1.0 } else { 0.0 }, detail, ms: ms_since(t0) }
+    CheckRes { score: if answered { 1.0 } else { 0.0 }, detail, ms: ms_since(t0), lat: None }
 }
 
 fn tcp_open(host: &str, port: u16, timeout: Duration) -> bool {
@@ -436,7 +447,7 @@ fn check_ip(t: &Target) -> CheckRes {
         }
         None => parts.push("ping нет".into()),
     }
-    CheckRes { score, detail: parts.join("; "), ms: ms_since(t0) }
+    CheckRes { score, detail: parts.join("; "), ms: ms_since(t0), lat: None }
 }
 
 /// Случайные 64 КБ во временном файле. Удаляет вызывающий.
@@ -773,7 +784,7 @@ mod tests {
     use std::cell::RefCell;
 
     fn cr(score: f64, ms: u64) -> CheckRes {
-        CheckRes { score, detail: String::new(), ms }
+        CheckRes { score, detail: String::new(), ms, lat: None }
     }
 
     /// Подменённый curl: ответы по очереди, вызовы считаются.
@@ -882,6 +893,17 @@ mod tests {
         assert_eq!((r.score, r.detail.as_str()), (1.0, "HTTP 200, 4 КБ"));
     }
 
+
+    #[test]
+    fn url_check_measures_tls_handshake_latency() {
+        // лучшее из TLS1.2 и TLS1.3, в миллисекундах; без замера (старый curl) — None
+        let c = FakeCurl::new(&[(0, "200 0.183", ""), (0, "200 0.121", "")]);
+        let r = check_url_with(&url_target(), None, &|a, d| c.call(a, d));
+        assert_eq!((r.score, r.lat), (1.0, Some(121)));
+        assert!(r.detail.contains("TLS1.2 200"), "{}", r.detail);
+        let c = FakeCurl::new(&[(0, "200", ""), (28, "", "timeout")]);
+        assert_eq!(check_url_with(&url_target(), None, &|a, d| c.call(a, d)).lat, None);
+    }
     #[test]
     fn url_freeze_after_handshake_is_failure() {
         let frozen = format!("000 65536 0 {}.01", DPI_TIMEOUT);
@@ -891,7 +913,7 @@ mod tests {
         assert!(r.detail.contains("заморозка"), "{}", r.detail);
         assert!(r.detail.starts_with("TLS1.2 404; TLS1.3 404"));
         let calls = c.calls.borrow();
-        assert_eq!(calls[0], ["-I", "-s", "-S", "-m", "4", "--connect-timeout", "2", "-o", "NUL", "-w", "%{http_code}", "--tlsv1.2", "--tls-max", "1.2", "https://x"]);
+        assert_eq!(calls[0], ["-I", "-s", "-S", "-m", "4", "--connect-timeout", "2", "-o", "NUL", "-w", "%{http_code} %{time_appconnect}", "--tlsv1.2", "--tls-max", "1.2", "https://x"]);
 
         let c = FakeCurl::new(&[(0, "404", ""), (0, "404", ""), (0, "405 65536 120 0.3", "")]);
         assert_eq!(check_url_with(&url_target(), Some(Path::new("p")), &|a, d| c.call(a, d)).score, 1.0);

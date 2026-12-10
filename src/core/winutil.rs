@@ -323,9 +323,39 @@ pub fn launch_unelevated(exe: &Path) -> Res<()> {
     Ok(())
 }
 
-/// Открыть ссылку (https:, tg:) от имени пользователя через explorer.exe.
+/// Открыть ссылку (https:, tg:) программой по умолчанию.
+///
+/// Голую ссылку explorer.exe не берёт: «=» и «,» в ней он читает как свои ключи и открывает папку
+/// (tg://proxy?server=…&secret=… так и уходил в Проводник). Под админом нужен именно explorer —
+/// иначе Telegram запустится с правами администратора, — поэтому ему отдаём ярлык .url со ссылкой.
 pub fn open_url(url: &str) {
-    let _ = Command::new("explorer.exe").arg(url).creation_flags(CREATE_NO_WINDOW).spawn();
+    if !is_admin() {
+        shell_open(url);
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("pipo-link-{}.url", std::process::id()));
+    let body = format!("[InternetShortcut]
+URL={url}
+");
+    if std::fs::write(&path, body).is_err() {
+        shell_open(url);
+        return;
+    }
+    let _ = Command::new("explorer.exe").arg(&path).creation_flags(CREATE_NO_WINDOW).spawn();
+    // explorer читает ярлык не сразу — удаляем потом, в фоне
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        let _ = std::fs::remove_file(&path);
+    });
+}
+
+fn shell_open(url: &str) {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let (verb, target) = (wide(std::ffi::OsStr::new("open")), wide(std::ffi::OsStr::new(url)));
+    unsafe {
+        ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+    }
 }
 
 /// Открыть папку в Проводнике.

@@ -146,14 +146,17 @@ pub fn target_picker(ui: &mut Ui, x: i32, y: i32, w: i32, all: &[Target], picked
             let cx = x + ui.px(24.0) + (i as i32 % 2) * colw;
             let on = picked.contains(&t.id);
             let kind = match t.kind.as_str() {
-                "url" => "сайт",
+                "url" => "", // сайт — обычный случай, подписываем только остальные
                 "ip" => "IP",
                 "dpi" => "16–20 КБ",
                 k => k,
             };
-            let name = ui.fonts.ellipsize(ui.font(14.0, false), &t.name, colw - ui.px(80.0));
+            let room = if kind.is_empty() { colw - ui.px(40.0) } else { colw - ui.px(80.0) };
+            let name = ui.fonts.ellipsize(ui.font(14.0, false), &t.name, room);
             let (r, c) = ui.checkbox(id2(id("tgt"), &t.id), cx, y, on, &name, !running);
-            ui.text(r.r() + ui.px(6.0), r.y + ui.px(2.0), fk, th.faint, kind);
+            if !kind.is_empty() {
+                ui.text(r.r() + ui.px(6.0), r.y + ui.px(2.0), fk, th.faint, kind);
+            }
             ui.tooltip(id2(id("tgt-tip"), &t.id), r, t.url.as_deref().or(t.host.as_deref()).unwrap_or(""));
             if c {
                 toggles.push((vec![t.id.clone()], !on));
@@ -197,8 +200,8 @@ fn strategies(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, running: bool)
     let ch = ui.px(28.0);
     let mut flip = None;
     for s in &info.strategies {
-        let short = s.trim_start_matches("general").trim_start_matches(' ').trim_start_matches('(').trim_end_matches(')');
-        let short = if short.is_empty() { "general" } else { short };
+        let short = chip_label(s);
+        let short = short.as_str();
         let cur = info.current.as_deref() == Some(s.as_str());
         let cw = ui.tw(f, short) + ui.px(20.0) + if cur { ui.tw(fs, "служба") + ui.px(8.0) } else { 0 };
         let (cx, cy) = row.place(ui, cw, ch);
@@ -208,7 +211,7 @@ fn strategies(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, running: bool)
             flip = Some(s.clone());
         }
         let hot = !running && ui.hover(r);
-        let (bg, fg, line) = if on { (th.raised, th.text, th.amber.with_alpha(0.5)) } else { (Color(0), th.muted, if hot { th.line2 } else { th.line }) };
+        let (bg, fg, line) = if on { (th.raised, th.text, th.line2) } else { (Color(0), th.muted, if hot { th.line2 } else { th.line }) };
         ui.rrect(r, 14.0, bg, Some(line));
         let under = ui.under;
         ui.under = bg.over(th.panel);
@@ -700,4 +703,27 @@ fn apply(app: &mut App, strategy: String) {
             load(app);
         });
     });
+}
+
+/// «general (ALT14) [kinlay0]» → «ALT14 [kinlay0]», «general» остаётся как есть.
+fn chip_label(s: &str) -> String {
+    let rest = s.strip_prefix("general").unwrap_or(s).trim();
+    if rest.is_empty() {
+        return s.to_string();
+    }
+    match rest.strip_prefix('(').and_then(|r| r.find(')').map(|i| (r, i))) {
+        Some((r, i)) => format!("{}{}", &r[..i], &r[i + 1..]).trim().to_string(),
+        None => rest.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod chip_tests {
+    #[test]
+    fn chip_label_drops_general_and_its_brackets() {
+        assert_eq!(super::chip_label("general"), "general");
+        assert_eq!(super::chip_label("general (ALT14)"), "ALT14");
+        assert_eq!(super::chip_label("general (ALT14) [kinlay0]"), "ALT14 [kinlay0]");
+        assert_eq!(super::chip_label("general (FAKE TLS AUTO ALT2)"), "FAKE TLS AUTO ALT2");
+    }
 }

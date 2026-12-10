@@ -29,9 +29,14 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let y = intro(ui, x, y, w, "Настройки", "") + ui.px(12.0);
     let y = card(app, ui, x, y, w, paths) + gap;
     let y = card(app, ui, x, y, w, look) + gap;
-    card(app, ui, x, y, w, |_, ui, x, y, w| {
-        let y = title(ui, x, y, "О программе", "");
-        kv(ui, x, y, w, &[("Версия", format!("Пипо Алексей {}", api::VERSION))])
+    card(app, ui, x, y, w, |app, ui, x, y, w| {
+        let y = title(ui, x, y, "О программе", "") + ui.px(8.0);
+        let y = kv(ui, x, y, w, &[("Версия", format!("Пипо Алексей {}", api::VERSION))]) + ui.px(16.0);
+        if ui.button(id("s-tour"), x, y, "Пройти гайд ещё раз", Btn::Normal, true, false).1 {
+            app.tour = Some(0);
+            app.go(crate::app::Tab::Panel);
+        }
+        y + ui.btn_h(false)
     })
 }
 
@@ -44,6 +49,7 @@ fn field(ui: &mut Ui, key: &str, x: i32, y: i32, w: i32, text: &mut String, plac
 fn paths(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let busy = app.is_busy("settings");
     let st = &mut app.pages.settings;
+    let y = title(ui, x, y, "Папки", "") + ui.px(12.0);
     let mut y = label(ui, x, y, "Папка запрета (Flowseal)");
     y = field(ui, "s-zdir", x, y, w, &mut st.zdir, r"C:\Zapret");
     y = hint(ui, x, y, w, "Основной набор: service.bat, bin\\winws2.exe и lists\\. Списки, игровой фильтр и сплит отсюда работают для всех стратегий");
@@ -65,6 +71,7 @@ fn paths(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
 }
 
 fn look(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
+    let y = title(ui, x, y, "Внешний вид", "") + ui.px(12.0);
     let mut y = label(ui, x, y, "Тема");
     let pref = app.settings.ui_theme.clone();
     let (r, v) = ui.seg(id("s-theme"), x, y, &[("system", "Как в Windows"), ("dark", "Тёмная"), ("light", "Светлая")], &pref, true);
@@ -85,11 +92,6 @@ fn look(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         app.settings.ui_scale = v.clone();
         app.save_ui(move |s| s.ui_scale = v);
     }
-    y = hint(ui, x, r.b(), w, "Если текст кажется мелким или крупным на вашем мониторе. Системный масштаб Windows уже учтён");
-    y = label(ui, x, y, "Гайд");
-    if ui.button(id("s-tour"), x, y, "Пройти гайд ещё раз", Btn::Normal, true, false).1 {
-        app.tour = Some(0);
-        app.go(crate::app::Tab::Panel);
-    }
-    y + ui.btn_h(false)
+    // hint добавляет отступ под следующий блок — у последнего он лишний
+    hint(ui, x, r.b(), w, "Если текст кажется мелким или крупным на вашем мониторе. Системный масштаб Windows уже учтён") - ui.px(12.0)
 }

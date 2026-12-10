@@ -1139,7 +1139,9 @@ mod tests {
     fn last_report_roundtrip_and_python_format() {
         let dir = std::env::temp_dir().join(format!("pipo-dns-{}-{}", std::process::id(), super::super::now()));
         let p = dir.join("dns-last.json");
-        let r = run(Fake::default());
+        let mut r = run(Fake::default());
+        // текущее время с долями секунды serde_json читает обратно не всегда до последнего бита
+        r.checked_at = 1765000000.5;
         save_to(&p, &r).unwrap();
         assert_eq!(load_from(&p), Some(r));
         // файл прежней версии: у строк system/encrypted нет egress/hijacked

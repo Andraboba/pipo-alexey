@@ -120,16 +120,20 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     ui.text(x, y, fh, th.text, "Обновления");
     let checking = app.is_busy("updates");
     let l = if checking { "Проверяю…" } else { "Проверить сейчас" };
-    if ui.button(id("upd-check"), x + w - ui.btn_w(l, false), y, l, Btn::Normal, !checking, false).1 {
+    let bw = ui.btn_w(l, false);
+    if ui.button(id("upd-check"), x + w - bw, y, l, Btn::Normal, !checking, false).1 {
         app.check_updates(true);
     }
-    let mut y = y + ui.btn_h(false).max(ui.lh(fh)) + ui.px(8.0);
+    // подпись держится у заголовка, а не у карточек; кнопка справа её не перекрывает
+    let btn_b = y + ui.btn_h(false) + ui.px(16.0);
+    let mut y = y + ui.lh(fh);
     if let Some(u) = &app.updates {
         if u.checked_at > 0.0 {
             let (_, _, _, h, mi) = crate::core::local_from_unix(u.checked_at);
-            y = hint(ui, x, y, w, &format!("Проверено в {h:02}:{mi:02}. Проверка только сравнивает номера версий — ничего не скачивается"));
+            y = hint(ui, x, y, w - bw - ui.px(16.0), &format!("Проверено в {h:02}:{mi:02}. Проверка только сравнивает номера версий — ничего не скачивается"));
         }
     }
+    let mut y = y.max(btn_b);
     let u = app.updates.clone();
     let busy = app.job_running() || app.is_busy("update");
     let cards: [(&str, String, Option<Check>, bool, bool, String, UpdateTarget); 3] = [
@@ -182,10 +186,20 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
             y += ui.lh(fb) + ui.px(10.0);
             let f = ui.font(13.0, false);
             y += ui.para(x, y, w, f, th.muted, &message(d.as_ref(), tg, pack)) + ui.px(12.0);
-            if ui.button(id(t), x, y, &action, if newer { Btn::Solid } else { Btn::Normal }, !busy, false).1 {
-                run(app, target);
+            // последняя версия уже стоит — кнопка не обещает обновления, а тихо предлагает переустановить
+            let current = d.as_ref().is_some_and(|d| d.installed && !d.newer && d.local.is_some()) && !action.starts_with("Перейти");
+            if current {
+                let (r, go) = ui.button(id(t), x, y, "Переустановить", Btn::Link, !busy, false);
+                if go {
+                    run(app, target);
+                }
+                r.b()
+            } else {
+                if ui.button(id(t), x, y, &action, if newer { Btn::Solid } else { Btn::Normal }, !busy, false).1 {
+                    run(app, target);
+                }
+                y + ui.btn_h(false)
             }
-            y + ui.btn_h(false)
         });
         row_b = row_b.max(b);
     }

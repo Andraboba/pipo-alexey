@@ -235,7 +235,9 @@ pub struct Row {
 
 impl Row {
     pub fn new(ui: &Ui, x: i32, y: i32, w: i32) -> Self {
-        Row { x0: x, x, y, w, h: ui.btn_h(false) }
+        let _ = ui;
+        // высоту задают сами элементы: заранее взятая высота кнопки раздувала первую строку
+        Row { x0: x, x, y, w, h: 0 }
     }
     /// Место под элемент шириной iw (перенос, если не влезает).
     pub fn place(&mut self, ui: &Ui, iw: i32, ih: i32) -> (i32, i32) {

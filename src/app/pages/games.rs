@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::app::App;
-use crate::core::api;
+use crate::core::{api, presets};
 use crate::core::split::{self, ProfilePatch, ProfileView};
 use crate::ui::gfx::{Icon, Rect};
 use crate::ui::ui::{id, id2, Btn, Ui};
@@ -214,7 +214,23 @@ fn profile(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) 
     let busy = app.is_busy("split") || app.job_running();
     let fh = ui.font(16.0, true);
     let ib = ui.px(28.0);
-    ui.text_fit(x, y, w - ib - ui.px(8.0), fh, th.text, &pr.name);
+    // пресет обновился с новой версией — профиль можно привести к нему одной кнопкой
+    let drift = pr.preset.as_deref().and_then(|id| presets::drift(id, &pr.domains, &pr.asns));
+    let mut name_w = w - ib - ui.px(8.0);
+    if let Some(d) = &drift {
+        let l = "Обновить";
+        let bw = ui.btn_w(l, true);
+        let bx = x + w - ib - ui.px(8.0) - bw;
+        let (br, go) = ui.button(id2(id("prof-sync"), &pr.id), bx, y + (ib - ui.btn_h(true)) / 2 - ui.px(2.0), l, Btn::Normal, !busy, true);
+        ui.tooltip(id2(id("prof-sync-tip"), &pr.id), br, &format!("Список игры обновился: {}.
+Ваши правки доменов и ASN в этом профиле заменятся актуальным списком", d.summary));
+        if go {
+            let msg = format!("{}: {}", pr.name, d.summary);
+            patch(app, pr.id.clone(), ProfilePatch { domains: Some(d.domains.clone()), asns: Some(d.asns.clone()), ..Default::default() }, Some(msg));
+        }
+        name_w = bx - x - ui.px(8.0);
+    }
+    ui.text_fit(x, y, name_w, fh, th.text, &pr.name);
     let dr = Rect::new(x + w - ib, y - ui.px(2.0), ib, ib);
     let dk = id2(id("prof-del"), &pr.id);
     let hot = ui.hover(dr);

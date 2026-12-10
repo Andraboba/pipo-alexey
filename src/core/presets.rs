@@ -225,10 +225,59 @@ pub fn get(id: &str) -> Option<&'static Preset> {
     PRESETS.iter().find(|p| p.id == id)
 }
 
+/// Чем профиль игры разошёлся с текущим пресетом (пресет обновился с выходом новой версии).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Drift {
+    /// домены и ASN, какими их задаёт пресет сейчас
+    pub domains: Vec<String>,
+    pub asns: Vec<u32>,
+    /// «добавит 2 домена, уберёт 1 ASN» — для подсказки на кнопке
+    pub summary: String,
+}
+
+/// None — профиль совпадает с пресетом (или пресета больше нет).
+pub fn drift(preset_id: &str, domains: &[String], asns: &[u32]) -> Option<Drift> {
+    let p = get(preset_id)?;
+    let want_d: Vec<String> = p.domains.iter().map(|d| d.to_string()).collect();
+    let want_a: Vec<u32> = p.asns.iter().map(|a| a.asn).collect();
+    let add_d = want_d.iter().filter(|d| !domains.contains(d)).count();
+    let del_d = domains.iter().filter(|d| !want_d.contains(d)).count();
+    let add_a = want_a.iter().filter(|a| !asns.contains(a)).count();
+    let del_a = asns.iter().filter(|a| !want_a.contains(a)).count();
+    let dom = |n: usize| match (n % 10, n % 100) {
+        (1, x) if x != 11 => "домен",
+        (2..=4, x) if !(12..=14).contains(&x) => "домена",
+        _ => "доменов",
+    };
+    let mut parts = Vec::new();
+    for (n, verb, what) in [(add_d, "добавит", dom(add_d)), (del_d, "уберёт", dom(del_d)), (add_a, "добавит", "ASN"), (del_a, "уберёт", "ASN")] {
+        if n > 0 {
+            parts.push(format!("{verb} {n} {what}"));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(Drift { domains: want_d, asns: want_a, summary: parts.join(", ") })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn drift_lists_what_the_preset_update_changes() {
+        let p = get("iracing").unwrap();
+        let asns: Vec<u32> = p.asns.iter().map(|a| a.asn).collect();
+        let current: Vec<String> = p.domains.iter().map(|d| d.to_string()).collect();
+        assert_eq!(drift("iracing", &current, &asns), None);
+        // профиль из прошлой версии: без Trading Paints, с лишним ASN
+        let d = drift("iracing", &["iracing.com".into()], &[397127, 398123, 16509]).unwrap();
+        assert_eq!(d.summary, "добавит 2 домена, уберёт 1 ASN");
+        assert_eq!((d.domains, d.asns), (current, asns));
+        assert_eq!(drift("nope", &[], &[]), None);
+    }
     #[test]
     fn catalog_is_consistent() {
         assert_eq!(PRESETS.len(), 19);

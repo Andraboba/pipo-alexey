@@ -273,7 +273,8 @@ fn rules(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, busy: bool) -> i32 
         let fade = if rule.enabled { 1.0 } else { 0.5 };
         // справа: сегменты и значки
         let ib = ui.px(28.0);
-        let icons = if rule.kind == "domain" { 3 } else { 2 };
+        // пауза и корзина у всех, плюс «проверить» у домена и «обновить» у страны
+        let icons = if matches!(rule.kind.as_str(), "domain" | "geo") { 3 } else { 2 };
         let tools_w = icons * (ib + ui.px(4.0));
         let segw = {
             let f = ui.font(12.0, false);

@@ -146,3 +146,40 @@ impl Default for Rng {
         Self::new()
     }
 }
+
+/// Эмодзи (и склеивающие их знаки): в интерфейсе их не показываем вовсе.
+/// Региональные буквы флагов сюда не входят — их `plain_text` превращает в код страны.
+pub fn is_emoji(ch: char) -> bool {
+    matches!(ch as u32,
+        0x1F000..=0x1F1E5 | 0x1F200..=0x1FAFF // пиктограммы, смайлы, транспорт, символы
+        | 0x2600..=0x27BF                      // погода, знаки, дингбаты
+        | 0x2B00..=0x2BFF                      // звёзды, круги
+        | 0xFE00..=0xFE0F | 0x200D | 0x20E3    // селекторы вида, склейка, «кнопка»
+        | 0xE0000..=0xE007F)                   // теги флагов регионов
+}
+
+/// Текст из чужих данных без эмодзи: флаг 🇬🇪 → «GE», прочие эмодзи убираются, лишние пробелы схлопываются.
+pub fn plain_text(s: &str) -> String {
+    let mapped: String = s
+        .chars()
+        .filter(|c| !is_emoji(*c))
+        .map(|c| match c as u32 {
+            r @ 0x1F1E6..=0x1F1FF => char::from(b'A' + (r - 0x1F1E6) as u8),
+            _ => c,
+        })
+        .collect();
+    mapped.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::*;
+
+    #[test]
+    fn plain_text_drops_emoji_and_spells_flags() {
+        assert_eq!(plain_text("Fastly \u{1F1EC}\u{1F1EA}"), "Fastly GE");
+        assert_eq!(plain_text("Self check \u{1F9E0}"), "Self check");
+        assert_eq!(plain_text("\u{2705} Готово \u{1F44D}\u{1F3FB}"), "Готово");
+        assert_eq!(plain_text("A → B"), "A → B"); // стрелки — не эмодзи
+    }
+}

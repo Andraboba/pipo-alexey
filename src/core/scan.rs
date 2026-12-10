@@ -295,7 +295,7 @@ fn parse_dpi_suite(text: &str) -> Res<Vec<Target>> {
             _ => return Err(Error("в наборе 16–20 КБ нет поля id".into())),
         };
         let field = |k: &str| e.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let name = format!("{} {}", field("provider"), field("country")).trim().to_string();
+        let name = super::plain_text(&format!("{} {}", field("provider"), field("country")));
         let name = if name.is_empty() { host.to_string() } else { name };
         let mut t = target(&format!("dpi-{id}"), &name, "dpi", "Заморозка 16–20 КБ");
         t.host = Some(host.to_string());

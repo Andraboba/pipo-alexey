@@ -190,7 +190,7 @@ fn family(coll: &IDWriteFontCollection, names: &[&str]) -> Option<IDWriteFontFam
     None
 }
 
-/// Флаг-эмодзи (пара «региональных букв» 🇬🇪) в шрифтах Windows не нарисовать — показываем буквы: GE.
+/// Флаг (пара «региональных букв») в шрифтах Windows не нарисовать — показываем буквы: GE.
 fn display_char(ch: char) -> char {
     match ch as u32 {
         c @ 0x1F1E6..=0x1F1FF => char::from(b'A' + (c - 0x1F1E6) as u8),
@@ -264,8 +264,8 @@ impl Fonts {
                 let _ = face.face.GetDesignGlyphMetrics(&g, 1, &mut gm, false);
                 let mut m = DWRITE_FONT_METRICS::default();
                 face.face.GetMetrics(&mut m);
-                if g == 0 && !ch.is_control() {
-                    // знака нет в шрифте (эмодзи) — не рисуем ромбик-заглушку
+                if crate::core::is_emoji(ch) || (g == 0 && !ch.is_control()) {
+                    // эмодзи не показываем; знака нет в шрифте — тоже пусто, а не ромбик-заглушка
                     g = index(' ');
                     return (g, 0.0);
                 }
@@ -652,13 +652,14 @@ mod dw_tests {
     use super::*;
 
     #[test]
-    fn flags_become_letters_and_missing_emoji_take_no_space() {
+    fn flags_become_letters_and_emoji_take_no_space() {
         assert_eq!(display_char('\u{1F1EC}'), 'G');
         assert_eq!(display_char('\u{1F1EA}'), 'E');
         let f = Fonts::new();
         let font = Font { family: Family::Sans, px: 14, weight: 400 };
         assert_eq!(f.width(font, "Fastly \u{1F1EC}\u{1F1EA}"), f.width(font, "Fastly GE"));
         assert_eq!(f.width(font, "Self check \u{1F9E0}"), f.width(font, "Self check "));
+        assert_eq!(f.width(font, "\u{2705}ok\u{2B50}"), f.width(font, "ok"));
     }
 
     #[test]

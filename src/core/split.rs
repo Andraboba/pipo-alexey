@@ -949,6 +949,42 @@ pub fn set_base(lines: &[String]) -> Res<()> {
     set_base_at(&d(), lines)
 }
 
+/// Что изменило обновление списка: «+12 подсетей, −3 подсети» или «без изменений».
+pub fn changes(old: &[String], new: &[String]) -> String {
+    let (o, n): (HashSet<&str>, HashSet<&str>) = (old.iter().map(String::as_str).collect(), new.iter().map(String::as_str).collect());
+    let (add, del) = (n.difference(&o).count(), o.difference(&n).count());
+    if add == 0 && del == 0 {
+        return "без изменений".into();
+    }
+    let word = |n: usize| match (n % 10, n % 100) {
+        (1, x) if x != 11 => "подсеть",
+        (2..=4, x) if !(12..=14).contains(&x) => "подсети",
+        _ => "подсетей",
+    };
+    let mut parts = Vec::new();
+    if add > 0 {
+        parts.push(format!("+{add} {}", word(add)));
+    }
+    if del > 0 {
+        parts.push(format!("−{del} {}", word(del)));
+    }
+    parts.join(", ")
+}
+
+/// Перекачать диапазоны одной страны и пересобрать списки. → что изменилось.
+pub fn refresh_geo(zdir: &Path, cc: &str) -> Res<String> {
+    refresh_geo_at(&d(), zdir, cc, &geo_fetch)
+}
+
+pub(crate) fn refresh_geo_at(d: &Path, zdir: &Path, cc: &str, fetch: Fetch) -> Res<String> {
+    let cc = normalize_country(cc)?;
+    let old = geo_networks_at(d, &cc);
+    let new = fetch_geo_with(d, &cc, fetch)?;
+    let _g = locked();
+    apply_at(d, zdir, None, None, true)?;
+    Ok(changes(&old, &new))
+}
+
 // ---------- GeoIP ----------
 
 /// Диапазоны стран из данных региональных регистраторов (RIR), обновляются ежедневно.
@@ -1421,9 +1457,10 @@ pub(crate) fn refresh_profile_asns_at(
     let mut total = 0;
     for p in &targets {
         for &asn in &p.asns {
+            let old = asn_networks_at(d, asn);
             let nets = fetch_asn_with(d, asn, fetch)?;
             total += nets.len();
-            log(&format!("{}: AS{asn} — {} префиксов", p.name, nets.len()));
+            log(&format!("{}: AS{asn} — {} префиксов, {}", p.name, nets.len(), changes(&old, &nets)));
         }
     }
     let _g = lock.then(locked);
@@ -1969,6 +2006,20 @@ mod tests {
         assert_eq!(rule.size, Some(3));
     }
 
+
+    #[test]
+    fn geo_refresh_reports_added_and_removed_ranges() {
+        let f = fx();
+        let v1 = |url: &str| -> Res<String> { Ok(if url.contains("ipv4") { "77.0.0.0/8\n78.0.0.0/8\n" } else { "" }.to_owned()) };
+        fetch_geo_with(&f.d, "XX", &v1).unwrap();
+        add_rule_at(&f.d, &f.z, "XX", "direct", "", Some("geo"), &no_net, false).unwrap();
+        let v2 = |url: &str| -> Res<String> { Ok(if url.contains("ipv4") { "77.0.0.0/8\n79.0.0.0/8\n80.0.0.0/8\n" } else { "" }.to_owned()) };
+        assert_eq!(refresh_geo_at(&f.d, &f.z, "xx", &v2).unwrap(), "+2 подсети, −1 подсеть");
+        let excl = f.lines("ipset-exclude-user.txt");
+        assert!(excl.contains(&"80.0.0.0/8".to_owned()) && !excl.contains(&"78.0.0.0/8".to_owned()));
+        assert_eq!(refresh_geo_at(&f.d, &f.z, "XX", &v2).unwrap(), "без изменений");
+        assert_eq!(changes(&s(&[]), &s(&["1.0.0.0/8", "2.0.0.0/8", "3.0.0.0/8", "4.0.0.0/8", "5.0.0.0/8"])), "+5 подсетей");
+    }
     #[test]
     fn geo_fetch_errors() {
         let f = fx();
@@ -2005,7 +2056,7 @@ mod tests {
         let log = std::cell::RefCell::new(Vec::new());
         let n = refresh_profile_asns_at(&f.d, &f.z, None, &|t| log.borrow_mut().push(t.to_owned()), &fetch, false).unwrap();
         assert_eq!(n, 2); // у iRacing два ASN
-        assert_eq!(log.borrow()[0], "iRacing: AS397127 — 1 префиксов");
+        assert_eq!(log.borrow()[0], "iRacing: AS397127 — 1 префиксов, +1 подсеть");
         assert!(f.lines("ipset-all.txt").contains(&"45.0.0.0/22".to_owned())); // iRacing через запрет
     }
 

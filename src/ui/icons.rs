@@ -22,6 +22,7 @@ pub enum Icon {
     Pause,
     Play,
     Trash,
+    Refresh,
     /// галочка флажка
     Tick,
     ChevronDown,
@@ -66,6 +67,7 @@ fn def(i: Icon) -> Def {
         Icon::Pause => line(&["M2.5 8a5.5 5.5 0 1 0 11 0a5.5 5.5 0 1 0 -11 0", "M6.5 6v4M9.5 6v4"]),
         Icon::Play => line(&["M2.5 8a5.5 5.5 0 1 0 11 0a5.5 5.5 0 1 0 -11 0", "m7 5.8 3 2.2-3 2.2z"]),
         Icon::Trash => line(&["M3.5 4.5h9M6.5 4.5V3h3v1.5M5 4.5l.5 8.5h5l.5-8.5"]),
+        Icon::Refresh => line(&["M13 8a5 5 0 1 1 -1.46 -3.54", "M11.8 1.9v2.7H9.1"]),
         Icon::Tick => Def { vb: LINE, paint: Paint::Stroke(2.0), paths: &["M3.5 8.3 6.6 11.3 12.5 4.8"] },
         Icon::ChevronDown => line(&["M4 6l4 4 4-4"]),
         Icon::ChevronRight => line(&["M6 4l4 4-4 4"]),
@@ -418,7 +420,7 @@ mod tests {
         for i in [
             Icon::Panel, Icon::Scan, Icon::Telegram, Icon::Services, Icon::Games, Icon::Split, Icon::Diag, Icon::Evolve,
             Icon::Updates, Icon::Settings, Icon::NavCollapse, Icon::NavExpand, Icon::Check, Icon::Pause, Icon::Play,
-            Icon::Trash, Icon::Tick, Icon::ChevronDown, Icon::ChevronRight, Icon::Logo,
+            Icon::Trash, Icon::Refresh, Icon::Tick, Icon::ChevronDown, Icon::ChevronRight, Icon::Logo,
         ] {
             let m = render(i, 20);
             let ink = m.iter().map(|&v| v as u32).sum::<u32>();

@@ -610,10 +610,12 @@ pub fn update_ipset(job: &Job, zdir: &Path) -> Res<usize> {
     if nets.len() < 100 {
         crate::bail!("список подозрительно короткий ({} строк) — не применяю", nets.len());
     }
+    let old = split::read_list(&split::base_file());
     split::set_base(&nets)?;
     job.say(format!(
-        "Базовый IPSet: {} подсетей{}",
+        "Базовый IPSet: {} подсетей, {}{}",
         nets.len(),
+        split::changes(&old, &nets),
         if bad.is_empty() { String::new() } else { format!(", пропущено строк: {}", bad.len()) }
     ));
     let st = split::load(zdir)?;
@@ -621,17 +623,22 @@ pub fn update_ipset(job: &Job, zdir: &Path) -> Res<usize> {
     geo.sort();
     geo.dedup();
     for cc in geo {
+        let old = split::geo_networks(cc);
         match split::fetch_geo(cc) {
-            Ok(n) => job.say(format!("GeoIP {cc}: {} подсетей", n.len())),
+            Ok(n) => job.say(format!("GeoIP {cc}: {} подсетей, {}", n.len(), split::changes(&old, &n))),
             Err(e) => job.warn(e.0),
         }
     }
     for p in &st.profiles {
         for asn in &p.asns {
+            let old = split::asn_networks(*asn);
             match split::fetch_asn(*asn) {
-                Ok(n) => job.say(format!("{}: AS{asn} — {} префиксов", p.name, n.len())),
+                Ok(n) => job.say(format!("{}: AS{asn} — {} префиксов, {}", p.name, n.len(), split::changes(&old, &n))),
                 Err(e) => job.warn(e.0),
             }
+        }
+        if let Some(d) = p.preset.as_deref().and_then(|id| super::presets::drift(id, &p.domains, &p.asns)) {
+            job.warn(format!("{}: в каталоге новый список игры ({}) — нажмите «Обновить» в её карточке во вкладке «Игры»", p.name, d.summary));
         }
     }
     let written = split::apply(zdir, None, None, true)?;

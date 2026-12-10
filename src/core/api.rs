@@ -133,6 +133,13 @@ pub fn rule_patch(rule_id: &str, patch: split::RulePatch) -> Res<(split::Snapsho
     split_resp()
 }
 
+/// Перекачать диапазоны страны правила GeoIP. → (снимок, что изменилось).
+pub fn geo_refresh(cc: &str) -> Res<((split::Snapshot, bool), String)> {
+    change()?;
+    let what = split::refresh_geo(&zdir(), cc)?;
+    Ok((split_resp()?, what))
+}
+
 pub fn rule_delete(rule_id: &str) -> Res<(split::Snapshot, bool)> {
     change()?;
     split::delete_rule(&zdir(), rule_id)?;

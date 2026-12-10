@@ -304,6 +304,9 @@ fn rules(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, busy: bool) -> i32 
         if rule.kind == "domain" && icon(ui, "check", Icon::Check, "Проверить доступ", false) {
             action = Some((rule.value.clone(), 3, None));
         }
+        if rule.kind == "geo" && icon(ui, "geo-refresh", Icon::Refresh, "Обновить диапазоны страны", false) {
+            action = Some((rule.value.clone(), 4, None));
+        }
         if icon(ui, "toggle", if rule.enabled { Icon::Pause } else { Icon::Play }, if rule.enabled { "Выключить" } else { "Включить" }, false) {
             action = Some((rule.id.clone(), 1, Some((!rule.enabled).to_string())));
         }
@@ -354,6 +357,14 @@ fn rules(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, busy: bool) -> i32 
                 app.run("split", move || api::rule_delete(&rid), move |app, r| {
                     app.apply_split(r);
                     app.toast(format!("Удалено: {value}"));
+                });
+            }
+            4 => {
+                let cc = rid;
+                let label = cc.clone();
+                app.run("split", move || api::geo_refresh(&cc), move |app, (r, what)| {
+                    app.apply_split(r);
+                    app.toast(format!("GeoIP {label}: {what}"));
                 });
             }
             _ => check(app, rid),

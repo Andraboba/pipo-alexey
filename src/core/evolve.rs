@@ -638,6 +638,9 @@ pub struct State {
     /// ms в пуле — задержка TLS-соединения (раньше там было время всей проверки)
     #[serde(default)]
     pub lat: bool,
+    /// как мерили задержку (LAT_VERSION); 0 — старый файл
+    #[serde(default)]
+    pub lat_v: u32,
     #[serde(default, deserialize_with = "lenient")]
     pub targets: Option<Vec<Target>>,
 }
@@ -655,23 +658,31 @@ struct StateHead {
 
 // ---------- движок ----------
 
-/// Результат прогона: id цели → балл и суммарное время. None — winws2 не запустился.
-/// Штраф за задержку TLS-соединения: 0,05 за каждые 100 мс, не больше 0,3 — меньше одной
-/// починенной цели, но больше разницы в длине цепочки.
+/// До стольких мс задержка — обычная разница между стратегиями, дальше её уже видно в жизни.
+pub const LAT_OK_MS: f64 = 500.0;
+
+/// Штраф за задержку TLS-соединения. До LAT_OK_MS — 0,05 за каждые 100 мс: больше разницы в длине
+/// цепочки, но меньше одной починенной цели. Сверх — по 1 за секунду, без потолка: рукопожатие в
+/// несколько секунд роняет звонок в Discord, и такая стратегия хуже той, что чинит на сайт меньше.
 pub fn latency_penalty(ms: f64) -> f64 {
-    (ms / 100.0 * 0.05).min(0.3)
+    ms.min(LAT_OK_MS) / 100.0 * 0.05 + (ms - LAT_OK_MS).max(0.0) / 1000.0
 }
 
-
-/// Медиана (0 — замеров нет: ни один сайт не открылся).
-fn median(mut v: Vec<u64>) -> u64 {
-    if v.is_empty() {
-        return 0;
-    }
-    v.sort_unstable();
-    v[v.len() / 2]
+/// Второй по медленности сайт (один сайт — он сам; 0 — ни один не открылся). Не медиана:
+/// медленный Discord среди быстрых сайтов — это и есть выпадение из звонка. Но и не самый
+/// медленный: сервер и без запрета иногда отвечает секунду (vk.com), а стратегия, что тянет
+/// рукопожатие, тянет его на многих сайтах — у Discord одних целей четыре.
+fn slow_ms(v: impl IntoIterator<Item = u64>) -> u64 {
+    let mut v: Vec<u64> = v.into_iter().collect();
+    v.sort_unstable_by(|a, b| b.cmp(a));
+    v.get(1).or(v.first()).copied().unwrap_or(0)
 }
-/// (балл каждой цели, задержка соединения в мс — медиана по открывшимся сайтам)
+
+/// Версия замера ms в пуле: 1 — задержка curl, медиана по сайтам; 2 — худшее из curl и
+/// браузерного ClientHello, второй по медленности сайт. Замеры другой версии не сравнить — перемеряем.
+pub const LAT_VERSION: u32 = 2;
+
+/// (балл каждой цели, задержка соединения в мс — slow_ms по открывшимся сайтам)
 pub type EvalResult = Option<(BTreeMap<String, f64>, u64)>;
 
 /// Всё, что движку нужно от мира, — подменяется в тестах (без сети и winws).
@@ -969,9 +980,13 @@ impl Engine<'_, '_> {
             let elite: Vec<String> = r.iter().take(ELITE).cloned().collect();
             let parents: Vec<String> = r.iter().take(POP).cloned().collect();
 
-            // лучших, пока они мало проверены, — перепроверить: сеть шумит
+            // лучших, пока они мало проверены, — перепроверить: сеть шумит. Без замера задержки
+            // (продолжение старого поиска) — тоже: без замера нет и штрафа, медленный обошёл бы быстрых
             for k in &elite {
-                let few = self.index.get(k).is_some_and(|&i| self.pool[i].1.evals.len() < RETESTS);
+                let few = self.index.get(k).is_some_and(|&i| {
+                    let c = &self.pool[i].1;
+                    c.evals.len() < RETESTS || c.ms.is_empty()
+                });
                 if few && !self.out_of_time() {
                     self.run_one(k);
                 }
@@ -1057,9 +1072,10 @@ struct RowView<'c>(&'c [f64], &'c [String]);
 impl Serialize for StateView<'_, '_, '_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let e = self.e;
-        let mut st = s.serialize_struct("State", 8)?;
+        let mut st = s.serialize_struct("State", 9)?;
         st.serialize_field("pool", &PoolView(e))?;
         st.serialize_field("lat", &true)?;
+        st.serialize_field("lat_v", &LAT_VERSION)?;
         st.serialize_field("generation", &e.gen)?;
         st.serialize_field("history", &e.history)?;
         st.serialize_field("elapsed", &self.elapsed)?;
@@ -1145,8 +1161,8 @@ pub fn evolve(job: &Job, mut p: Params) -> Res<Summary> {
     };
     e.started = e.now();
     if let Some(st) = state {
-        // продолжаем прошлый запуск; старое ms (время всей проверки) с задержкой не сравнить — перемерим
-        let old_ms = !st.lat;
+        // продолжаем прошлый запуск; ms, измеренные по-старому, с новыми не сравнить — перемерим
+        let old_ms = !st.lat || st.lat_v < LAT_VERSION;
         for (k, d) in st.pool.0 {
             let genome: Option<Genome> = d.steps.iter().map(|s| parse_step(s)).collect();
             let Some(genome) = genome else { continue };
@@ -1374,7 +1390,7 @@ pub fn run_evolve(job: &Job, zdir: &Path, targets: Vec<Target>, hours: f64, resu
                 let proc = proc?; // трижды не запустился — winws2 не принимает эти аргументы
                 let res = scan::check_all(t_ref, p_ref);
                 scan::stop_winws(Some(proc));
-                let ms = median(res.values().filter_map(|r| r.lat).collect());
+                let ms = slow_ms(res.values().filter_map(|r| r.lat));
                 Some((res.into_iter().map(|(k, r)| (k, r.score)).collect(), ms))
             },
             baseline,
@@ -1515,19 +1531,6 @@ pub fn clear_imports() {
     let _ = std::fs::remove_file(imports_file_in(&settings::data_dir()));
 }
 
-/// hostname из URL как urlsplit(url).hostname: без схемы — None; в нижнем регистре, без порта.
-fn url_hostname(url: &str) -> Option<String> {
-    let (_, rest) = url.split_once("://")?;
-    let netloc = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
-    let hostport = netloc.rsplit_once('@').map(|(_, h)| h).unwrap_or(netloc);
-    let host = if let Some(r) = hostport.strip_prefix('[') {
-        &r[..r.find(']').unwrap_or(r.len())]
-    } else {
-        hostport.split(':').next().unwrap_or("")
-    };
-    (!host.is_empty()).then(|| host.to_lowercase())
-}
-
 /// Домены «своих целей»: стратегия из списков их не знает — при применении они идут в сплит через запрет.
 pub fn custom_domains(targets: &[Target]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -1535,7 +1538,7 @@ pub fn custom_domains(targets: &[Target]) -> Vec<String> {
         if t.group != "Свои" {
             continue;
         }
-        if let Some(h) = t.url.as_deref().and_then(url_hostname) {
+        if let Some(h) = t.url.as_deref().and_then(scan::url_hostname) {
             if !out.contains(&h) {
                 out.push(h);
             }
@@ -1671,13 +1674,33 @@ mod tests {
     /// «Игрушечный DPI»: пробивает фейк с tcp_md5 перед разрезанием посередине домена (midsld);
     /// фейк без обмана ломает открытый сайт.
     #[test]
-    fn latency_ranks_equal_candidates_but_never_beats_a_fix() {
-        assert_eq!(median(vec![300, 100, 200]), 200);
-        assert_eq!(median(Vec::new()), 0);
-        // +100 мс весят больше лишнего шага цепочки (0,02), но потолок меньше одной починенной цели
+    fn latency_ranks_equal_candidates_and_seconds_cost_more_than_a_fix() {
+        assert_eq!(slow_ms([300, 100, 1200, 200]), 300); // один выброс не в счёт
+        assert_eq!(slow_ms([6000, 100, 6200, 200]), 6000);
+        assert_eq!(slow_ms([700]), 700);
+        assert_eq!(slow_ms([]), 0);
+        // +100 мс весят больше лишнего шага цепочки (0,02); до секунды — меньше одной починенной цели
         assert!(latency_penalty(100.0) > 0.02);
-        assert!(latency_penalty(5000.0) < 1.0);
         assert!(latency_penalty(150.0) < latency_penalty(400.0));
+        assert!(latency_penalty(1000.0) < 1.0);
+        // рукопожатие в 6 с (выпадение из звонка) хуже, чем не починить несколько сайтов
+        assert!(latency_penalty(1500.0) > 1.0);
+        assert!(latency_penalty(6000.0) > 5.0);
+    }
+
+    #[test]
+    fn slow_handshake_loses_to_fixing_one_site_less() {
+        // как в жизни: быстрая чинит 1 из 2, медленная (6 с) чинит обе
+        let mut g = Grader::new(vec![0.0, 0.0, 1.0]);
+        let mut fast = Cand::new(vec![ps("multisplit:pos=2")], "", 0);
+        fast.evals.push(vec![1.0, 0.0, 1.0]);
+        fast.ms.push(120);
+        let mut slow = Cand::new(vec![ps("multisplit:pos=1")], "", 0);
+        slow.evals.push(vec![1.0, 1.0, 1.0]);
+        slow.ms.push(6000);
+        g.see(&fast);
+        g.see(&slow);
+        assert!(g.score(&fast).fitness > g.score(&slow).fitness);
     }
 
     fn toy_dpi(g: &[Step]) -> EvalResult {

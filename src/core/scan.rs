@@ -335,7 +335,139 @@ fn is_unsupported(err: &str) -> bool {
     contains_ci(err, &["not supported", "unsupported", "unknown option", "unrecognized option"])
 }
 
-fn check_url_with(t: &Target, payload: Option<&Path>, curl: Curl) -> CheckRes {
+/// Замер рукопожатия браузерным ClientHello: host → мс до ответа сервера или причина неудачи.
+type Hello<'a> = &'a dyn Fn(&str) -> Result<u64, String>;
+
+/// Столько ждём ответа на браузерный ClientHello; не дождались — в задержку идёт это время.
+pub const HELLO_TIMEOUT_MS: u64 = 3000;
+/// Размер, как у ClientHello Chrome и Discord с постквантовым обменом ключей (X25519MLKEM768):
+/// больше одного TCP-сегмента. У curl.exe из Windows ClientHello в несколько раз меньше, и
+/// стратегия, быстрая для curl, на настоящем браузере может тянуть рукопожатие секундами.
+pub const HELLO_SIZE: usize = 1850;
+
+/// hostname из URL как urlsplit(url).hostname: без схемы — None; в нижнем регистре, без порта.
+pub fn url_hostname(url: &str) -> Option<String> {
+    let (_, rest) = url.split_once("://")?;
+    let netloc = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let hostport = netloc.rsplit_once('@').map(|(_, h)| h).unwrap_or(netloc);
+    let host = if let Some(r) = hostport.strip_prefix('[') {
+        &r[..r.find(']').unwrap_or(r.len())]
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
+    (!host.is_empty()).then(|| host.to_lowercase())
+}
+
+/// Порт из https-URL (по умолчанию 443).
+fn url_port(url: &str) -> Option<u16> {
+    let (_, rest) = url.split_once("://")?;
+    let netloc = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let hostport = netloc.rsplit_once('@').map(|(_, h)| h).unwrap_or(netloc);
+    let tail = match hostport.strip_prefix('[') {
+        Some(r) => &r[r.find(']')? + 1..],
+        None => hostport.find(':').map_or("", |i| &hostport[i..]),
+    };
+    match tail.strip_prefix(':') {
+        Some(p) => p.parse().ok(),
+        None => Some(443),
+    }
+}
+
+fn ext(out: &mut Vec<u8>, kind: u16, body: &[u8]) {
+    out.extend(kind.to_be_bytes());
+    out.extend((body.len() as u16).to_be_bytes());
+    out.extend(body);
+}
+
+/// ClientHello, похожий на браузерный: те же шифры и расширения, что у Chrome, и размер HELLO_SIZE
+/// (добит расширением padding). rnd — random, session id и ключ x25519.
+pub fn browser_hello(host: &str, rnd: &[u8; 96]) -> Vec<u8> {
+    let mut exts = Vec::new();
+    if host.parse::<IpAddr>().is_err() {
+        let h = host.as_bytes();
+        let mut sni = Vec::with_capacity(h.len() + 5);
+        sni.extend(((h.len() + 3) as u16).to_be_bytes());
+        sni.push(0);
+        sni.extend((h.len() as u16).to_be_bytes());
+        sni.extend(h);
+        ext(&mut exts, 0x0000, &sni);
+    }
+    ext(&mut exts, 0x0017, &[]); // extended_master_secret
+    ext(&mut exts, 0xff01, &[0]); // renegotiation_info
+    ext(&mut exts, 0x000a, &[0, 6, 0, 0x1d, 0, 0x17, 0, 0x18]); // x25519, P-256, P-384
+    ext(&mut exts, 0x000b, &[1, 0]);
+    ext(&mut exts, 0x0023, &[]); // session_ticket
+    ext(&mut exts, 0x0010, b"\x00\x0c\x02h2\x08http/1.1");
+    ext(&mut exts, 0x0005, &[1, 0, 0, 0, 0]); // status_request
+    ext(&mut exts, 0x000d, &[0, 16, 4, 3, 8, 4, 4, 1, 5, 3, 8, 5, 5, 1, 8, 6, 6, 1]);
+    ext(&mut exts, 0x0012, &[]); // signed_certificate_timestamp
+    let mut ks = vec![0, 36, 0, 0x1d, 0, 32];
+    ks.extend(&rnd[64..96]);
+    ext(&mut exts, 0x0033, &ks); // key_share x25519
+    ext(&mut exts, 0x002d, &[1, 1]); // psk_key_exchange_modes
+    ext(&mut exts, 0x002b, &[4, 3, 4, 3, 3]); // TLS 1.3, 1.2
+    ext(&mut exts, 0x001b, &[2, 0, 2]); // compress_certificate: brotli
+
+    let mut body = vec![3, 3];
+    body.extend(&rnd[..32]);
+    body.push(32);
+    body.extend(&rnd[32..64]);
+    let suites: [u16; 15] = [
+        0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
+    ];
+    body.extend(((suites.len() * 2) as u16).to_be_bytes());
+    for s in suites {
+        body.extend(s.to_be_bytes());
+    }
+    body.extend([1, 0]); // без сжатия
+    // запись (5) + заголовок сообщения (4) + тело + длина расширений (2) + расширения + заголовок padding (4)
+    let pad = HELLO_SIZE.saturating_sub(5 + 4 + body.len() + 2 + exts.len() + 4);
+    ext(&mut exts, 0x0015, &vec![0; pad]);
+    body.extend((exts.len() as u16).to_be_bytes());
+    body.extend(exts);
+
+    let mut rec = vec![0x16, 3, 1];
+    rec.extend(((body.len() + 4) as u16).to_be_bytes());
+    rec.push(1); // ClientHello
+    rec.extend(&(body.len() as u32).to_be_bytes()[1..]);
+    rec.extend(body);
+    rec
+}
+
+/// Браузерный ClientHello на host:443 одним write (система режет его на сегменты, как у браузера);
+/// время от начала подключения до первой записи ответа сервера. DNS не в счёт: его скорость от
+/// стратегии не зависит, а при подсчёте по худшему сайту давала бы шум.
+fn hello_probe(host: &str) -> Result<u64, String> {
+    use std::io::{Read, Write};
+    let addr = (host, 443).to_socket_addrs().ok().and_then(|mut a| a.next()).ok_or("DNS: адрес не найден")?;
+    let t0 = Instant::now();
+    let limit = Duration::from_millis(HELLO_TIMEOUT_MS);
+    let mut s = TcpStream::connect_timeout(&addr, limit).map_err(|e| format!("TCP {}", super::net::err_name(&e)))?;
+    let _ = s.set_nodelay(true);
+    let _ = s.set_write_timeout(Some(limit));
+    let mut rnd = [0u8; 96];
+    if getrandom::fill(&mut rnd).is_err() {
+        let mut rng = super::Rng::new();
+        for chunk in rnd.chunks_mut(8) {
+            chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
+        }
+    }
+    s.write_all(&browser_hello(host, &rnd)).map_err(|e| format!("отправка: {}", super::net::err_name(&e)))?;
+    let left = limit.saturating_sub(t0.elapsed()).max(Duration::from_millis(1));
+    let _ = s.set_read_timeout(Some(left));
+    let mut head = [0u8; 5];
+    match s.read_exact(&mut head) {
+        Ok(()) if head[0] == 0x16 => Ok(ms_since(t0)),
+        Ok(()) if head[0] == 0x15 => Err("сервер отказал (TLS alert)".into()),
+        Ok(()) => Err("непонятный ответ".into()),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+            Err(format!("нет ответа за {:.0} с", HELLO_TIMEOUT_MS as f64 / 1000.0))
+        }
+        Err(e) => Err(format!("обрыв: {}", super::net::err_name(&e))),
+    }
+}
+
+fn check_url_with(t: &Target, payload: Option<&Path>, curl: Curl, hello: Hello) -> CheckRes {
     let url = t.url.as_deref().unwrap_or("");
     let mut parts: Vec<String> = Vec::new();
     let mut oks = 0.0;
@@ -367,6 +499,18 @@ fn check_url_with(t: &Target, payload: Option<&Path>, curl: Curl) -> CheckRes {
         }
     }
     let mut score = oks / 2.0;
+    // curl открыл — проверим, как то же рукопожатие идёт у браузера: его ClientHello вдвое длиннее,
+    // и стратегия может тянуть его секундами. Задержка цели — худшее из двух
+    let host = url_hostname(url).filter(|_| url_port(url) == Some(443));
+    if let (true, Some(host)) = (score > 0.0, host) {
+        match hello(&host) {
+            Ok(ms) => lat = Some(lat.map_or(ms, |x| x.max(ms))),
+            Err(why) => {
+                lat = Some(HELLO_TIMEOUT_MS);
+                parts.push(format!("браузерное рукопожатие: {why}"));
+            }
+        }
+    }
     if let Some(p) = payload {
         if score > 0.0 {
             let (frozen, _, detail) = freeze_probe(url, p, curl);
@@ -470,7 +614,7 @@ pub fn make_payload() -> Res<PathBuf> {
 
 fn check_one(t: &Target, payload: &Path) -> CheckRes {
     match t.kind.as_str() {
-        "url" => check_url_with(t, Some(payload), &real_curl),
+        "url" => check_url_with(t, Some(payload), &real_curl, &hello_probe),
         "dpi" => check_dpi_with(t, payload, &real_curl),
         _ => check_ip(t),
     }
@@ -808,6 +952,11 @@ mod tests {
         }
     }
 
+    /// Браузерное рукопожатие в тестах: мгновенно.
+    fn fast_hello(_: &str) -> Result<u64, String> {
+        Ok(1)
+    }
+
     fn url_target() -> Target {
         let mut t = target("x", "x", "url", "g");
         t.url = Some("https://x".into());
@@ -896,19 +1045,89 @@ mod tests {
 
     #[test]
     fn url_check_measures_tls_handshake_latency() {
-        // лучшее из TLS1.2 и TLS1.3, в миллисекундах; без замера (старый curl) — None
+        // лучшее из TLS1.2 и TLS1.3, в миллисекундах; старый curl времени не даёт — остаётся браузерный замер
         let c = FakeCurl::new(&[(0, "200 0.183", ""), (0, "200 0.121", "")]);
-        let r = check_url_with(&url_target(), None, &|a, d| c.call(a, d));
+        let r = check_url_with(&url_target(), None, &|a, d| c.call(a, d), &fast_hello);
         assert_eq!((r.score, r.lat), (1.0, Some(121)));
         assert!(r.detail.contains("TLS1.2 200"), "{}", r.detail);
         let c = FakeCurl::new(&[(0, "200", ""), (28, "", "timeout")]);
-        assert_eq!(check_url_with(&url_target(), None, &|a, d| c.call(a, d)).lat, None);
+        assert_eq!(check_url_with(&url_target(), None, &|a, d| c.call(a, d), &fast_hello).lat, Some(1));
     }
+    #[test]
+    fn url_check_takes_the_slower_of_curl_and_browser_handshake() {
+        let c = FakeCurl::new(&[(0, "200 0.183", ""), (0, "200 0.121", "")]);
+        let r = check_url_with(&url_target(), None, &|a, d| c.call(a, d), &|h| {
+            assert_eq!(h, "x");
+            Ok(6200)
+        });
+        assert_eq!((r.score, r.lat), (1.0, Some(6200)));
+        // браузерное рукопожатие не прошло — задержка как таймаут, причина в подробностях
+        let c = FakeCurl::new(&[(0, "200 0.183", ""), (0, "200 0.121", "")]);
+        let r = check_url_with(&url_target(), None, &|a, d| c.call(a, d), &|_| Err("нет ответа за 3 с".into()));
+        assert_eq!(r.lat, Some(HELLO_TIMEOUT_MS));
+        assert!(r.detail.ends_with("браузерное рукопожатие: нет ответа за 3 с"), "{}", r.detail);
+        // сайт не открылся у curl — браузерный не тратим
+        let c = FakeCurl::repeat((28, "", "timeout"));
+        let r = check_url_with(&url_target(), None, &|a, d| c.call(a, d), &|_| panic!("лишний замер"));
+        assert_eq!(r.lat, None);
+    }
+
+    #[test]
+    fn browser_hello_is_well_formed_and_spans_two_segments() {
+        let h = browser_hello("discord.com", &[7; 96]);
+        assert_eq!(h.len(), HELLO_SIZE);
+        assert!(h.len() > 1460); // больше одного сегмента при MTU 1500
+        assert_eq!(&h[..3], &[0x16, 3, 1]);
+        assert_eq!(u16::from_be_bytes([h[3], h[4]]) as usize, h.len() - 5);
+        assert_eq!(h[5], 1);
+        assert_eq!(u32::from_be_bytes([0, h[6], h[7], h[8]]) as usize, h.len() - 9);
+        // расширения сходятся по длинам до последнего байта, SNI на месте
+        let mut i = 9 + 2 + 32 + 1 + 32;
+        let ns = u16::from_be_bytes([h[i], h[i + 1]]) as usize;
+        i += 2 + ns + 2;
+        let total = u16::from_be_bytes([h[i], h[i + 1]]) as usize;
+        i += 2;
+        assert_eq!(i + total, h.len());
+        let mut kinds = Vec::new();
+        while i < h.len() {
+            kinds.push(u16::from_be_bytes([h[i], h[i + 1]]));
+            i += 4 + u16::from_be_bytes([h[i + 2], h[i + 3]]) as usize;
+        }
+        assert_eq!(i, h.len());
+        assert_eq!((kinds[0], *kinds.last().unwrap()), (0x0000, 0x0015));
+        assert!(h.windows(11).any(|w| w == b"discord.com"));
+        // по IP — без SNI
+        assert!(!kinds_of(&browser_hello("1.2.3.4", &[0; 96])).contains(&0));
+        assert_eq!(url_port("https://x.org:8443/a"), Some(8443));
+        assert_eq!(url_port("https://[::1]/"), Some(443));
+        assert_eq!(url_hostname("https://X.org:8443/a").as_deref(), Some("x.org"));
+    }
+
+    /// Настоящая сеть: сервера принимают браузерный ClientHello. cargo test -- --ignored live_browser_hello --nocapture
+    #[test]
+    #[ignore]
+    fn live_browser_hello() {
+        for h in ["ya.ru", "vk.com", "www.google.com", "cloudflare.com", "github.com", "discord.com", "www.youtube.com"] {
+            println!("{h}: {:?}", hello_probe(h));
+        }
+    }
+
+    fn kinds_of(h: &[u8]) -> Vec<u16> {
+        let mut i = 9 + 2 + 32 + 1 + 32;
+        i += 2 + u16::from_be_bytes([h[i], h[i + 1]]) as usize + 2 + 2;
+        let mut out = Vec::new();
+        while i + 4 <= h.len() {
+            out.push(u16::from_be_bytes([h[i], h[i + 1]]));
+            i += 4 + u16::from_be_bytes([h[i + 2], h[i + 3]]) as usize;
+        }
+        out
+    }
+
     #[test]
     fn url_freeze_after_handshake_is_failure() {
         let frozen = format!("000 65536 0 {}.01", DPI_TIMEOUT);
         let c = FakeCurl::new(&[(0, "404", ""), (0, "404", ""), (28, &frozen, "")]);
-        let r = check_url_with(&url_target(), Some(Path::new("p")), &|a, d| c.call(a, d));
+        let r = check_url_with(&url_target(), Some(Path::new("p")), &|a, d| c.call(a, d), &fast_hello);
         assert_eq!(r.score, 0.0);
         assert!(r.detail.contains("заморозка"), "{}", r.detail);
         assert!(r.detail.starts_with("TLS1.2 404; TLS1.3 404"));
@@ -916,27 +1135,27 @@ mod tests {
         assert_eq!(calls[0], ["-I", "-s", "-S", "-m", "4", "--connect-timeout", "2", "-o", "NUL", "-w", "%{http_code} %{time_appconnect}", "--tlsv1.2", "--tls-max", "1.2", "https://x"]);
 
         let c = FakeCurl::new(&[(0, "404", ""), (0, "404", ""), (0, "405 65536 120 0.3", "")]);
-        assert_eq!(check_url_with(&url_target(), Some(Path::new("p")), &|a, d| c.call(a, d)).score, 1.0);
+        assert_eq!(check_url_with(&url_target(), Some(Path::new("p")), &|a, d| c.call(a, d), &fast_hello).score, 1.0);
         // сброс соединения на большом POST — не заморозка: сайт не наказываем
         let c = FakeCurl::new(&[(0, "404", ""), (0, "404", ""), (56, "000 16384 0 0.2", "")]);
-        assert_eq!(check_url_with(&url_target(), Some(Path::new("p")), &|a, d| c.call(a, d)).score, 1.0);
+        assert_eq!(check_url_with(&url_target(), Some(Path::new("p")), &|a, d| c.call(a, d), &fast_hello).score, 1.0);
     }
 
     #[test]
     fn url_freeze_probe_skipped_when_site_failed() {
         let c = FakeCurl::repeat((28, "", "timeout"));
-        assert_eq!(check_url_with(&url_target(), Some(Path::new("p")), &|a, d| c.call(a, d)).score, 0.0);
+        assert_eq!(check_url_with(&url_target(), Some(Path::new("p")), &|a, d| c.call(a, d), &fast_hello).score, 0.0);
         assert_eq!(c.calls.borrow().len(), 2); // только два HEAD, POST не тратим
     }
 
     #[test]
     fn url_cert_substitution_and_unsupported() {
         let c = FakeCurl::repeat((60, "", "SSL certificate problem: self-signed"));
-        let r = check_url_with(&url_target(), None, &|a, d| c.call(a, d));
+        let r = check_url_with(&url_target(), None, &|a, d| c.call(a, d), &fast_hello);
         assert_eq!(r.score, 0.0);
         assert!(r.detail.contains("подмена"));
         let c = FakeCurl::new(&[(0, "200", ""), (35, "", "curl: (35) TLS 1.3 NOT SUPPORTED")]);
-        let r = check_url_with(&url_target(), None, &|a, d| c.call(a, d));
+        let r = check_url_with(&url_target(), None, &|a, d| c.call(a, d), &fast_hello);
         assert_eq!(r.score, 0.75);
         assert_eq!(r.detail, "TLS1.2 200; TLS1.3 не поддерживается");
     }

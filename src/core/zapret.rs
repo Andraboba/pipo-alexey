@@ -581,6 +581,9 @@ pub fn repair_blob_names(zdir: &Path) -> Res<bool> {
         return Ok(false);
     }
     change_config(Some(&fixed), None)?;
+    if service_config().is_none_or(|(_, now)| now != fixed) {
+        bail!("Windows не сохранила новую команду службы");
+    }
     Ok(state().as_deref() == Some("running"))
 }
 
@@ -968,11 +971,6 @@ pub fn stop_all(stop_driver: bool) -> Res<()> {
         std::thread::sleep(Duration::from_millis(500));
     }
     Ok(())
-}
-
-pub fn restart_service() -> Res<()> {
-    stop_all(false)?;
-    start_service()
 }
 
 pub fn remove_service() -> Res<()> {

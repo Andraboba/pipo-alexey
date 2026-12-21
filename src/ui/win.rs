@@ -162,11 +162,13 @@ pub fn run() {
         app::spawn(|| {
             api::recover_after_crash();
             wake_job();
-            if api::repair_blob_names() {
-                app::post(Box::new(|app: &mut App| {
+            match api::repair_blob_names() {
+                Ok(false) => {}
+                Ok(true) => app::post(Box::new(|app: &mut App| {
                     app.restart_needed = true;
                     app.toast("Исправлен обход для игр и голоса Discord. Перезапустите запрет");
-                }));
+                })),
+                Err(e) => app::post(Box::new(move |app: &mut App| app.toast_err(e.0))),
             }
         });
 

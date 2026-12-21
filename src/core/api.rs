@@ -72,12 +72,27 @@ pub enum ZAction {
     Remove,
 }
 
+/// Запустить службу, сперва исправив имена фейков в её команде. Не вышло исправить — запрет всё равно
+/// запускаем, но говорим об этом: иначе игры молча остаются без обхода.
+fn start_repaired() -> Res<()> {
+    let fix = zapret::repair_blob_names(&zdir());
+    zapret::start_service()?;
+    fix.map(|_| ()).map_err(no_game_bypass)
+}
+
+fn no_game_bypass(e: super::Error) -> super::Error {
+    super::Error(format!("Игры и голос Discord идут без обхода: {e}. Установите стратегию заново"))
+}
+
 pub fn zapret_action(a: ZAction) -> Res<zapret::Status> {
     change()?;
     match a {
-        ZAction::Start => zapret::start_service()?,
+        ZAction::Start => start_repaired()?,
         ZAction::Stop => zapret::stop_all(false)?,
-        ZAction::Restart => zapret::restart_service()?,
+        ZAction::Restart => {
+            zapret::stop_all(false)?;
+            start_repaired()?
+        }
         ZAction::Remove => zapret::remove_service()?,
     }
     Ok(zapret::status(&zdir()))
@@ -486,8 +501,11 @@ pub fn settings_save(zapret_dir: &str, zapret2_dir: &str, tg_exe: &str) -> Res<s
 
 /// Служба и «PIPO EVO N», сохранённые в 0.6.1 и раньше, просили фейки игр и Discord под именами, которых нет
 /// в blobs.lua. true — служба исправлена и работает: до перезапуска она всё ещё без этих фейков.
-pub fn repair_blob_names() -> bool {
-    winutil::is_admin() && change().is_ok() && zapret::repair_blob_names(&zdir()).unwrap_or(false)
+pub fn repair_blob_names() -> Res<bool> {
+    if change().is_err() {
+        return Ok(false); // нет прав или идёт задача: исправим при запуске службы
+    }
+    zapret::repair_blob_names(&zdir()).map_err(no_game_bypass)
 }
 
 /// Прошлый запуск закрыли посреди подбора/обновления — вернуть службу и IPSet; настройки от схемы

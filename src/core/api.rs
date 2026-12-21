@@ -484,6 +484,12 @@ pub fn settings_save(zapret_dir: &str, zapret2_dir: &str, tg_exe: &str) -> Res<s
 
 // ---------- запуск ----------
 
+/// Служба и «PIPO EVO N», сохранённые в 0.6.1 и раньше, просили фейки игр и Discord под именами, которых нет
+/// в blobs.lua. true — служба исправлена и работает: до перезапуска она всё ещё без этих фейков.
+pub fn repair_blob_names() -> bool {
+    winutil::is_admin() && change().is_ok() && zapret::repair_blob_names(&zdir()).unwrap_or(false)
+}
+
 /// Прошлый запуск закрыли посреди подбора/обновления — вернуть службу и IPSet; настройки от схемы
 /// с двумя движками — перенести. Обычной задачей: пока она идёт, другие задачи не стартуют.
 pub fn recover_after_crash() {

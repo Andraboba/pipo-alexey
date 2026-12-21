@@ -519,6 +519,88 @@ fn substitute_vars(cmd: &str, lookup: impl Fn(&str) -> Res<String>) -> Res<Strin
     Ok(out)
 }
 
+// ---------- имена фейков ----------
+
+/// Строка `name = "file"` из blobs.lua (как ^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"([^"]+)").
+pub(crate) fn blob_entry(line: &str) -> Option<(&str, &str)> {
+    let s = line.trim_start();
+    let end = s.find(|c: char| !is_name_char(c)).unwrap_or(s.len());
+    let name = &s[..end];
+    if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let rest = s[end..].trim_start().strip_prefix('=')?.trim_start().strip_prefix('"')?;
+    let file = &rest[..rest.find('"')?];
+    (!file.is_empty()).then_some((name, file))
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Имена фейков из lua/blobs.lua набора.
+fn kit_blobs(pack: &Path) -> Vec<String> {
+    let text = read_text(&pack.join("lua").join("blobs.lua")).unwrap_or_default();
+    text.lines().filter_map(blob_entry).map(|(n, _)| n.to_owned()).collect()
+}
+
+/// Lua различает регистр: `blob=active_game` при имени ACTIVE_GAME в blobs.lua — ошибка на каждом
+/// пакете, и фейк молча не уходит. Приводим имена к тем, что есть в наборе; остальное не трогаем.
+fn fix_blob_names(text: &str, names: &[String]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((at, key)) = [":blob=", ":seqovl_pattern="].iter().filter_map(|k| rest.find(k).map(|i| (i, k.len()))).min() {
+        let (head, tail) = rest.split_at(at + key);
+        out.push_str(head);
+        let end = tail.find(|c| !is_name_char(c)).unwrap_or(tail.len());
+        let name = &tail[..end];
+        // точное имя или фейк, заданный в самой стратегии (--blob=имя:0x…), — как есть
+        let known = names.iter().any(|n| n == name) || text.contains(&format!("--blob={name}:"));
+        let same = names.iter().find(|n| !known && n.eq_ignore_ascii_case(name));
+        out.push_str(same.map_or(name, |n| n.as_str()));
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// То же для текста .bat набора.
+pub(crate) fn fix_bat_blobs(pack: &Path, text: &str) -> String {
+    fix_blob_names(text, &kit_blobs(pack))
+}
+
+/// Починить то, что сохранили прошлые версии: наши «PIPO EVO N» и команду установленной службы.
+/// true — служба исправлена и работает, нужен перезапуск.
+pub fn repair_blob_names(zdir: &Path) -> Res<bool> {
+    if let Some(k) = kinlay0_dir(zdir) {
+        repair_evo_bats(&k)?;
+    }
+    let (Some(strategy), Some((_, cmd))) = (installed_strategy(), service_config()) else { return Ok(false) };
+    let fixed = fix_bat_blobs(&strategy_pack(zdir, &strategy), &cmd);
+    if fixed == cmd {
+        return Ok(false);
+    }
+    change_config(Some(&fixed), None)?;
+    Ok(state().as_deref() == Some("running"))
+}
+
+fn repair_evo_bats(kdir: &Path) -> Res<()> {
+    let names = kit_blobs(kdir);
+    let Ok(rd) = std::fs::read_dir(kdir) else { return Ok(()) };
+    for path in rd.flatten().map(|e| e.path()) {
+        let ours = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("general (PIPO EVO ") && n.ends_with(").bat"));
+        if !ours {
+            continue; // чужие .bat не правим: для службы имена исправит build_args
+        }
+        let Some(text) = std::fs::read(&path).ok().and_then(|b| String::from_utf8(b).ok()) else { continue };
+        let fixed = fix_blob_names(&text, &names);
+        if fixed != text {
+            write_text_atomic(&path, &fixed)?;
+        }
+    }
+    Ok(())
+}
+
 /// Аргументы winws2.exe стратегии (с "--chdir" первым), как build_args в Python.
 pub fn build_args(zdir: &Path, strategy: &str, gf: &GameFilter) -> Res<Vec<String>> {
     build_args_in(zdir, kinlay0_dir(zdir).as_deref(), strategy, gf)
@@ -554,7 +636,7 @@ fn build_args_in(zdir: &Path, kdir: Option<&Path>, strategy: &str, gf: &GameFilt
             _ => bail!("неизвестная переменная %{name}% в {bat_name}"),
         })
     })?;
-    let cmd = cmd_unescape(&cmd);
+    let cmd = fix_bat_blobs(&pack, &cmd_unescape(&cmd));
     // lua/blobs.lua ищет .bin относительно текущей папки, а служба стартует из System32.
     // --chdir без значения — перейти в папку exe (bin)
     let mut args = vec!["--chdir".to_owned()];
@@ -1114,6 +1196,40 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% 
         let f = fx();
         write(&f.tmp.join("evil.bat"), BAT);
         assert!(build_args_in(&f.z, None, "../evil", &gf("all", DEFAULT_GAME_RANGE, DEFAULT_GAME_RANGE)).is_err());
+    }
+
+    /// Lua различает регистр: «active_game» при имени ACTIVE_GAME в blobs.lua — и фейки игрового UDP не уходят.
+    #[test]
+    fn blob_names_follow_blobs_lua() {
+        let f = fx();
+        write(&f.z2.join("lua").join("blobs.lua"), "local blobs = {\n\tACTIVE_GAME = \"ACTIVE_GAME_UDP.bin\",\n\ttls_google = \"a.bin\",\n}\n");
+        let bat = BAT2.replace("blob=tls_google:repeats=6", "blob=active_game:repeats=12:payload=all");
+        write(&f.z2.join("general (PIPO EVO 1).bat"), &bat);
+        let args = build_args_in(&f.z, Some(&f.z2), &tag("general (PIPO EVO 1)"), &GameFilter::default()).unwrap();
+        assert!(args.contains(&"--lua-desync=fake:blob=ACTIVE_GAME:repeats=12:payload=all".to_owned()), "{args:?}");
+    }
+
+    #[test]
+    fn blob_names_fixed_only_by_case() {
+        let names = ["ACTIVE_GAME", "stun", "Stun2"].map(String::from);
+        let fix = |s: &str| fix_blob_names(s, &names);
+        assert_eq!(fix("fake:blob=active_game:repeats=2 x:seqovl_pattern=STUN2"), "fake:blob=ACTIVE_GAME:repeats=2 x:seqovl_pattern=Stun2");
+        for same in ["fake:blob=stun", "fake:blob=0x00", "fake:blob=fake_default_tls:x", "--blob=STUN:0x00 fake:blob=STUN", "fake:blob=", "--blob=active_game:0x1"] {
+            assert_eq!(fix(same), same);
+        }
+    }
+
+    #[test]
+    fn old_evo_bats_repaired_others_kept() {
+        let f = fx();
+        write(&f.z2.join("lua").join("blobs.lua"), "\tACTIVE_GAME = \"a.bin\",\n");
+        let (ours, alien) = (f.z2.join("general (PIPO EVO 3).bat"), f.z2.join("general (ALT14e).bat"));
+        for p in [&ours, &alien] {
+            write(p, "rem\r\n--lua-desync=fake:blob=active_game\r\n");
+        }
+        repair_evo_bats(&f.z2).unwrap();
+        assert_eq!(std::fs::read_to_string(&ours).unwrap(), "rem\r\n--lua-desync=fake:blob=ACTIVE_GAME\r\n");
+        assert_eq!(std::fs::read_to_string(&alien).unwrap(), "rem\r\n--lua-desync=fake:blob=active_game\r\n");
     }
 
     #[test]

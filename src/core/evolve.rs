@@ -1240,24 +1240,11 @@ fn kinlay0(zdir: &Path) -> Res<PathBuf> {
     }
 }
 
-/// Строка `name = "file"` из blobs.lua (как ^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"([^"]+)").
-fn blob_entry(line: &str) -> Option<(&str, &str)> {
-    let s = line.trim_start();
-    let end = s.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(s.len());
-    let name = &s[..end];
-    if !is_ident(name) {
-        return None;
-    }
-    let rest = s[end..].trim_start().strip_prefix('=')?.trim_start().strip_prefix('"')?;
-    let file = &rest[..rest.find('"')?];
-    (!file.is_empty()).then_some((name, file))
-}
-
 /// Имена фейков из lua/blobs.lua набора (только те, чей .bin лежит в bin) и встроенные в winws2.
 pub fn available_blobs(kdir: &Path) -> HashSet<String> {
     let mut out: HashSet<String> = BUILTIN_BLOBS.iter().map(|s| s.to_string()).collect();
     if let Ok(text) = settings::read_text(&kdir.join("lua").join("blobs.lua")) {
-        for (name, file) in text.lines().filter_map(blob_entry) {
+        for (name, file) in text.lines().filter_map(zapret::blob_entry) {
             if kdir.join("bin").join(file).is_file() {
                 out.insert(name.to_string());
             }
@@ -1575,14 +1562,14 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-empty=0 --ctrack-disable=0 
 --lua-init=@"%LUA%zapret-auto.lua" ^
 --lua-init=@"%LUA%blobs.lua" ^
 {blobs}--name="domain quic" --filter-udp=443 --hostlist="%LISTS%list-general.txt" --hostlist="%LISTS%list-general-user.txt" --hostlist-exclude="%LISTS%list-exclude.txt" --hostlist-exclude="%LISTS%list-exclude-user.txt" --ipset-exclude="%LISTS%ipset-exclude.txt" --ipset-exclude="%LISTS%ipset-exclude-user.txt" --payload=quic_initial --lua-desync=fake:blob=quic_google:repeats=6 --new ^
---name="discord voice" --filter-udp=19294-19344,50000-50100 --filter-l7=discord,stun --payload=discord_ip_discovery,stun --lua-desync=fake:blob=active_discord:repeats=6 --new ^
+--name="discord voice" --filter-udp=19294-19344,50000-50100 --filter-l7=discord,stun --payload=discord_ip_discovery,stun --lua-desync=fake:blob=ACTIVE_DISCORD:repeats=6 --new ^
 --name="discord media" --filter-tcp=2053,2083,2087,2096,8443 --hostlist-domains=discord.media --payload=tls_client_hello --lua-desync=fake:blob=tls_google:repeats=6:tcp_ts=-600000 --new ^
 --name="youtube" --filter-tcp=443 --hostlist="%LISTS%list-google.txt" --payload=tls_client_hello {tls} --new ^
 --name="domain tls" --filter-tcp=80,443 --hostlist="%LISTS%list-general.txt" --hostlist="%LISTS%list-general-user.txt" --hostlist-exclude="%LISTS%list-exclude.txt" --hostlist-exclude="%LISTS%list-exclude-user.txt" --ipset-exclude="%LISTS%ipset-exclude.txt" --ipset-exclude="%LISTS%ipset-exclude-user.txt" --payload=tls_client_hello {tls} --payload=http_req --lua-desync=fake:blob=tls_teamspeak:repeats=6:tcp_ts=-600000 --lua-desync=multisplit:pos=2 --new ^
 --name="ip quic" --filter-udp=443 --ipset="%LISTS%ipset-all.txt" --hostlist-exclude="%LISTS%list-exclude.txt" --hostlist-exclude="%LISTS%list-exclude-user.txt" --ipset-exclude="%LISTS%ipset-exclude.txt" --ipset-exclude="%LISTS%ipset-exclude-user.txt" --payload=quic_initial --lua-desync=fake:blob=quic_google:repeats=6 --new ^
 --name="ip tls" --filter-tcp=80,443,8443 --ipset="%LISTS%ipset-all.txt" --hostlist-exclude="%LISTS%list-exclude.txt" --hostlist-exclude="%LISTS%list-exclude-user.txt" --ipset-exclude="%LISTS%ipset-exclude.txt" --ipset-exclude="%LISTS%ipset-exclude-user.txt" --payload=tls_client_hello {tls} --payload=http_req --lua-desync=fake:blob=tls_teamspeak:repeats=6:tcp_ts=-600000 --lua-desync=multisplit:pos=2 --new ^
 --name="gamefiltertcp" --filter-tcp=%GameFilterTCP% --ipset="%LISTS%ipset-all.txt" --ipset-exclude="%LISTS%ipset-exclude.txt" --ipset-exclude="%LISTS%ipset-exclude-user.txt" --out-range=-n4 --payload=tls_client_hello,unknown --lua-desync=fake:blob=tls_google:repeats=6:tcp_ts=-600000:payload=tls_client_hello,unknown --new ^
---name="gamefilterudp" --filter-udp=%GameFilterUDP% --ipset="%LISTS%ipset-all.txt" --ipset-exclude="%LISTS%ipset-exclude.txt" --ipset-exclude="%LISTS%ipset-exclude-user.txt" --out-range=-n3 --payload=all --lua-desync=fake:blob=active_game:repeats=12:payload=all
+--name="gamefilterudp" --filter-udp=%GameFilterUDP% --ipset="%LISTS%ipset-all.txt" --ipset-exclude="%LISTS%ipset-exclude.txt" --ipset-exclude="%LISTS%ipset-exclude-user.txt" --out-range=-n3 --payload=all --lua-desync=fake:blob=ACTIVE_GAME:repeats=12:payload=all
 "##;
 
 /// Текст .bat (LF) — байт-в-байт как render_bat в Python.
@@ -1602,7 +1589,8 @@ fn evo_number(stem: &str) -> Option<u64> {
 }
 
 fn save_bat_in(kdir: &Path, steps: &[String]) -> Res<String> {
-    let text = render_bat(steps, "");
+    // имена фейков — как в blobs.lua этого набора
+    let text = zapret::fix_bat_blobs(kdir, &render_bat(steps, ""));
     let mut nums = Vec::new();
     if let Ok(rd) = std::fs::read_dir(kdir) {
         for entry in rd.flatten() {
@@ -1615,7 +1603,7 @@ fn save_bat_in(kdir: &Path, steps: &[String]) -> Res<String> {
             nums.push(n);
             // как read_text в Python: переводы строк — \n
             if let Ok(old) = std::fs::read(&path).map(String::from_utf8) {
-                if old.is_ok_and(|o| o.replace("\r\n", "\n").replace('\r', "\n") == text) {
+                if old.is_ok_and(|o| zapret::fix_bat_blobs(kdir, &o.replace("\r\n", "\n").replace('\r', "\n")) == text) {
                     return Ok(format!("{stem}{}", zapret::KINLAY_TAG));
                 }
             }
@@ -2155,6 +2143,24 @@ mod tests {
         let text = String::from_utf8(bytes).unwrap();
         assert_eq!(text.matches("--lua-desync=multidisorder:pos=midsld").count(), 3); // youtube, домены, ipset
         assert!(!d.join("general (PIPO EVO 1).bat.pipo-tmp").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Шаблон просит фейки под теми именами, что в blobs.lua набора, а не «похожими».
+    #[test]
+    fn saved_bat_uses_blob_names_of_the_kit() {
+        let d = kinlay_dir();
+        let lua = "local blobs = {\n\tACTIVE_GAME = \"a.bin\",\n\tACTIVE_DISCORD = \"b.bin\",\n\tquic_google = \"c.bin\",\n\ttls_google = \"d.bin\",\n\ttls_teamspeak = \"e.bin\",\n}\n";
+        std::fs::write(d.join("lua").join("blobs.lua"), lua).unwrap();
+        save_bat_in(&d, &strs(&["multisplit:pos=2"])).unwrap();
+        let path = d.join("general (PIPO EVO 1).bat");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let used: BTreeSet<&str> = text.split(":blob=").skip(1).map(|t| t.split([':', ' ', '\r', '\n']).next().unwrap()).collect();
+        assert_eq!(used, ["ACTIVE_DISCORD", "ACTIVE_GAME", "quic_google", "tls_google", "tls_teamspeak"].into());
+        // файл прошлой версии с неверным регистром — та же стратегия, второй раз не пишется
+        std::fs::write(&path, text.replace("ACTIVE_GAME", "active_game").replace("ACTIVE_DISCORD", "active_discord")).unwrap();
+        assert_eq!(save_bat_in(&d, &strs(&["multisplit:pos=2"])).unwrap(), "general (PIPO EVO 1) [kinlay0]");
+        assert_eq!(pipo_files(&d), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 

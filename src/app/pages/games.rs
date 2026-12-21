@@ -1,12 +1,15 @@
 //! «Игры»: игровой фильтр, профили игр и каталог готовых.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::app::App;
+use crate::core::gamecheck::{Findings, Missing, Way};
+use crate::core::jobs::{Kind, Output, State as JState};
 use crate::core::{api, presets};
 use crate::core::split::{self, ProfilePatch, ProfileView};
 use crate::ui::gfx::{Icon, Rect};
-use crate::ui::ui::{id, id2, Btn, Ui};
+use crate::ui::ui::{id, id2, Btn, Item, Ui};
 
 use super::{card, cols2, domains, fmt, hint, inline_banner, intro, label, nets, plural, title, two_cols, Row, GAP};
 
@@ -15,6 +18,19 @@ pub struct Form {
     domains: String,
     asns: String,
     networks: String,
+}
+
+/// Разбор проверки подсетей: что выбрали в карточке. Сам отчёт лежит в задаче.
+#[derive(Default)]
+struct Check {
+    job: u64,
+    closed: bool,
+    /// программа, выбранная вручную, и её разбор
+    program: Option<usize>,
+    found: Option<Arc<Findings>>,
+    /// подсети, у которых галочку переключили
+    flipped: BTreeSet<String>,
+    show_sites: bool,
 }
 
 #[derive(Default)]
@@ -26,6 +42,7 @@ pub struct State {
     ports_open: bool,
     /// открытые формы правки профилей
     forms: BTreeMap<String, Form>,
+    check: Check,
     custom_open: bool,
     name: String,
     c_domains: String,
@@ -215,7 +232,7 @@ fn profile(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) 
     let fh = ui.font(16.0, true);
     let ib = ui.px(28.0);
     // пресет обновился с новой версией — профиль можно привести к нему одной кнопкой
-    let drift = pr.preset.as_deref().and_then(|id| presets::drift(id, &pr.domains, &pr.asns));
+    let drift = pr.preset.as_deref().and_then(|id| presets::drift(id, &pr.domains, &pr.asns, &p.networks));
     let mut name_w = w - ib - ui.px(8.0);
     if let Some(d) = &drift {
         let l = "Обновить";
@@ -226,7 +243,9 @@ fn profile(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) 
 Ваши правки доменов и ASN в этом профиле заменятся актуальным списком", d.summary));
         if go {
             let msg = format!("{}: {}", pr.name, d.summary);
-            patch(app, pr.id.clone(), ProfilePatch { domains: Some(d.domains.clone()), asns: Some(d.asns.clone()), ..Default::default() }, Some(msg));
+            // свои подсети остаются, к ним добавляются новые из пресета
+            let networks = (!d.networks.is_empty()).then(|| [p.networks.as_slice(), &d.networks].concat().join("\n"));
+            patch(app, pr.id.clone(), ProfilePatch { domains: Some(d.domains.clone()), asns: Some(d.asns.clone()), networks, ..Default::default() }, Some(msg));
         }
         name_w = bx - x - ui.px(8.0);
     }
@@ -301,7 +320,14 @@ fn profile(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) 
                 Form { domains: pr.domains.join("\n"), asns: pr.asns.iter().map(|a| format!("AS{a}")).collect::<Vec<_>>().join(" "), networks: p.networks.join("\n") },
             );
         }
-        return y + ui.lh(ui.font(12.0, true));
+        let l = "Проверить подсети";
+        let cx = x + ui.tw(ui.font(12.0, true), "Изменить") + ui.px(16.0);
+        let (r, go) = ui.button(id2(id("prof-check"), &pr.id), cx, y, l, Btn::Link, !busy, true);
+        ui.tooltip(id2(id("prof-check-tip"), &pr.id), r, "Послушаю, к каким серверам подключается игра,\nи покажу подсети, которых нет в профиле");
+        if go {
+            start_check(app, &pr.id);
+        }
+        return check(app, ui, x, r.b(), w, p);
     }
     let form = app.pages.games.forms.get_mut(&pr.id).unwrap();
     y = label(ui, x, y, "Домены");
@@ -348,6 +374,181 @@ fn profile(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) 
         _ => {}
     }
     row.bottom()
+}
+
+fn start_check(app: &mut App, pid: &str) {
+    let pid = pid.to_owned();
+    app.run("game-check", move || api::game_check(&pid), |app, j| app.watch(j));
+}
+
+/// Проверка подсетей в карточке игры: ожидание, пока слушаем сеть, потом что нашлось.
+fn check(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) -> i32 {
+    let th = ui.th;
+    let pr = &p.profile;
+    let Some(job) = app.job.clone().filter(|j| j.kind() == Kind::GameCheck) else { return y };
+    let (state, report, last) = {
+        let g = job.lock();
+        let Some(Output::GameCheck(r)) = &g.result else { return y };
+        (g.state, r.clone(), g.log.last().map(|l| l.text.clone()).unwrap_or_default())
+    };
+    if app.pages.games.check.job != job.id() {
+        app.pages.games.check = Check { job: job.id(), ..Default::default() };
+    }
+    if report.profile_id != pr.id || app.pages.games.check.closed || state == JState::Error {
+        return y;
+    }
+    let f = ui.font(13.0, false);
+    let fb = ui.font(14.0, true);
+    let mut y = y + ui.px(14.0);
+    ui.hline(x, y, w, th.line);
+    y += ui.px(14.0);
+
+    if state == JState::Running {
+        ui.text(x, y, fb, th.text, "Слушаю сеть");
+        y += ui.lh(fb) + ui.px(4.0);
+        y += ui.para(x, y, w, f, th.muted, "Запустите игру и подключитесь к серверу. Когда загрузка пройдёт или застрянет, вернитесь сюда и нажмите «Готово»") + ui.px(8.0);
+        ui.text_fit(x, y, w, f, th.text, &last);
+        y += ui.lh(f) + ui.px(12.0);
+        let stopping = job.cancelled();
+        if ui.button(id("gc-stop"), x, y, if stopping { "Разбираю…" } else { "Готово" }, Btn::Solid, !stopping, true).1 {
+            job.cancel();
+        }
+        return y + ui.btn_h(true);
+    }
+
+    let busy = app.is_busy("split") || app.is_busy("game-find") || app.job_running();
+    ui.text(x, y, fb, th.text, "Проверка подсетей");
+    y += ui.lh(fb) + ui.px(8.0);
+    let picked = app.pages.games.check.program.or(report.sure.then_some(0));
+    if report.programs.len() > 1 || !report.sure {
+        if !report.sure {
+            y += ui.para(x, y, w, f, th.muted, if report.programs.is_empty() { "Ни одна программа не подключалась к интернету" } else { "Не узнал игру по названию. Выберите её программу" }) + ui.px(8.0);
+        }
+        if !report.programs.is_empty() {
+            let items: Vec<Item> = report.programs.iter().enumerate().map(|(i, c)| Item::Value(i.to_string(), c.label.clone())).collect();
+            let r = Rect::new(x, y, w, ui.px(36.0));
+            let cur = picked.map_or_else(|| "Программа игры".to_string(), |i| i.to_string());
+            if let Some(i) = ui.select(id("gc-prog"), r, &items, &cur, !busy).and_then(|v| v.parse::<usize>().ok()) {
+                let c = &mut app.pages.games.check;
+                (c.program, c.found) = (Some(i), None);
+                c.flipped.clear();
+                let (pid, peers, jid) = (pr.id.clone(), report.programs[i].peers.clone(), job.id());
+                app.run("game-find", move || api::game_findings(&pid, &peers), move |app, r| {
+                    let c = &mut app.pages.games.check;
+                    if c.job == jid && c.program == Some(i) {
+                        c.found = Some(Arc::new(r));
+                    }
+                });
+            }
+            y = r.b() + ui.px(12.0);
+        }
+    }
+    let mut nets: Vec<String> = Vec::new();
+    let chosen = app.pages.games.check.program;
+    let found = match (chosen, app.pages.games.check.found.clone()) {
+        (None, _) if report.sure => Some(Arc::new(report.first.clone())),
+        (_, f) => f,
+    };
+    if let Some(fd) = &found {
+        let (game, sites): (Vec<&Missing>, Vec<&Missing>) = fd.missing.iter().partition(|m| m.game);
+        let text = if game.is_empty() && fd.known == 0 {
+            "Игра не подключалась к игровым серверам. Повторите и зайдите на сервер, пока идёт проверка".to_string()
+        } else if game.is_empty() {
+            "Все игровые серверы, к которым подключалась игра, уже в профиле".to_string()
+        } else {
+            format!("Нет в профиле: {} {}. Адреса в облаках меняются, поэтому проверьте на нескольких серверах", game.len(), nets_word(game.len()))
+        };
+        y += ui.para(x, y, w, f, if game.is_empty() && fd.known > 0 { th.green } else { th.muted }, &text) + ui.px(10.0);
+        for m in &game {
+            y = missing_row(app, ui, x, y, w, m, &pr.route, !busy, &mut nets);
+        }
+        if !sites.is_empty() {
+            let open = app.pages.games.check.show_sites;
+            y += ui.para(x, y, w, f, th.muted, &format!("Ещё {} {} на портах 80 и 443. Обычно это сайты и загрузка, их покрывают домены", sites.len(), nets_word(sites.len()))) + ui.px(4.0);
+            let (r, go) = ui.button(id("gc-sites"), x, y, if open { "Скрыть" } else { "Показать" }, Btn::Link, true, true);
+            if go {
+                app.pages.games.check.show_sites = !open;
+            }
+            y = r.b() + ui.px(10.0);
+            if open {
+                for m in &sites {
+                    y = missing_row(app, ui, x, y, w, m, &pr.route, !busy, &mut nets);
+                }
+            }
+        }
+    } else if app.is_busy("game-find") {
+        ui.text(x, y, f, th.muted, "Узнаю, чьи это подсети…");
+        y += ui.lh(f) + ui.px(10.0);
+    }
+
+    let mut row = Row::new(ui, x, y + ui.px(2.0), w);
+    let mut act = 0;
+    let add = if nets.is_empty() { None } else { Some("Добавить выбранные") };
+    for (i, (l, k)) in [(add, Btn::Solid), (Some("Проверить ещё раз"), Btn::Normal), (Some("Закрыть"), Btn::Ghost)].into_iter().enumerate() {
+        let Some(l) = l else { continue };
+        let (bx, by) = row.place(ui, ui.btn_w(l, true), ui.btn_h(true));
+        if ui.button(id2(id("gc-btn"), l), bx, by, l, k, !busy || i == 2, true).1 {
+            act = i + 1;
+        }
+    }
+    match act {
+        1 => {
+            let n = nets.len();
+            let pp = ProfilePatch { networks: Some([p.networks.as_slice(), &nets].concat().join("\n")), ..Default::default() };
+            let (pid, name) = (pr.id.clone(), pr.name.clone());
+            app.run("split", move || api::profile_patch(&pid, pp), move |app, r| {
+                app.apply_split(r);
+                app.pages.games.check.closed = true;
+                app.toast(format!("{name}: добавлено {n} {}", nets_word(n)));
+            });
+        }
+        2 => start_check(app, &pr.id),
+        3 => app.pages.games.check.closed = true,
+        _ => {}
+    }
+    row.bottom()
+}
+
+fn nets_word(n: usize) -> &'static str {
+    plural(n, "подсеть", "подсети", "подсетей")
+}
+
+/// Строка найденной подсети с галочкой; отмеченные складываются в picked.
+#[allow(clippy::too_many_arguments)]
+fn missing_row(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, m: &Missing, route: &str, enabled: bool, picked: &mut Vec<String>) -> i32 {
+    let th = ui.th;
+    let flipped = app.pages.games.check.flipped.contains(&m.net);
+    let on = m.game != flipped;
+    if on {
+        picked.push(m.net.clone());
+    }
+    let (r, click) = ui.checkbox(id2(id("gc-net"), &m.net), x, y, on, &m.net, enabled);
+    let ips: Vec<String> = m.ips.iter().map(|i| i.to_string()).collect();
+    ui.tooltip(id2(id("gc-net-tip"), &m.net), r, &ips.join("\n"));
+    if click && !app.pages.games.check.flipped.remove(&m.net) {
+        app.pages.games.check.flipped.insert(m.net.clone());
+    }
+    let ix = x + ui.px(24.0);
+    let f = ui.font(12.0, false);
+    // «AMAZON-02 - Amazon.com, Inc.» → «Amazon.com, Inc.»
+    let owner = m.owner.as_deref().map_or("владелец неизвестен", |o| o.split_once(" - ").map_or(o, |x| x.1));
+    let ports = m.ports.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
+    let more = if m.ports.len() > 4 { "…" } else { "" };
+    let mut y = r.b() + ui.px(2.0);
+    y += ui.para(ix, y, w - (ix - x), f, th.muted, &format!("{owner} · {ports}{more} · пакетов туда {}, обратно {}", fmt(m.sent as usize), fmt(m.recv as usize)));
+    let note = match (route, m.way) {
+        _ if m.recv == 0 && m.sent >= 5 => Some(("Сервер не отвечает", th.red)),
+        ("zapret", Way::Untouched) => Some(("Сейчас идёт мимо запрета", th.amber)),
+        ("zapret", Way::Direct) => Some(("Сейчас в исключениях запрета", th.amber)),
+        ("direct", Way::Zapret) => Some(("Сейчас идёт через запрет", th.amber)),
+        ("zapret", Way::Zapret) => Some(("Уже обходится по общему списку", th.faint)),
+        _ => None,
+    };
+    if let Some((t, c)) = note {
+        ui.text_fit(ix, y, w - (ix - x), f, c, t);
+        y += ui.lh(f);
+    }
+    y + ui.px(10.0)
 }
 
 fn catalog(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, profiles: &[ProfileView]) -> i32 {

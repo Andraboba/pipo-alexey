@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use super::jobs::{self, Job, Kind, Output};
-use super::{dnscheck, evolve, hosts, net, presets, scan, settings, split, suspend, tgproxy, updater, winutil, zapret, Error, Res};
+use super::{dnscheck, evolve, gamecheck, hosts, net, netwatch, presets, scan, settings, split, suspend, tgproxy, updater, winutil, zapret, Error, Res};
 use crate::bail;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -176,7 +176,7 @@ pub fn preset_add(preset_id: &str, route: Option<&str>) -> Res<(split::Snapshot,
     let Some(pr) = presets::get(preset_id) else { bail!("нет такого пресета") };
     let domains: Vec<String> = pr.domains.iter().map(|d| d.to_string()).collect();
     let asns: Vec<u32> = pr.asns.iter().map(|a| a.asn).collect();
-    split::add_profile(&zdir(), pr.name, "", route.unwrap_or(pr.default_route), &domains, &asns, Some(preset_id))?;
+    split::add_profile(&zdir(), pr.name, &pr.networks.join("\n"), route.unwrap_or(pr.default_route), &domains, &asns, Some(preset_id))?;
     split_resp()
 }
 
@@ -199,6 +199,18 @@ pub fn profiles_refresh() -> Res<Job> {
         let n = split::refresh_profile_asns(&z, None, &|t| j.say(t))?;
         Ok(Output::Count(n))
     })
+}
+
+/// Слушать, к каким серверам подключается игра (до job.cancel()), и найти подсети, которых нет в профиле.
+pub fn game_check(profile_id: &str) -> Res<Job> {
+    change()?;
+    let (z, id) = (zdir(), profile_id.to_owned());
+    jobs::start(Kind::GameCheck, move |j| gamecheck::run(&z, &id, j))
+}
+
+/// То же для программы, которую выбрали вручную.
+pub fn game_findings(profile_id: &str, peers: &[netwatch::Peer]) -> Res<gamecheck::Findings> {
+    gamecheck::findings(&zdir(), profile_id, peers)
 }
 
 /// Каталог пресетов: (пресет, уже добавлен).

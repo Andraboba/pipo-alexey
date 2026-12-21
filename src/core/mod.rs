@@ -5,10 +5,12 @@
 pub mod api;
 pub mod dnscheck;
 pub mod evolve;
+pub mod gamecheck;
 pub mod hosts;
 pub mod jobs;
 pub mod migrate;
 pub mod net;
+pub mod netwatch;
 pub mod presets;
 pub mod scan;
 pub mod settings;

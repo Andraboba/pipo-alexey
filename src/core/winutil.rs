@@ -32,7 +32,9 @@ use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_NOEXPAND,
     RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
-use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+};
 use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
 
 use super::{Error, Res};
@@ -269,7 +271,7 @@ pub fn is_admin() -> bool {
 }
 
 /// Все процессы: (pid, имя образа). Пустой список — если снимок не удался.
-fn processes() -> Vec<(u32, String)> {
+pub(crate) fn processes() -> Vec<(u32, String)> {
     let mut out = Vec::new();
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -287,6 +289,21 @@ fn processes() -> Vec<(u32, String)> {
         CloseHandle(snap);
     }
     out
+}
+
+/// Полный путь к exe процесса; None — процесса уже нет или он защищён.
+pub(crate) fn process_path(pid: u32) -> Option<String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut n = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n);
+        CloseHandle(h);
+        (ok != 0).then(|| String::from_utf16_lossy(&buf[..n as usize]))
+    }
 }
 
 /// Запущен ли процесс с таким именем образа (без учёта регистра), через Toolhelp, без tasklist.

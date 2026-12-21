@@ -463,6 +463,11 @@ pub fn coverage(nets: &[String], pool: &[String]) -> usize {
         .count()
 }
 
+/// Входит ли адрес в одну из подсетей pool.
+pub fn covers(pool: &[String], ip: &std::net::IpAddr) -> bool {
+    coverage(&[ip.to_string()], pool) == 1
+}
+
 /// nets − minus по диапазонам адресов; результат — минимальный набор CIDR.
 pub fn subtract(nets: &[String], minus: &[String]) -> Vec<String> {
     let (a, b) = (to_intervals(nets), to_intervals(minus));
@@ -1226,6 +1231,21 @@ fn slugify(name: &str, taken: &HashSet<String>) -> String {
 /// Подсети из файла lists\ipset-<slug>.txt (редактируются вручную).
 fn manual_networks(zdir: &Path, p: &Profile) -> Vec<String> {
     read_text(&profile_file(zdir, p)).map(|t| parse_networks(&t).0).unwrap_or_default()
+}
+
+/// То же для других модулей ядра.
+pub fn profile_file_networks(zdir: &Path, p: &Profile) -> Vec<String> {
+    manual_networks(zdir, p)
+}
+
+/// Профиль и все его подсети: из файла и по ASN.
+pub fn profile_with_networks(zdir: &Path, profile_id: &str) -> Res<(Profile, Vec<String>)> {
+    let _g = locked();
+    let d = d();
+    let mut st = load_at(&d, zdir)?;
+    let p = find_profile(&mut st, profile_id)?.clone();
+    let nets = profile_networks(&d, zdir, &p);
+    Ok((p, nets))
 }
 
 fn dedup(items: impl IntoIterator<Item = String>) -> Vec<String> {

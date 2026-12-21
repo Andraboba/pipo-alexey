@@ -782,8 +782,24 @@ fn start_type(auto: bool) -> u32 {
     if auto { SERVICE_AUTO_START } else { SERVICE_DEMAND_START }
 }
 
-/// ChangeServiceConfig: None — не менять.
+/// Команды отличаются только регистром букв.
+fn case_only_change(old: &str, new: &str) -> bool {
+    old != new && old.to_lowercase() == new.to_lowercase()
+}
+
+/// Изменить службу: None — не менять. Команду, которая отличается от прежней только регистром, Windows
+/// молча не записывает (успех, а ключ прежний) — поэтому сначала пишем её же с пробелом в конце.
 fn change_config(bin_path: Option<&str>, start: Option<u32>) -> Res<()> {
+    if let (Some(new), Some((_, old))) = (bin_path, service_config()) {
+        if case_only_change(&old, new) {
+            write_config(Some(&format!("{new} ")), None)?;
+        }
+    }
+    write_config(bin_path, start)
+}
+
+/// ChangeServiceConfig как есть.
+fn write_config(bin_path: Option<&str>, start: Option<u32>) -> Res<()> {
     let s = open_service(SERVICE, SERVICE_CHANGE_CONFIG).map_err(|e| Error(format!("не удалось изменить службу: {e}")))?;
     let bin = bin_path.map(wide);
     let ok = unsafe {
@@ -1215,6 +1231,14 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% 
         for same in ["fake:blob=stun", "fake:blob=0x00", "fake:blob=fake_default_tls:x", "--blob=STUN:0x00 fake:blob=STUN", "fake:blob=", "--blob=active_game:0x1"] {
             assert_eq!(fix(same), same);
         }
+    }
+
+    #[test]
+    fn case_only_change_needs_two_writes() {
+        assert!(case_only_change("winws2 blob=active_game", "winws2 blob=ACTIVE_GAME"));
+        assert!(!case_only_change("winws2 a", "winws2 a"));
+        assert!(!case_only_change("winws2 a", "winws2 a ")); // промежуточная команда запишется
+        assert!(!case_only_change("winws2 a", "winws2 b"));
     }
 
     #[test]

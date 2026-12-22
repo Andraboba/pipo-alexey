@@ -393,11 +393,29 @@ impl<'a> Ui<'a> {
         self.tw(f, label) + self.px(if small { 24.0 } else { 32.0 })
     }
 
+    /// Ширина кнопки со значком.
+    pub fn icon_btn_w(&self, label: &str, small: bool) -> i32 {
+        self.btn_w(label, small) + self.px(22.0)
+    }
+
     /// Кнопка в точке (x, y). Возвращает (прямоугольник, нажата).
+    /// Ссылки (Btn::Link) — только чтобы раскрыть или скрыть; всё, что выполняет действие, рисуем с рамкой.
     pub fn button(&mut self, key: Id, x: i32, y: i32, label: &str, kind: Btn, enabled: bool, small: bool) -> (Rect, bool) {
+        self.button_impl(key, x, y, None, label, kind, enabled, small)
+    }
+
+    /// Кнопка со значком слева: для действий, которые должны находиться взглядом.
+    #[allow(clippy::too_many_arguments)]
+    pub fn icon_button(&mut self, key: Id, x: i32, y: i32, icon: Icon, label: &str, kind: Btn, enabled: bool, small: bool) -> (Rect, bool) {
+        self.button_impl(key, x, y, Some(icon), label, kind, enabled, small)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn button_impl(&mut self, key: Id, x: i32, y: i32, icon: Option<Icon>, label: &str, kind: Btn, enabled: bool, small: bool) -> (Rect, bool) {
         let f = self.font(if small { 12.0 } else { 13.0 }, true);
         let (w, h) = match kind {
             Btn::Link | Btn::LinkDanger => (self.tw(f, label), self.lh(f)),
+            _ if icon.is_some() => (self.icon_btn_w(label, small), self.btn_h(small)),
             _ => (self.btn_w(label, small), self.btn_h(small)),
         };
         let r = Rect::new(x, y, w, h);
@@ -407,19 +425,33 @@ impl<'a> Ui<'a> {
         let th = self.th;
         let (bg, fg, border) = match kind {
             Btn::Solid => (if hot { th.btn.with_alpha(0.88) } else { th.btn }, th.btn_ink, None),
-            Btn::Normal => (th.raised, th.text, Some(if hot { th.text.with_alpha(0.3) } else { th.line2 })),
+            Btn::Normal => (th.raised, th.text, Some(th.text.with_alpha(if hot { 0.34 } else { 0.2 }))),
             Btn::Ghost => (if hot { th.raised } else { Color(0) }, if hot { th.text } else { th.muted }, None),
             Btn::Danger => (if hot { th.red_soft.with_alpha(2.0) } else { th.red_soft }, th.red, Some(th.red.with_alpha(0.4))),
             Btn::Link => (Color(0), if hot { th.text } else { th.muted }, None),
             Btn::LinkDanger => (Color(0), th.red, None),
         };
-        let (bg, fg) = if enabled { (bg, fg) } else { (bg.with_alpha(0.5), fg.with_alpha(0.45)) };
+        let (bg, fg, border) = match (enabled, kind) {
+            (true, _) => (bg, fg, border),
+            // недоступная главная кнопка не должна быть самым ярким пятном экрана
+            (false, Btn::Solid) => (th.raised.with_alpha(0.5), th.text.with_alpha(0.45), Some(th.line)),
+            (false, Btn::Normal) => (bg.with_alpha(0.5), fg.with_alpha(0.45), Some(th.line)),
+            (false, _) => (bg.with_alpha(0.5), fg.with_alpha(0.45), border),
+        };
         if !matches!(kind, Btn::Link | Btn::LinkDanger) {
             let rr = if pressed { r.inset(self.px(1.0)) } else { r };
             self.rrect(rr, 8.0, bg, border);
             let under = self.under;
             self.under = bg.over(under);
-            self.text_center(r, f, fg, label);
+            match icon {
+                Some(i) => {
+                    let (iw, gap) = (self.px(16.0), self.px(6.0));
+                    let ix = r.x + (r.w - iw - gap - self.tw(f, label)) / 2;
+                    self.icon(ix, r.y + (r.h - iw) / 2, 16.0, fg, i);
+                    self.text(ix + iw + gap, r.y + (r.h - self.lh(f)) / 2, f, fg, label);
+                }
+                None => self.text_center(r, f, fg, label),
+            }
             self.under = under;
         } else {
             self.text(x, y, f, fg, label);

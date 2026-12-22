@@ -58,7 +58,7 @@ pub static PRESETS: &[Preset] = &[
         domains: &["iracing.com", "tradingpaints.com", "tradingpaints.gg"],
         asns: &[a(397127, "iRacing.com Motorsport Simulations"), a(398123, "iRacing.com Motorsport Simulations (corporate)")],
         networks: AWS_ACCELERATOR,
-        note: "Свои сети iRacing и гоночные серверы: они за AWS Global Accelerator, его адреса общие с другими сервисами. Домены Trading Paints — раскраски машин: сайт и загрузчик (dl, fetch, update на tradingpaints.gg)",
+        note: "Свои сети iRacing и гоночные серверы: они за AWS Global Accelerator, его адреса общие с другими сервисами. Домены Trading Paints нужны для раскрасок машин: это сайт и загрузчик (dl, fetch, update на tradingpaints.gg)",
     },
     Preset {
         id: "apex",
@@ -91,7 +91,7 @@ pub static PRESETS: &[Preset] = &[
         domains: &["riotgames.com", "leagueoflegends.com", "playvalorant.com", "pvp.net", "riotcdn.net", "riotcdn.com", "rgpub.io", "lolstatic.com"],
         asns: &[a(6507, "Riot Games (Riot Direct)"), a(62830, "Riot Games (corporate)")],
         networks: &[],
-        note: "Сеть Riot Direct; вход (auth, clientconfig) за Cloudflare, сайты в AWS — их покрывают домены",
+        note: "Сеть Riot Direct. Вход (auth, clientconfig) за Cloudflare, сайты в AWS: их покрывают домены",
     },
     Preset {
         id: "fortnite",
@@ -102,7 +102,7 @@ pub static PRESETS: &[Preset] = &[
         domains: &["epicgames.com", "epicgames.dev", "fortnite.com", "unrealengine.com", "epicgames.net"],
         asns: &[a(4356, "Epic Games")],
         networks: &[],
-        note: "AS Epic — только офисная сеть; игровые сервера в AWS — основное покрывают домены, включая античит EAC",
+        note: "Игровые сервера в AWS, в сети Epic только офис. Основное покрывают домены, включая античит EAC",
     },
     Preset {
         id: "pubg",
@@ -113,7 +113,7 @@ pub static PRESETS: &[Preset] = &[
         domains: &["pubg.com", "playbattlegrounds.com", "krafton.com"],
         asns: &[a(18321, "Krafton")],
         networks: &[],
-        note: "Сервера в Azure и AWS — основное покрывают домены; AS Krafton — корпоративная сеть",
+        note: "Сервера в Azure и AWS, в сети Krafton только офис. Основное покрывают домены",
     },
     Preset {
         id: "r6s",
@@ -124,7 +124,7 @@ pub static PRESETS: &[Preset] = &[
         domains: &["ubi.com", "ubisoft.com", "ubisoftconnect.com", "ubisoft.org", "uplay.com", "battleye.com"],
         asns: &[],
         networks: &[],
-        note: "Сервера в Azure, у ASN Ubisoft нет анонсов — только домены",
+        note: "Только домены: сервера в Azure, у ASN Ubisoft нет анонсов",
     },
     Preset {
         id: "ea",
@@ -168,7 +168,7 @@ pub static PRESETS: &[Preset] = &[
         domains: &["escapefromtarkov.com", "battlestategames.com", "tarkov.com", "battleye.com"],
         asns: &[a(199524, "G-Core Labs")],
         networks: &[],
-        note: "Европейские сервера в Gcore — это большой хостинг, через запрет пойдёт и чужое",
+        note: "Европейские сервера в Gcore. Это большой хостинг, через запрет пойдёт и чужое",
     },
     Preset {
         id: "wargaming",
@@ -190,7 +190,7 @@ pub static PRESETS: &[Preset] = &[
         domains: &["lesta.ru", "lesta.games", "tanki.su", "korabli.su", "tanksblitz.ru"],
         asns: &[a(57572, "Lesta"), a(210756, "EdgeCenter")],
         networks: &[],
-        note: "Российская инфраструктура Лесты — обход не нужен, лучше напрямую",
+        note: "Российская инфраструктура Лесты. Обход не нужен, лучше напрямую",
     },
     Preset {
         id: "rust",
@@ -201,7 +201,7 @@ pub static PRESETS: &[Preset] = &[
         domains: &["facepunch.com", "playrust.com"],
         asns: &[a(56876, "GPORTAL"), a(16276, "OVH"), a(24940, "Hetzner")],
         networks: &[],
-        note: "Сервера сообществ на OVH, Hetzner и GPORTAL — огромные хостинги, через запрет пойдёт много лишнего",
+        note: "Сервера сообществ на OVH, Hetzner и GPORTAL. Это огромные хостинги, через запрет пойдёт много лишнего",
     },
     Preset {
         id: "genshin",
@@ -234,7 +234,7 @@ pub static PRESETS: &[Preset] = &[
         domains: &["photonengine.io", "photonengine.com", "exitgames.com", "vrchat.com", "vrchat.cloud"],
         asns: &[],
         networks: &[],
-        note: "Сервера Photon за Cloudflare — только домены",
+        note: "Только домены: сервера Photon за Cloudflare",
     },
     Preset {
         id: "faceit",
@@ -256,7 +256,7 @@ pub static PRESETS: &[Preset] = &[
         domains: &["kunos-simulazioni.com", "assettocorsa.net", "assettocorsacompetizione.com"],
         asns: &[],
         networks: &[],
-        note: "Лобби-сервер не задокументирован, сервера у сообщества — только домены",
+        note: "Только домены: лобби-сервер не задокументирован, сервера у сообщества",
     },
 ];
 

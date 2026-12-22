@@ -69,7 +69,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         y,
         w,
         "Игры",
-        "Заблокированную игру — через запрет вместе с игровым фильтром. Незаблокированную — напрямую, чтобы запрет не трогал её трафик и пинг.",
+        "Заблокированную игру пустите через запрет и включите игровой фильтр. Незаблокированную пустите напрямую, тогда запрет не тронет её трафик и пинг",
     ) + ui.px(20.0);
     y = card(app, ui, x, y, w, game_filter) + gap;
 
@@ -80,10 +80,10 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         let mut msgs = Vec::new();
         if let Some(p) = through.first() {
             if z.game_filter.mode == "disabled" {
-                msgs.push(format!("«{}» идёт через запрет, но игровой фильтр выключен — обходиться будут только порты 80 и 443", p.profile.name));
+                msgs.push(format!("«{}» идёт через запрет, но игровой фильтр выключен. Обходиться будут только порты 80 и 443", p.profile.name));
             }
             if z.ipset_mode != "loaded" {
-                msgs.push(format!("Режим IPSet «{}» — профили «через запрет» по IP сейчас не действуют", if z.ipset_mode == "none" { "Никакие" } else { "Все" }));
+                msgs.push(format!("Режим IPSet «{}»: профили «через запрет» по IP сейчас не действуют", if z.ipset_mode == "none" { "Никакие" } else { "Все" }));
             }
         }
         if !msgs.is_empty() {
@@ -96,7 +96,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     if profiles.is_empty() {
         y = card(app, ui, x, y, w, |_, ui, x, y, w| {
             let f = ui.font(14.0, false);
-            y + ui.para(x, y, w, f, ui.th.faint, "Профилей нет — добавьте игру из каталога ниже")
+            y + ui.para(x, y, w, f, ui.th.faint, "Игр пока нет. Добавьте их из каталога ниже")
         }) + gap;
     } else {
         let (c1, _) = cols2(ui, w);
@@ -120,13 +120,20 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     ui.text(x, y, fh, ui.th.text, "Каталог игр");
     let l = "Обновить подсети по ASN";
     let busy = app.job_running() || app.is_busy("asn");
-    if ui.button(id("asn-refresh"), x + w - ui.btn_w(l, false), y, l, Btn::Normal, !busy, false).1 {
+    let bx = x + w - ui.icon_btn_w(l, false);
+    if ui.icon_button(id("asn-refresh"), bx, y, Icon::Refresh, l, Btn::Normal, !busy, false).1 {
         app.run("asn", api::profiles_refresh, |app, j| app.watch(j));
     }
+    let l = "Своя игра";
+    if ui.icon_button(id("custom-toggle"), bx - ui.px(8.0) - ui.icon_btn_w(l, false), y, Icon::Plus, l, Btn::Normal, true, false).1 {
+        app.pages.games.custom_open = !app.pages.games.custom_open;
+    }
     y += ui.btn_h(false).max(ui.lh(fh)) + ui.px(4.0);
-    y = hint(ui, x, y, w, "Подсети берутся из RIPEstat по номерам сетей (ASN) издателей и игровых хостингов. Облака AWS, Google, Azure и Cloudflare целиком не добавляются — у таких игр работают домены");
-    y = catalog(app, ui, x, y, w, &profiles) + gap;
-    card(app, ui, x, y, w, custom_game)
+    y = hint(ui, x, y, w, "Подсети берутся из RIPEstat по номерам сетей (ASN) издателей и игровых хостингов. Облака AWS, Google, Azure и Cloudflare целиком не добавляются. Если игра в облаке, найдите её серверы кнопкой «Проверить подсети»");
+    if app.pages.games.custom_open {
+        y = card(app, ui, x, y, w, custom_game) + gap;
+    }
+    catalog(app, ui, x, y, w, &profiles)
 }
 
 fn game_filter(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
@@ -142,11 +149,12 @@ fn game_filter(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let tcp = st.tcp.get_or_insert_with(|| gf.tcp.clone()).clone();
     let udp = st.udp.get_or_insert_with(|| gf.udp.clone()).clone();
     let busy = app.is_busy("gf") || app.job_running();
-    let sw_w = ui.px(160.0);
+    let sw_label = if on { "Включён" } else { "Выключен" };
+    let sw_w = ui.px(52.0) + ui.tw(ui.font(14.0, true), sw_label);
     let ty = title(ui, x, y, "Игровой фильтр", "");
     let f = ui.font(13.0, false);
     let hb = ty + ui.para(x, ty, w - sw_w - ui.px(16.0), f, th.muted, "Обход на портах выше 1024 для адресов из IPSet. Без него игре помогают только порты 80 и 443");
-    let (_, sw) = ui.switch(id("gf-on"), x + w - sw_w, y, on, !busy, if on { "Включён" } else { "Выключен" });
+    let (_, sw) = ui.switch(id("gf-on"), x + w - sw_w, y, on, !busy, sw_label);
     let mut save: Option<(String, String)> = None;
     if let Some(v) = sw {
         save = Some((if v { app.pages.games.mode.clone() } else { "disabled".into() }, if v { "Игровой фильтр включён".into() } else { "Игровой фильтр выключен".into() }));
@@ -160,10 +168,9 @@ fn game_filter(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
             save = Some((m, format!("Игровой фильтр: {l}")));
         }
     }
-    let fl = ui.font(12.0, true);
-    let px_ = r.r() + ui.px(16.0);
+    let px_ = r.r() + ui.px(12.0);
     let open = app.pages.games.ports_open;
-    if ui.button(id("gf-ports"), px_, y + (r.h - ui.lh(fl)) / 2, if open { "Скрыть порты" } else { "Порты" }, Btn::Link, true, true).1 {
+    if ui.button(id("gf-ports"), px_, y + (r.h - ui.btn_h(false)) / 2, if open { "Скрыть порты" } else { "Настроить порты" }, Btn::Normal, true, false).1 {
         app.pages.games.ports_open = !open;
     }
     let mut b = r.b();
@@ -233,23 +240,7 @@ fn profile(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) 
     let ib = ui.px(28.0);
     // пресет обновился с новой версией — профиль можно привести к нему одной кнопкой
     let drift = pr.preset.as_deref().and_then(|id| presets::drift(id, &pr.domains, &pr.asns, &p.networks));
-    let mut name_w = w - ib - ui.px(8.0);
-    if let Some(d) = &drift {
-        let l = "Обновить";
-        let bw = ui.btn_w(l, true);
-        let bx = x + w - ib - ui.px(8.0) - bw;
-        let (br, go) = ui.button(id2(id("prof-sync"), &pr.id), bx, y + (ib - ui.btn_h(true)) / 2 - ui.px(2.0), l, Btn::Normal, !busy, true);
-        ui.tooltip(id2(id("prof-sync-tip"), &pr.id), br, &format!("Список игры обновился: {}.
-Ваши правки доменов и ASN в этом профиле заменятся актуальным списком", d.summary));
-        if go {
-            let msg = format!("{}: {}", pr.name, d.summary);
-            // свои подсети остаются, к ним добавляются новые из пресета
-            let networks = (!d.networks.is_empty()).then(|| [p.networks.as_slice(), &d.networks].concat().join("\n"));
-            patch(app, pr.id.clone(), ProfilePatch { domains: Some(d.domains.clone()), asns: Some(d.asns.clone()), networks, ..Default::default() }, Some(msg));
-        }
-        name_w = bx - x - ui.px(8.0);
-    }
-    ui.text_fit(x, y, name_w, fh, th.text, &pr.name);
+    ui.text_fit(x, y, w - ib - ui.px(8.0), fh, th.text, &pr.name);
     let dr = Rect::new(x + w - ib, y - ui.px(2.0), ib, ib);
     let dk = id2(id("prof-del"), &pr.id);
     let hot = ui.hover(dr);
@@ -295,6 +286,30 @@ fn profile(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) 
         }
         y = row.bottom() + ui.px(12.0);
     }
+    if let Some(d) = &drift {
+        let l = "Обновить список";
+        let pad = ui.px(12.0);
+        let bw = ui.icon_btn_w(l, true);
+        let tw = w - bw - 3 * pad;
+        let text = format!("Вышел новый список игры: {}", d.summary);
+        let th_ = ui.para_h(tw, f, &text);
+        let h = th_.max(ui.btn_h(true)) + ui.px(16.0);
+        ui.rrect(Rect::new(x, y, w, h), 8.0, th.sunk, Some(th.line));
+        let under = ui.under;
+        ui.under = th.sunk;
+        ui.para(x + pad, y + (h - th_) / 2, tw, f, th.text, &text);
+        let (br, go) = ui.icon_button(id2(id("prof-sync"), &pr.id), x + w - pad - bw, y + (h - ui.btn_h(true)) / 2, Icon::Refresh, l, Btn::Normal, !busy, true);
+        ui.under = under;
+        ui.tooltip(id2(id("prof-sync-tip"), &pr.id), br, "Домены и ASN профиля заменятся списком из каталога.
+Ваши подсети останутся");
+        if go {
+            let msg = format!("{}: {}", pr.name, d.summary);
+            // свои подсети остаются, к ним добавляются новые из пресета
+            let networks = (!d.networks.is_empty()).then(|| [p.networks.as_slice(), &d.networks].concat().join("\n"));
+            patch(app, pr.id.clone(), ProfilePatch { domains: Some(d.domains.clone()), asns: Some(d.asns.clone()), networks, ..Default::default() }, Some(msg));
+        }
+        y += h + ui.px(12.0);
+    }
     let (r, v) = ui.seg(id2(id("prof-route"), &pr.id), x, y, &PROFILE_ROUTES, &pr.route, !busy);
     if let Some(route) = v {
         let msg = format!("{}: {}", pr.name, route_label(&route));
@@ -314,20 +329,25 @@ fn profile(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) 
 
     let open = app.pages.games.forms.contains_key(&pr.id);
     if !open {
-        if ui.button(id2(id("prof-edit"), &pr.id), x, y, "Изменить", Btn::Link, !busy, true).1 {
+        let mut row = Row::new(ui, x, y, w);
+        let l = "Проверить подсети";
+        let (bx, by) = row.place(ui, ui.icon_btn_w(l, false), ui.btn_h(false));
+        let (r, go) = ui.icon_button(id2(id("prof-check"), &pr.id), bx, by, Icon::Check, l, Btn::Normal, !busy, false);
+        ui.tooltip(id2(id("prof-check-tip"), &pr.id), r, "Послушаю, к каким серверам подключается игра,\nи покажу подсети, которых нет в профиле");
+        if go {
+            start_check(app, &pr.id);
+        }
+        let l = "Домены и подсети";
+        let (bx, by) = row.place(ui, ui.icon_btn_w(l, false), ui.btn_h(false));
+        let (r, go) = ui.icon_button(id2(id("prof-edit"), &pr.id), bx, by, Icon::Edit, l, Btn::Normal, !busy, false);
+        ui.tooltip(id2(id("prof-edit-tip"), &pr.id), r, "Добавить или убрать домены, ASN и подсети игры вручную");
+        if go {
             app.pages.games.forms.insert(
                 pr.id.clone(),
                 Form { domains: pr.domains.join("\n"), asns: pr.asns.iter().map(|a| format!("AS{a}")).collect::<Vec<_>>().join(" "), networks: p.networks.join("\n") },
             );
         }
-        let l = "Проверить подсети";
-        let cx = x + ui.tw(ui.font(12.0, true), "Изменить") + ui.px(16.0);
-        let (r, go) = ui.button(id2(id("prof-check"), &pr.id), cx, y, l, Btn::Link, !busy, true);
-        ui.tooltip(id2(id("prof-check-tip"), &pr.id), r, "Послушаю, к каким серверам подключается игра,\nи покажу подсети, которых нет в профиле");
-        if go {
-            start_check(app, &pr.id);
-        }
-        return check(app, ui, x, r.b(), w, p);
+        return check(app, ui, x, row.bottom(), w, p);
     }
     let form = app.pages.games.forms.get_mut(&pr.id).unwrap();
     y = label(ui, x, y, "Домены");
@@ -341,7 +361,7 @@ fn profile(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) 
     ui.textarea(id2(id("pf-nets"), &pr.id), r, &mut form.networks, "", true);
     y = r.b() + ui.px(12.0);
     let mut row = Row::new(ui, x, y, w);
-    let small = true;
+    let small = false;
     let mut act = 0;
     for (i, (l, k)) in [("Сохранить", Btn::Solid), ("Отмена", Btn::Ghost), ("Удалить профиль", Btn::Danger)].into_iter().enumerate() {
         let (bx, by) = row.place(ui, ui.btn_w(l, small), ui.btn_h(small));
@@ -410,10 +430,10 @@ fn check(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) ->
         ui.text_fit(x, y, w, f, th.text, &last);
         y += ui.lh(f) + ui.px(12.0);
         let stopping = job.cancelled();
-        if ui.button(id("gc-stop"), x, y, if stopping { "Разбираю…" } else { "Готово" }, Btn::Solid, !stopping, true).1 {
+        if ui.button(id("gc-stop"), x, y, if stopping { "Разбираю…" } else { "Готово" }, Btn::Solid, !stopping, false).1 {
             job.cancel();
         }
-        return y + ui.btn_h(true);
+        return y + ui.btn_h(false);
     }
 
     let busy = app.is_busy("split") || app.is_busy("game-find") || app.job_running();
@@ -483,12 +503,17 @@ fn check(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) ->
 
     let mut row = Row::new(ui, x, y + ui.px(2.0), w);
     let mut act = 0;
-    let add = if nets.is_empty() { None } else { Some("Добавить выбранные") };
-    for (i, (l, k)) in [(add, Btn::Solid), (Some("Проверить ещё раз"), Btn::Normal), (Some("Закрыть"), Btn::Ghost)].into_iter().enumerate() {
-        let Some(l) = l else { continue };
-        let (bx, by) = row.place(ui, ui.btn_w(l, true), ui.btn_h(true));
-        if ui.button(id2(id("gc-btn"), l), bx, by, l, k, !busy || i == 2, true).1 {
-            act = i + 1;
+    if !nets.is_empty() {
+        let l = format!("Добавить {} {}", nets.len(), nets_word(nets.len()));
+        let (bx, by) = row.place(ui, ui.icon_btn_w(&l, false), ui.btn_h(false));
+        if ui.icon_button(id("gc-add"), bx, by, Icon::Plus, &l, Btn::Solid, !busy, false).1 {
+            act = 1;
+        }
+    }
+    for (i, (l, k)) in [("Проверить ещё раз", Btn::Normal), ("Закрыть", Btn::Ghost)].into_iter().enumerate() {
+        let (bx, by) = row.place(ui, ui.btn_w(l, false), ui.btn_h(false));
+        if ui.button(id2(id("gc-btn"), l), bx, by, l, k, !busy || i == 1, false).1 {
+            act = i + 2;
         }
     }
     match act {
@@ -538,8 +563,8 @@ fn missing_row(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, m: &Missing, 
     y += ui.para(ix, y, w - (ix - x), f, th.muted, &format!("{owner} · {ports}{more} · пакетов туда {}, обратно {}", fmt(m.sent as usize), fmt(m.recv as usize)));
     let note = match (route, m.way) {
         _ if m.recv == 0 && m.sent >= 5 => Some(("Сервер не отвечает", th.red)),
-        ("zapret", Way::Untouched) => Some(("Сейчас идёт мимо запрета", th.amber)),
-        ("zapret", Way::Direct) => Some(("Сейчас в исключениях запрета", th.amber)),
+        ("zapret", Way::Untouched) => Some(("Сейчас идёт мимо запрета", th.text)),
+        ("zapret", Way::Direct) => Some(("Сейчас в исключениях запрета", th.text)),
         ("direct", Way::Zapret) => Some(("Сейчас идёт через запрет", th.amber)),
         ("zapret", Way::Zapret) => Some(("Уже обходится по общему списку", th.faint)),
         _ => None,
@@ -565,14 +590,14 @@ fn catalog(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, profiles: &[Profi
         let b = card(app, ui, cx, col_y[ci], cw, |app, ui, x, y, w| {
             let fb = ui.font(14.0, true);
             let fs = ui.font(11.0, false);
-            let (conf, cc) = match p.confidence {
-                "high" => ("точный", th.green),
-                "medium" => ("проверен частично", th.amber),
-                _ => ("приблизительный", th.faint),
+            let conf = match p.confidence {
+                "high" => "точный список",
+                "medium" => "проверен частично",
+                _ => "приблизительный",
             };
             let cwid = ui.tw(fs, conf);
             ui.text_fit(x, y, w - cwid - ui.px(12.0), fb, th.text, p.name);
-            ui.text(x + w - cwid, y + ui.px(2.0), fs, cc, conf);
+            ui.text(x + w - cwid, y + ui.px(2.0), fs, th.faint, conf);
             let mut row = Row::new(ui, x, y + ui.lh(fb) + ui.px(8.0), w);
             row.h = ui.px(20.0);
             let shown = p.domains.len().min(3);
@@ -595,17 +620,18 @@ fn catalog(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, profiles: &[Profi
                 y += ui.para(x, y, w, f, th.muted, p.note) + ui.px(10.0);
             }
             if added {
-                let f = ui.font(13.0, true);
-                ui.text(x, y + (ui.btn_h(true) - ui.lh(f)) / 2, f, th.green, "В профилях");
+                let f = ui.font(13.0, false);
+                ui.icon(x, y + (ui.btn_h(true) - ui.px(16.0)) / 2, 16.0, th.muted, Icon::Tick);
+                ui.text(x + ui.px(22.0), y + (ui.btn_h(true) - ui.lh(f)) / 2, f, th.muted, "Добавлена");
                 if let Some(pv) = profiles.iter().find(|v| v.profile.preset.as_deref() == Some(p.id)) {
                     let bw = ui.btn_w("Убрать", true);
-                    if ui.button(id2(id("pre-rm"), p.id), x + w - bw, y, "Убрать", Btn::Ghost, !busy, true).1 {
+                    if ui.button(id2(id("pre-rm"), p.id), x + w - bw, y, "Убрать", Btn::Normal, !busy, true).1 {
                         remove_profile(app, pv);
                     }
                 }
             } else {
                 let l = if p.default_route == "direct" { "Добавить напрямую" } else { "Добавить через запрет" };
-                if ui.button(id2(id("pre-add"), p.id), x, y, l, Btn::Normal, !busy, true).1 {
+                if ui.icon_button(id2(id("pre-add"), p.id), x, y, Icon::Plus, l, Btn::Normal, !busy, true).1 {
                     let (pid, route, name) = (p.id, p.default_route, p.name);
                     app.run("split", move || api::preset_add(pid, Some(route)), move |app, r| {
                         app.apply_split(r);
@@ -621,20 +647,9 @@ fn catalog(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, profiles: &[Profi
 }
 
 fn custom_game(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
-    let th = ui.th;
-    let open = app.pages.games.custom_open;
-    let f = ui.font(14.0, true);
-    let hr = Rect::new(x, y, w, ui.lh(f));
-    if ui.click(id("custom-toggle"), hr) {
-        app.pages.games.custom_open = !open;
-    }
-    ui.icon(x, y + ui.px(2.0), 16.0, th.muted, if open { Icon::ChevronDown } else { Icon::ChevronRight });
-    ui.text(x + ui.px(20.0), y, f, th.text, "Своя игра");
-    if !open {
-        return hr.b();
-    }
+    let y = title(ui, x, y, "Своя игра", "") + ui.px(8.0);
     let st = &mut app.pages.games;
-    let mut y = label(ui, x, hr.b() + ui.px(16.0), "Название");
+    let mut y = label(ui, x, y, "Название");
     let r = Rect::new(x, y, w, ui.px(36.0));
     ui.edit(id("pf-name"), r, &mut st.name, "Например, Le Mans Ultimate", true);
     y = r.b() + ui.px(12.0);
@@ -653,7 +668,11 @@ fn custom_game(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     ui.textarea(id("pf-networks"), nr, &mut st.c_networks, "185.38.120.0/24\n2a05:d014::/32", true);
     y = nr.b() + ui.px(16.0);
     let can = !st.name.trim().is_empty() && !app.is_busy("split") && !app.job_running();
-    if ui.button(id("pf-create"), x, y, "Создать", Btn::Solid, can, false).1 {
+    let (r, go) = ui.icon_button(id("pf-create"), x, y, Icon::Plus, "Добавить игру", Btn::Solid, can, false);
+    if ui.button(id("pf-cancel"), r.r() + ui.px(8.0), y, "Отмена", Btn::Ghost, true, false).1 {
+        app.pages.games.custom_open = false;
+    }
+    if go {
         let st = &app.pages.games;
         let (n, nw, d, a) = (st.name.trim().to_string(), st.c_networks.clone(), st.c_domains.clone(), st.c_asns.clone());
         app.run("split", move || api::profile_add(&n, &nw, "zapret", &d, &a), |app, r| {
@@ -664,7 +683,7 @@ fn custom_game(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
             st.c_asns.clear();
             st.c_networks.clear();
             st.custom_open = false;
-            app.toast("Профиль создан");
+            app.toast("Игра добавлена");
         });
     }
     y + ui.btn_h(false)

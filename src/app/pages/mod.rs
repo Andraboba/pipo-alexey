@@ -48,6 +48,28 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     }
 }
 
+/// Высота закреплённой внизу полосы текущей вкладки (0 — полосы нет).
+/// Главная кнопка длинных вкладок живёт в ней, чтобы её не искать прокруткой.
+pub fn footer_h(app: &App, ui: &Ui) -> i32 {
+    let has = match app.tab {
+        Tab::Scan => scan::has_footer(app),
+        Tab::Evolve => evolve::has_footer(app),
+        Tab::Services => services::has_footer(app),
+        _ => false,
+    };
+    if has { ui.btn_h(false) + 2 * ui.px(14.0) } else { 0 }
+}
+
+/// Содержимое закреплённой полосы: (x, y) — левый верх ряда кнопок.
+pub fn footer(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) {
+    match app.tab {
+        Tab::Scan => scan::footer(app, ui, x, y, w),
+        Tab::Evolve => evolve::footer(app, ui, x, y, w),
+        Tab::Services => services::footer(app, ui, x, y, w),
+        _ => {}
+    }
+}
+
 /// Открыли вкладку — подгрузить её данные.
 pub fn on_tab(app: &mut App) {
     match app.tab {
@@ -75,18 +97,18 @@ pub struct Step {
 
 pub const TOUR: &[Step] = &[
     Step { tab: None, title: "Привет, это Пипо Алексей", text: "Он включает обход блокировок (zapret), поднимает прокси для Telegram и решает, какой трафик пускать через обход, а какой напрямую. Покажу за минуту, где что лежит." },
-    Step { tab: Some(Tab::Panel), title: "Пульт: служба запрета", text: "Лампа показывает, работает ли обход. Выберите стратегию, нажмите «Установить службу», потом «Запустить». Стратегий много, из двух наборов — Flowseal и kinlay0; какая лучше у вас, покажет «Подбор»." },
+    Step { tab: Some(Tab::Panel), title: "Пульт: служба запрета", text: "Лампа показывает, работает ли обход. Выберите стратегию, нажмите «Установить службу», потом «Запустить». Стратегий много, из двух наборов: Flowseal и kinlay0. Какая лучше у вас, покажет «Подбор»." },
     Step { tab: Some(Tab::Panel), title: "Маршруты", text: "Что идёт через запрет (жёлтым) и что напрямую (бирюзовым). Правила для своих сайтов и игр добавляются во вкладках «Сплит» и «Игры»." },
-    Step { tab: Some(Tab::Panel), title: "Лампы вверху", text: "Состояние запрета и прокси Telegram видно с любой вкладки. Клик открывает нужную вкладку, а правая кнопка — меню, где их можно сразу включить или выключить." },
-    Step { tab: Some(Tab::Scan), title: "Подбор стратегии", text: "Не знаете, какую стратегию выбрать, или сайт не открывается — запустите подбор. Он проверит все стратегии на нужных сайтах и покажет, какие работают." },
-    Step { tab: Some(Tab::Telegram), title: "Прокси Telegram", text: "Запустите прокси и нажмите «Открыть в Telegram» — Telegram Desktop сам добавит его в настройки. Автозапуск включит прокси при входе в Windows." },
-    Step { tab: Some(Tab::Services), title: "Сервисы", text: "ChatGPT, Gemini и другие сами закрыли доступ из России — тут запрет не поможет. Эта вкладка направляет их через обратные прокси с помощью файла hosts." },
-    Step { tab: Some(Tab::Games), title: "Игры", text: "Заблокированную игру — через запрет, незаблокированную — напрямую, чтобы обход не трогал её пинг. Готовые профили есть в каталоге ниже." },
+    Step { tab: Some(Tab::Panel), title: "Лампы вверху", text: "Состояние запрета и прокси Telegram видно с любой вкладки. Клик открывает нужную вкладку, а правая кнопка открывает меню, где их можно сразу включить или выключить." },
+    Step { tab: Some(Tab::Scan), title: "Подбор стратегии", text: "Не знаете, какую стратегию выбрать, или сайт не открывается? Запустите подбор. Он проверит все стратегии на нужных сайтах и покажет, какие работают." },
+    Step { tab: Some(Tab::Telegram), title: "Прокси Telegram", text: "Запустите прокси и нажмите «Открыть в Telegram»: Telegram Desktop сам добавит его в настройки. Автозапуск включит прокси при входе в Windows." },
+    Step { tab: Some(Tab::Services), title: "Сервисы", text: "ChatGPT, Gemini и другие сами закрыли доступ из России, тут запрет не поможет. Эта вкладка направляет их через обратные прокси с помощью файла hosts." },
+    Step { tab: Some(Tab::Games), title: "Игры", text: "Заблокированную игру пустите через запрет, незаблокированную напрямую, чтобы обход не трогал её пинг. Игра всё равно не подключается? Нажмите в её карточке «Проверить подсети»." },
     Step { tab: Some(Tab::Split), title: "Сплит", text: "Свои правила для сайтов и стран: что пускать через запрет, а что напрямую. Домен охватывает все поддомены." },
     Step { tab: Some(Tab::Diag), title: "Диагностика", text: "Проверяет, не подменяет ли провайдер DNS, и находит шифрованный DNS, который у вас работает. В системе ничего не меняет." },
-    Step { tab: Some(Tab::Evolve), title: "Эволюция", text: "Сам ищет новую стратегию под вашего провайдера: скрещивает и мутирует лучшие. Долго — удобно запустить на ночь." },
+    Step { tab: Some(Tab::Evolve), title: "Эволюция", text: "Сам ищет новую стратегию под вашего провайдера: скрещивает и мутирует лучшие. Это долго, удобно запустить на ночь." },
     Step { tab: Some(Tab::Updates), title: "Обновления", text: "Новые версии запрета (Flowseal и стратегий kinlay0), прокси Telegram и списков блокировок. Когда что-то вышло, на пункте меню появится точка." },
-    Step { tab: None, title: "Значок в трее", text: "Крестик не закрывает Пипо Алексея, а прячет его в трей — к часам. Правая кнопка по значку включает и выключает запрет и прокси Telegram, «Выход» там же закрывает программу совсем." },
+    Step { tab: None, title: "Значок в трее", text: "Крестик не закрывает Пипо Алексея, а прячет его в трей, к часам. Правая кнопка по значку включает и выключает запрет и прокси Telegram, «Выход» там же закрывает программу совсем." },
     Step { tab: Some(Tab::Settings), title: "Готово", text: "Здесь можно выбрать тёмную или светлую тему, масштаб интерфейса и пройти этот гайд ещё раз. Начать стоит с «Пульта»: выбрать стратегию и запустить запрет." },
 ];
 
@@ -106,6 +128,27 @@ pub fn card(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, f: impl FnOnce(&
     let r = Rect::new(x, y, w, bottom - y + pad);
     ui.end_card(idx, r);
     r.b()
+}
+
+/// Две карточки рядом с общей нижней границей; в узком окне — одна под другой.
+#[allow(clippy::too_many_arguments)]
+pub fn card_pair(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, left: fn(&mut App, &mut Ui, i32, i32, i32) -> i32, right: fn(&mut App, &mut Ui, i32, i32, i32) -> i32) -> i32 {
+    let gap = ui.px(GAP);
+    if !two_cols(ui, w) {
+        let y = card(app, ui, x, y, w, left) + gap;
+        return card(app, ui, x, y, w, right);
+    }
+    let pad = ui.px(20.0);
+    let (c, _) = cols2(ui, w);
+    let x2 = x + c + gap;
+    let li = ui.begin_card();
+    let a = left(app, ui, x + pad, y + pad, c - 2 * pad);
+    let ri = ui.begin_card();
+    let b = right(app, ui, x2 + pad, y + pad, c - 2 * pad);
+    let h = a.max(b) + pad - y;
+    ui.end_card(li, Rect::new(x, y, c, h));
+    ui.end_card(ri, Rect::new(x2, y, c, h));
+    y + h
 }
 
 /// Заголовок карточки (15 px) и необязательная подпись мельче справа. Возвращает низ.
@@ -272,8 +315,8 @@ pub fn job_console(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, job: &Job
         let running = g.state == JState::Running;
         let suffix = match g.state {
             JState::Running => "…",
-            JState::Done => " — готово",
-            JState::Error => " — ошибка",
+            JState::Done => ": готово",
+            JState::Error => ": ошибка",
         };
         let y = title(ui, x, y, &format!("{}{}", g.kind.title(), suffix), "");
         let pw = ui.px(200.0);
@@ -302,7 +345,7 @@ pub fn job_console(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, job: &Job
             }
             let c = match l.level {
                 Level::Ok => th.green,
-                Level::Warn => th.amber,
+                Level::Warn => th.text,
                 Level::Error => th.red,
                 Level::Debug => th.faint,
                 Level::Info => th.muted,

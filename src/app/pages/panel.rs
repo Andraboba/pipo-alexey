@@ -3,10 +3,10 @@
 use crate::app::{tg_view, zapret_view, App, Tab};
 use crate::core::api;
 use crate::core::zapret::KINLAY_TAG;
-use crate::ui::gfx::Rect;
+use crate::ui::gfx::{Icon, Rect};
 use crate::ui::ui::{id, Btn, Item, Ui};
 
-use super::{card, cols2, domains, fmt, hint, kv, label, nets, title, two_cols, GAP};
+use super::{card, card_pair, cols2, domains, fmt, hint, kv, label, nets, title, two_cols, GAP};
 
 #[derive(Default)]
 pub struct State {
@@ -18,15 +18,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let gap = ui.px(GAP);
     let mut y = card(app, ui, x, y, w, engine) + gap;
     y = card(app, ui, x, y, w, routes) + gap;
-    let (c1, c2) = cols2(ui, w);
-    if two_cols(ui, w) {
-        let a = card(app, ui, x, y, c1, games);
-        let b = card(app, ui, x + c1 + gap, y, c2, ipset);
-        y = a.max(b) + gap;
-    } else {
-        y = card(app, ui, x, y, w, games) + gap;
-        y = card(app, ui, x, y, w, ipset) + gap;
-    }
+    y = card_pair(app, ui, x, y, w, games, ipset) + gap;
     card(app, ui, x, y, w, tg_mini)
 }
 
@@ -68,7 +60,8 @@ fn engine(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let bw: i32 = btns.iter().map(|b| ui.btn_w(b.0, false) + ui.px(8.0)).sum();
     let wide = w - ui.px(60.0) > bw + ui.px(240.0);
     let sub_w = if wide { w - ui.px(60.0) - bw - ui.px(16.0) } else { w - ui.px(60.0) };
-    let sub_h = ui.para(tx, y + ui.lh(fe) + ui.px(34.0), sub_w, fs, th.faint, &view.sub);
+    // стратегия и так стоит в поле ниже — здесь только то, чего там не видно
+    let sub_h = if installed { ui.px(4.0) } else { ui.para(tx, y + ui.lh(fe) + ui.px(34.0), sub_w, fs, th.faint, &view.sub) };
     let head_b = y + ui.lh(fe) + ui.px(34.0) + sub_h;
     let mut bx = if wide { x + w - bw + ui.px(8.0) } else { tx };
     let by = if wide { y + (head_b - y - ui.btn_h(false)) / 2 } else { head_b + ui.px(12.0) };
@@ -95,7 +88,10 @@ fn engine(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let strategy = st.strategy.clone();
     let (c1, c2) = cols2(ui, w);
     let two = two_cols(ui, w);
-    let ly = label(ui, x, y, "Стратегия");
+    let ly = match z.strategy.as_deref().filter(|s| installed && *s != strategy) {
+        Some(s) => label(ui, x, y, &format!("Стратегия · в службе сейчас {s}")),
+        None => label(ui, x, y, "Стратегия"),
+    };
     let mut items = Vec::new();
     let flow: Vec<&String> = z.strategies.iter().filter(|s| !s.ends_with(KINLAY_TAG)).collect();
     let kin: Vec<&String> = z.strategies.iter().filter(|s| s.ends_with(KINLAY_TAG)).collect();
@@ -113,16 +109,16 @@ fn engine(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     if let Some(v) = ui.select(id("strategy"), sr, &items, &strategy, !z.strategies.is_empty()) {
         app.pages.panel.strategy = v;
     }
-    let (r1, inst) = ui.button(id("install"), sr.r() + ui.px(8.0), ly, inst_label, Btn::Normal, !strategy.is_empty() && !busy, false);
+    let (r1, inst) = ui.button(id("install"), sr.r() + ui.px(8.0), ly, inst_label, if installed { Btn::Normal } else { Btn::Solid }, !strategy.is_empty() && !busy, false);
     if ui.button(id("to-scan"), r1.r() + ui.px(8.0), ly, "Подбор", Btn::Normal, true, false).1 {
         app.go(Tab::Scan);
     }
     if inst {
         let s = strategy.clone();
         let (t, body, ok) = if installed {
-            (format!("Переключить службу на «{s}»?"), "Аргументы службы пересоберутся из выбранного .bat. Если запрет работает — перезапустите его после этого.".to_string(), "Переключить")
+            (format!("Переключить службу на «{s}»?"), "Аргументы службы пересоберутся из выбранного .bat. Если запрет работает, перезапустите его после этого.".to_string(), "Переключить")
         } else {
-            (format!("Установить службу со стратегией «{s}»?"), "Служба будет создана без автозапуска и не запустится сама — включите её кнопкой «Запустить», когда понадобится.".to_string(), "Установить")
+            (format!("Установить службу со стратегией «{s}»?"), "Служба будет создана без автозапуска и не запустится сама. Включите её кнопкой «Запустить», когда понадобится.".to_string(), "Установить")
         };
         app.confirm(t, body, ok, false, move |app| {
             let s2 = s.clone();
@@ -135,7 +131,7 @@ fn engine(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
             });
         });
     }
-    let left_b = hint(ui, x, ly + ui.px(36.0) + ui.px(4.0), c1, "Стратегии двух наборов: Flowseal и kinlay0 (если установлен). Не знаете, какую выбрать, или сайт не открывается — «Подбор» проверит все на нужных сайтах");
+    let left_b = hint(ui, x, ly + ui.px(36.0) + ui.px(4.0), c1, "Не знаете, какую выбрать, или сайт не открывается? «Подбор» проверит все стратегии на нужных сайтах");
     let (ax, ay) = if two { (x + c1 + ui.px(GAP), y) } else { (x, left_b) };
     let ay2 = label(ui, ax, ay, "Автозапуск запрета");
     let sw_label = if !installed { "Служба не установлена" } else if z.autostart { "Включён" } else { "Выключен" };
@@ -146,7 +142,7 @@ fn engine(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
             app.toast(if on { "Автозапуск запрета включён" } else { "Автозапуск запрета выключен" });
         });
     }
-    let right_b = hint(ui, ax, ay2 + ui.px(28.0), c2, "Выключен — запрет стартует только по кнопке «Запустить»");
+    let right_b = hint(ui, ax, ay2 + ui.px(28.0), c2, if z.autostart { "Запрет запускается вместе с Windows" } else { "Запрет стартует только по кнопке «Запустить»" });
     y = if two { left_b.max(right_b) } else { right_b };
 
     // низ: наборы и удаление службы
@@ -160,12 +156,13 @@ fn engine(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         .collect();
     let foot = if packs.is_empty() { z.dir.clone() } else { packs.join("  |  ") };
     let fm = ui.mono(12.0);
-    let del_w = if installed { ui.tw(ui.font(12.0, true), "Удалить службу") + ui.px(16.0) } else { 0 };
-    let fh_ = ui.para(x, y, w - del_w, fm, th.faint, &foot);
+    let del_w = if installed { ui.icon_btn_w("Удалить службу", true) + ui.px(16.0) } else { 0 };
+    let foot_h = ui.para_h(w - del_w, fm, &foot);
+    let row_h = foot_h.max(if installed { ui.btn_h(true) } else { 0 });
+    ui.para(x, y + (row_h - foot_h) / 2, w - del_w, fm, th.faint, &foot);
     if installed {
-        let fl = ui.font(12.0, true);
-        let lx = x + w - ui.tw(fl, "Удалить службу");
-        let (br, del) = ui.button(id("remove"), lx, y, "Удалить службу", Btn::LinkDanger, !busy, true);
+        let lx = x + w - ui.icon_btn_w("Удалить службу", true);
+        let (br, del) = ui.icon_button(id("remove"), lx, y + (row_h - ui.btn_h(true)) / 2, Icon::Trash, "Удалить службу", Btn::Normal, !busy, true);
         // остановленная служба всё равно зарегистрирована в Windows — поэтому кнопка видна и тогда
         ui.tooltip(id("remove"), br, "Убирает службу zapret из Windows (она есть, даже когда запрет выключен) и драйвер WinDivert.
 Папки запрета и ваши списки остаются. Чтобы вернуть — выберите стратегию.");
@@ -184,13 +181,12 @@ fn engine(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
             );
         }
     }
-    y + fh_
+    y + row_h
 }
 
 // ---------- маршруты ----------
 
 pub struct Flow {
-    pub key: String,
     pub what: String,
     pub sub: String,
     pub n: usize,
@@ -202,23 +198,23 @@ pub fn flows_for(split: &crate::core::split::Snapshot, route: &str, ipset_mode: 
     let mut out = Vec::new();
     if route == "zapret" && split.base_size > 0 {
         let on = ipset_mode == "loaded";
-        out.push(Flow { key: "base".into(), what: "Списки Flowseal".into(), sub: if on { String::new() } else { "IPSet выключен".into() }, n: if on { split.base_size } else { 0 }, nets: true });
+        out.push(Flow { what: "Списки Flowseal".into(), sub: if on { String::new() } else { "IPSet выключен".into() }, n: if on { split.base_size } else { 0 }, nets: true });
     }
     for p in split.profiles.iter().filter(|p| p.profile.route == route) {
         let nd = p.profile.domains.len();
-        out.push(Flow { key: format!("p{}", p.profile.id), what: p.profile.name.clone(), sub: if nd > 0 { format!("+ {nd} {}", domains(nd)) } else { String::new() }, n: p.total, nets: true });
+        out.push(Flow { what: p.profile.name.clone(), sub: if nd > 0 { format!("+ {nd} {}", domains(nd)) } else { String::new() }, n: p.total, nets: true });
     }
     for r in split.rules.iter().filter(|r| r.rule.enabled && r.rule.kind == "geo" && r.rule.route == route) {
-        out.push(Flow { key: format!("g{}", r.rule.id), what: country(&r.rule.value), sub: "GeoIP".into(), n: r.size.unwrap_or(0), nets: true });
+        out.push(Flow { what: country(&r.rule.value), sub: "GeoIP".into(), n: r.size.unwrap_or(0), nets: true });
     }
     let own: Vec<_> = split.rules.iter().filter(|r| r.rule.enabled && r.rule.route == route && r.rule.kind != "geo").collect();
     let dom = own.iter().filter(|r| r.rule.kind == "domain").count();
     let ip = own.iter().filter(|r| r.rule.kind == "ip").count();
     if dom > 0 {
-        out.push(Flow { key: "dom".into(), what: "Свои домены".into(), sub: String::new(), n: dom, nets: false });
+        out.push(Flow { what: "Свои домены".into(), sub: String::new(), n: dom, nets: false });
     }
     if ip > 0 {
-        out.push(Flow { key: "ip".into(), what: "Свои IP".into(), sub: String::new(), n: ip, nets: true });
+        out.push(Flow { what: "Свои IP".into(), sub: String::new(), n: ip, nets: true });
     }
     out
 }
@@ -240,86 +236,73 @@ fn routes(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let z = flows_for(split, "zapret", &mode);
     let d = flows_for(split, "direct", &mode);
     let (nz, nd) = (net_total(&z), net_total(&d));
-    let base = z.iter().find(|f| f.key == "base").map(|f| f.n).unwrap_or(0);
     let dom_z = split.rules.iter().filter(|r| r.rule.enabled && r.rule.kind == "domain" && r.rule.route == "zapret").count()
         + split.profiles.iter().filter(|p| p.profile.route == "zapret").map(|p| p.profile.domains.len()).sum::<usize>();
     let sub = format!("через запрет {} {} и {} {} · напрямую {}", fmt(nz), nets(nz), fmt(dom_z), domains(dom_z), fmt(nd));
     let mut y = title(ui, x, y, "Маршруты", &sub) + ui.px(12.0);
-    // полоса долей
-    let bar = Rect::new(x, y, w, ui.px(8.0));
-    ui.rrect(bar, 4.0, th.raised, None);
-    let total = (nz + nd).max(1) as f64;
-    let mut bx = x;
-    for (n, c, tip) in [(base, th.amber, "Списки Flowseal"), (nz - base, th.amber.with_alpha(0.55), "Игры и ваши правила через запрет"), (nd, th.teal, "Напрямую")] {
-        if n == 0 {
-            continue;
+    // полоса долей: янтарное — через запрет, бирюзовое — напрямую
+    let bar = Rect::new(x, y, w, ui.px(12.0));
+    let gap = ui.px(3.0);
+    let total = (nz + nd) as f64;
+    if nz + nd == 0 {
+        ui.rrect(bar, 4.0, th.raised, None);
+    } else {
+        let min = ui.px(6.0);
+        let zw = if nd == 0 { w } else if nz == 0 { 0 } else { ((w - gap) as f64 * nz as f64 / total).round().clamp(min as f64, (w - gap - min) as f64) as i32 };
+        let dx = if zw > 0 { zw + gap } else { 0 };
+        for (sx, sw, n, c, name) in [(0, zw, nz, th.amber, "Через запрет"), (dx, w - dx, nd, th.teal, "Напрямую")] {
+            if n > 0 {
+                let seg = Rect::new(x + sx, y, sw, bar.h);
+                ui.rrect(seg, 4.0, c, None);
+                ui.tooltip(id(name), seg, &format!("{name}: {} {}", fmt(n), nets(n)));
+            }
         }
-        let bw = ((w as f64) * n as f64 / total).round() as i32;
-        let seg = Rect::new(bx, y, bw.max(ui.px(2.0)), bar.h);
-        ui.rect(seg, c);
-        ui.tooltip(id(tip), seg, tip);
-        bx += bw;
     }
-    y += bar.h + ui.px(16.0);
-    let (c1, c2) = cols2(ui, w);
+    y += bar.h + ui.px(20.0);
+    let (c1, _) = cols2(ui, w);
     if two_cols(ui, w) {
-        let a = lane(ui, x, y, c1, "zapret", "Через запрет", &z);
-        let b = lane(ui, x + c1 + ui.px(GAP), y, c2, "direct", "Напрямую", &d);
+        let gap = ui.px(32.0);
+        let a = lane(ui, x, y, c1 - (gap - ui.px(GAP)) / 2, "zapret", "Через запрет", &z);
+        let x2 = x + c1 + ui.px(GAP) + (gap - ui.px(GAP)) / 2;
+        let b = lane(ui, x2, y, x + w - x2, "direct", "Напрямую", &d);
         a.max(b)
     } else {
         let a = lane(ui, x, y, w, "zapret", "Через запрет", &z);
-        lane(ui, x, a + ui.px(12.0), w, "direct", "Напрямую", &d)
+        lane(ui, x, a + ui.px(20.0), w, "direct", "Напрямую", &d)
     }
 }
 
+/// Один маршрут: цветная метка, название, итог и строки «что — сколько».
 fn lane(ui: &mut Ui, x: i32, y: i32, w: i32, route: &str, name: &str, flows: &[Flow]) -> i32 {
     let th = ui.th;
     let c = if route == "zapret" { th.amber } else { th.teal };
-    let idx = ui.reserve();
-    let pad = ui.px(14.0);
-    let (ix, iw) = (x + pad, w - 2 * pad);
-    let mut cy = y + pad;
-    let fb = ui.font(13.0, true);
+    let fb = ui.font(14.0, true);
     let f = ui.font(13.0, false);
     let fs = ui.font(12.0, false);
-    let under = ui.under;
-    ui.under = th.panel;
-    ui.text(ix, cy, fb, c, name);
+    let d = ui.px(8.0);
+    ui.rrect(Rect::new(x, y + (ui.lh(fb) - d) / 2, d, d), 2.0, c, None);
+    ui.text(x + d + ui.px(8.0), y, fb, th.text, name);
     let total = net_total(flows);
     if total > 0 {
-        ui.text_right(ix + iw, cy, f, th.muted, &format!("{} {}", fmt(total), nets(total)));
+        ui.text_right(x + w, y, fb, th.text, &format!("{} {}", fmt(total), nets(total)));
     }
-    cy += ui.lh(fb) + ui.px(10.0);
-    let max = flows.iter().filter(|f| f.nets).map(|f| f.n).max().unwrap_or(1).max(1);
+    let mut y = y + ui.lh(fb) + ui.px(8.0);
+    ui.hline(x, y, w, th.line2);
+    y += ui.px(8.0);
     if flows.is_empty() {
-        cy += ui.para(ix, cy, iw, f, th.faint, "Ничего — добавьте правило во вкладке «Сплит»");
+        return y + ui.para(x, y, w, f, th.faint, "Пока пусто. Добавьте правило во вкладке «Сплит»");
     }
     for fl in flows {
         let n = format!("{} {}", fmt(fl.n), if fl.nets { nets(fl.n) } else { domains(fl.n) });
         let nw = ui.tw(f, &n);
-        let ww = ui.text(ix, cy, f, th.text, &ui.fonts.ellipsize(f, &fl.what, iw - nw - ui.px(80.0)));
+        let ww = ui.text(x, y, f, th.text, &ui.fonts.ellipsize(f, &fl.what, w - nw - ui.px(80.0)));
         if !fl.sub.is_empty() {
-            ui.text(ix + ww + ui.px(8.0), cy + (ui.lh(f) - ui.lh(fs)) / 2, fs, th.faint, &fl.sub);
+            ui.text(x + ww + ui.px(8.0), y + (ui.lh(f) - ui.lh(fs)) / 2, fs, th.faint, &fl.sub);
         }
-        ui.text_right(ix + iw, cy, f, th.muted, &n);
-        cy += ui.lh(f) + ui.px(4.0);
-        if fl.nets {
-            let mr = Rect::new(ix, cy, iw, ui.px(4.0));
-            ui.rrect(mr, 2.0, th.line, None);
-            let mw = ((iw as f64) * fl.n as f64 / max as f64).max(1.0) as i32;
-            ui.rrect(Rect::new(ix, cy, mw.max(ui.px(4.0)), mr.h), 2.0, c, None);
-            cy += mr.h + ui.px(8.0);
-        } else {
-            cy += ui.px(4.0);
-        }
+        ui.text_right(x + w, y, f, th.muted, &n);
+        y += ui.lh(f) + ui.px(8.0);
     }
-    let r = Rect::new(x, y, w, cy - y + pad - ui.px(4.0));
-    let rad = ui.px(10.0);
-    // 60-30-10: карточка нейтральная, акцент — только полоска слева и шкалы
-    ui.fill_reserved(idx, crate::ui::gfx::Cmd::RRect(r, rad, th.panel, Some((th.line, ui.px(1.0).max(1)))));
-    ui.rrect(Rect::new(r.x, r.y + rad, ui.px(3.0).max(2), r.h - 2 * rad), 1.5, c, None);
-    ui.under = under;
-    r.b()
+    y - ui.px(8.0)
 }
 
 // ---------- игры, IPSet, TG ----------
@@ -370,7 +353,7 @@ fn ipset(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     kv(ui, x, r.b(), w, &[
         ("По списку", "база Flowseal и ваши «через запрет»".into()),
         ("Никакие", "IP-обход выключен, работают только домены".into()),
-        ("Все", "любой IP кроме исключений — для отладки".into()),
+        ("Все", "любой IP, кроме исключений (для отладки)".into()),
     ])
 }
 

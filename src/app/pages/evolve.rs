@@ -4,9 +4,9 @@ use std::collections::BTreeSet;
 
 use crate::app::{App, Tab};
 use crate::core::api::{self, EvolveInfo};
-use crate::core::evolve::{Summary, Top};
+use crate::core::evolve::{Hist, Summary, Top};
 use crate::core::jobs::{Job, Kind, Output, State as JState};
-use crate::ui::gfx::Rect;
+use crate::ui::gfx::{Icon, Rect};
 use crate::ui::ui::{id, id2, set_clipboard, Btn, Ui};
 
 use super::scan::target_picker;
@@ -22,6 +22,8 @@ pub struct State {
     dpi: bool,
     hours: Option<u32>,
     code: String,
+    /// раскрыт ли список целей в результате
+    names_open: bool,
 }
 
 pub fn load(app: &mut App) {
@@ -63,7 +65,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         let y = intro(ui, x, y, w, "Эволюция стратегий", "") + ui.px(12.0);
         return card(app, ui, x, y, w, |app, ui, x, y, w| {
             let f = ui.font(14.0, false);
-            let y = y + ui.para(x, y, w, f, ui.th.text, "Эволюция собирает стратегии из шагов на Lua и фейков набора kinlay0 — установите его, это пара минут.") + ui.px(12.0);
+            let y = y + ui.para(x, y, w, f, ui.th.text, "Эволюция собирает стратегии из шагов на Lua и фейков набора kinlay0. Установите его, это пара минут") + ui.px(12.0);
             if ui.button(id("evo-install"), x, y, "Установить kinlay0", Btn::Solid, true, false).1 {
                 app.go(Tab::Updates);
             }
@@ -82,16 +84,16 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let running = job.as_ref().is_some_and(|j| j.state() == JState::Running);
 
     if !running {
-        let (c1, c2) = cols2(ui, w);
-        if two_cols(ui, w) {
-            let a = card(app, ui, x, y, c1, picker);
-            let b = right_stack(app, ui, x + c1 + gap, y, c2);
-            y = a.max(b) + gap;
-        } else {
-            y = card(app, ui, x, y, w, picker) + gap;
-            y = right_stack(app, ui, x, y, w) + gap;
+        let two = two_cols(ui, w);
+        let (c1, _) = cols2(ui, w);
+        let mut col_y = [y, y];
+        // каждая карточка — в более короткую колонку, чтобы под ней не оставалась дыра
+        let cards: [fn(&mut App, &mut Ui, i32, i32, i32) -> i32; 4] = [picker, own_targets, freeze, hours];
+        for f in cards {
+            let ci = usize::from(two && col_y[1] < col_y[0]);
+            col_y[ci] = card(app, ui, x + ci as i32 * (c1 + gap), col_y[ci], c1, f) + gap;
         }
-        y = card(app, ui, x, y, w, bar) + gap;
+        y = col_y[0].max(col_y[1]);
         y = card(app, ui, x, y, w, import_card) + gap;
     }
     let live = job.as_ref().filter(|_| running).and_then(|j| match &j.lock().result {
@@ -115,35 +117,47 @@ fn picker(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     target_picker(ui, x, y, w, &info.targets, &mut st.picked, false)
 }
 
-fn right_stack(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
-    let gap = ui.px(GAP);
-    let y = card(app, ui, x, y, w, |app, ui, x, y, w| {
-        let y = title(ui, x, y, "Свои цели", "");
-        let y = hint(ui, x, y, w, "Сайты, которые у вас не открываются, — по одному в строке. Нужен хотя бы один заблокированный");
-        let r = Rect::new(x, y, w, ui.px(120.0));
-        ui.textarea(id("evo-custom"), r, &mut app.pages.evolve.custom, "youtube.com\nx.com", true);
-        r.b()
-    }) + gap;
-    let y = card(app, ui, x, y, w, |app, ui, x, y, w| {
-        let (_, v) = ui.switch(id("evo-dpi"), x, y, app.pages.evolve.dpi, true, "Проверка заморозки 16–20 КБ");
-        if let Some(v) = v {
-            app.pages.evolve.dpi = v;
-        }
-        let f = ui.font(13.0, false);
-        let yy = y + ui.px(32.0);
-        yy + ui.para(x, yy, w, f, ui.th.muted, "36 серверов hyperion-cs — дольше каждая проверка, зато видно замедление Cloudflare и YouTube")
-    }) + gap;
-    card(app, ui, x, y, w, |app, ui, x, y, w| {
-        let y = title(ui, x, y, "Сколько искать", "") + ui.px(8.0);
-        let h = app.pages.evolve.hours.unwrap_or(6).to_string();
-        let (r, v) = ui.seg(id("evo-hours"), x, y, &[("1", "1 ч"), ("3", "3 ч"), ("6", "6 ч"), ("8", "8 ч")], &h, true);
-        if let Some(v) = v {
-            app.pages.evolve.hours = v.parse().ok();
-        }
-        let f = ui.font(13.0, false);
-        let yy = r.b() + ui.px(10.0);
-        yy + ui.para(x, yy, w, f, ui.th.muted, "Один вариант — около 10 секунд, за час ~350. Найдёт стратегию, которая чинит всё и ничего не ломает, — остановится раньше")
-    })
+fn own_targets(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
+    let y = title(ui, x, y, "Свои цели", "");
+    let y = hint(ui, x, y, w, "Сайты, которые у вас не открываются, по одному в строке. Нужен хотя бы один заблокированный");
+    let r = Rect::new(x, y, w, ui.px(120.0));
+    ui.textarea(id("evo-custom"), r, &mut app.pages.evolve.custom, "youtube.com\nx.com", true);
+    r.b()
+}
+
+fn freeze(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
+    let (_, v) = ui.switch(id("evo-dpi"), x, y, app.pages.evolve.dpi, true, "Проверка заморозки 16–20 КБ");
+    if let Some(v) = v {
+        app.pages.evolve.dpi = v;
+    }
+    let f = ui.font(13.0, false);
+    let yy = y + ui.px(32.0);
+    yy + ui.para(x, yy, w, f, ui.th.muted, "36 серверов hyperion-cs. Каждая проверка дольше, зато видно замедление Cloudflare и YouTube")
+}
+
+fn hours(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
+    let y = title(ui, x, y, "Сколько искать", "") + ui.px(8.0);
+    let h = app.pages.evolve.hours.unwrap_or(6).to_string();
+    let (r, v) = ui.seg(id("evo-hours"), x, y, &[("1", "1 ч"), ("3", "3 ч"), ("6", "6 ч"), ("8", "8 ч")], &h, true);
+    if let Some(v) = v {
+        app.pages.evolve.hours = v.parse().ok();
+    }
+    let f = ui.font(13.0, false);
+    let yy = r.b() + ui.px(10.0);
+    yy + ui.para(x, yy, w, f, ui.th.muted, "За час проверяется около 350 вариантов. Если найдётся стратегия, которая чинит всё и ничего не ломает, поиск закончится раньше")
+}
+
+fn is_running(app: &App) -> bool {
+    app.job.as_ref().is_some_and(|j| j.kind() == Kind::Evolve && j.state() == JState::Running)
+}
+
+/// Во время поиска полосы нет: «Остановить» стоит наверху, рядом с ходом поиска.
+pub fn has_footer(app: &App) -> bool {
+    app.pages.evolve.info.as_ref().is_some_and(|i| i.kinlay0) && !is_running(app)
+}
+
+pub fn footer(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) {
+    bar(app, ui, x, y, w);
 }
 
 fn bar(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
@@ -176,7 +190,7 @@ fn start(app: &mut App, resume: bool) {
     let until = crate::core::now() + hours as f64 * 3600.0;
     let (_, _, _, h, mi) = crate::core::local_from_unix(until);
     let title = if resume { format!("Продолжить поиск ещё {hours} ч?") } else { format!("Искать стратегию {hours} ч, до {h:02}:{mi:02}?") };
-    let mut body = "• Запрет остановится; всё это время winws2 запускается с разными вариантами по нескольку секунд, интернет будет то работать, то нет. Можно ложиться спать.\n• Компьютер не уснёт, пока идёт поиск. Не закрывайте Пипо Алексея.\n• Пропадёт интернет — поиск подождёт, а не испортит результаты.\n• В конце служба вернётся как была. Найденное ничего не меняет само: утром выберите стратегию и нажмите «Применить».".to_string();
+    let mut body = "• Запрет остановится; всё это время winws2 запускается с разными вариантами по нескольку секунд, интернет будет то работать, то нет. Можно ложиться спать.\n• Компьютер не уснёт, пока идёт поиск. Не закрывайте Пипо Алексея.\n• Пропадёт интернет, поиск подождёт, а не испортит результаты.\n• В конце служба вернётся как была. Найденное ничего не меняет само: утром выберите стратегию и нажмите «Применить».".to_string();
     if resume {
         body += "\n• Продолжу на тех же целях, что и в прошлый раз.";
     }
@@ -221,14 +235,118 @@ fn save_and_install(app: &mut App, save: impl FnOnce() -> crate::core::Res<api::
 fn apply(app: &mut App, b: &Top) {
     let installed = app.status.as_ref().is_some_and(|s| s.zapret.service.is_some());
     let body = format!(
-        "Сохраню её как «general (PIPO EVO N).bat» в набор kinlay0 — QUIC, Discord и игры как в «SIMPLE FAKE», а для TLS (YouTube, сайты из списков и IPSet) — найденная цепочка:\n{}\n\nВаши собственные цели (если были) добавлю в «Сплит» через запрет — иначе стратегия их не тронет.\n\n{}",
+        "Сохраню её как «general (PIPO EVO N).bat» в набор kinlay0. QUIC, Discord и игры останутся как в «SIMPLE FAKE», а TLS (YouTube, сайты из списков и IPSet) пойдёт по найденной цепочке:\n{}\n\nВаши собственные цели (если были) добавлю в «Сплит» через запрет, иначе стратегия их не тронет.\n\n{}",
         b.steps.join(" → "),
-        if installed { "Служба переключится на неё. Если запрет работает — перезапустите его." } else { "Служба будет создана без автозапуска и не запустится сама." }
+        if installed { "Служба переключится на неё. Если запрет работает, перезапустите его." } else { "Служба будет создана без автозапуска и не запустится сама." }
     );
     let key = b.key.clone();
     app.confirm("Применить найденную стратегию?", body, "Применить", false, move |app| {
         save_and_install(app, move || api::evolve_save(&key), false);
     });
+}
+
+/// «Hetzner DE, Hetzner DE, AWS US» → «Hetzner DE ×2, AWS US»: у серверов одного хостинга имена совпадают.
+fn grouped(names: &[String]) -> String {
+    let mut out: Vec<(&str, usize)> = Vec::new();
+    for n in names {
+        match out.iter_mut().find(|x| x.0 == n) {
+            Some(x) => x.1 += 1,
+            None => out.push((n, 1)),
+        }
+    }
+    out.iter().map(|(n, k)| if *k > 1 { format!("{n} ×{k}") } else { n.to_string() }).collect::<Vec<_>>().join(", ")
+}
+
+/// Что поиск чинит и что бережёт: счёт одной строкой, имена — по кнопке.
+fn target_names(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summary) -> i32 {
+    let th = ui.th;
+    let f = ui.font(13.0, false);
+    let mut line = format!("Чиним {} {}", res.blocked.len(), plural(res.blocked.len(), "цель", "цели", "целей"));
+    if !res.controls.is_empty() {
+        line += &format!(", следим, чтобы не сломать ещё {}", res.controls.len());
+    }
+    if !res.dead.is_empty() {
+        line += &format!(". Не открываются нигде и не учитываются: {}", res.dead.len());
+    }
+    let open = app.pages.evolve.names_open;
+    let l = if open { "Скрыть список" } else { "Показать список" };
+    let bw = ui.btn_w(l, true);
+    let tw = w - bw - ui.px(16.0);
+    let th_ = ui.para_h(tw, f, &line);
+    let h = th_.max(ui.btn_h(true));
+    ui.para(x, y + (h - th_) / 2, tw, f, th.muted, &line);
+    if ui.button(id("evo-names"), x + w - bw, y + (h - ui.btn_h(true)) / 2, l, Btn::Normal, true, true).1 {
+        app.pages.evolve.names_open = !open;
+    }
+    let mut y = y + h + ui.px(8.0);
+    if open {
+        let kw = ui.tw(f, "Не открываются") + ui.px(16.0);
+        for (k, list) in [("Чиним", &res.blocked), ("Не ломаем", &res.controls), ("Не открываются", &res.dead)] {
+            if !list.is_empty() {
+                ui.text(x, y, f, th.text, k);
+                y += ui.para(x + kw, y, w - kw, f, th.muted, &grouped(list)) + ui.px(8.0);
+            }
+        }
+    }
+    y
+}
+
+/// Ход поиска: сколько заблокированных целей открывал лучший вариант каждого поколения.
+/// Ось не от нуля (иначе 28 и 31 не отличить), поэтому это линия, а не столбцы.
+fn search_chart(ui: &mut Ui, x: i32, y: i32, w: i32, hist: &[Hist], goal: usize) -> i32 {
+    let th = ui.th;
+    let ft = ui.font(14.0, true);
+    let fs = ui.font(12.0, false);
+    let min = hist.iter().map(|h| h.fixed.min(goal)).min().unwrap_or(0);
+    let lo = min.saturating_sub(1 + (goal - min) / 4);
+    let span = (goal - lo).max(1);
+    ui.text(x, y, ft, th.text, "Сколько целей открывает лучший вариант");
+    ui.text_right(x + w, y + (ui.lh(ft) - ui.lh(fs)) / 2, fs, th.faint, &format!("цель поиска: все {goal}"));
+    let top = y + ui.lh(ft) + ui.px(16.0);
+    let gh = ui.px(112.0);
+    let ax = ui.tw(fs, &goal.to_string()) + ui.px(12.0);
+    let (gx, gw) = (x + ax, w - ax);
+    let at = |v: usize| top + gh - ((v - lo) as f64 / span as f64 * gh as f64).round() as i32;
+    // сетка: цель пунктиром, середина и низ
+    let mut marks = vec![lo, goal];
+    if span > 3 {
+        marks.push(lo + span / 2);
+    }
+    for v in marks {
+        let vy = at(v);
+        ui.text_right(gx - ui.px(12.0), vy - ui.lh(fs) / 2, fs, th.faint, &v.to_string());
+        if v == goal {
+            let d = ui.px(4.0);
+            for i in 0..gw / (2 * d) {
+                ui.hline(gx + i * 2 * d, vy, d, th.text.with_alpha(0.3));
+            }
+        } else {
+            ui.hline(gx, vy, gw, th.line);
+        }
+    }
+    // ступенчатая линия с лёгкой заливкой
+    let t = ui.px(2.0).max(2);
+    let bw = gw as f64 / hist.len() as f64;
+    let mut prev: Option<i32> = None;
+    for (i, h) in hist.iter().enumerate() {
+        let (x0, x1) = (gx + (i as f64 * bw) as i32, gx + ((i + 1) as f64 * bw) as i32);
+        let vy = at(h.fixed.min(goal));
+        let c = if h.broke > 0 { th.red } else { th.green };
+        let cell = Rect::new(x0, top, x1 - x0, gh);
+        let hot = ui.hover(cell);
+        ui.rect(Rect::new(x0, vy, x1 - x0, top + gh - vy), c.with_alpha(if hot { 0.22 } else { 0.1 }));
+        if let Some(p) = prev.filter(|p| *p != vy) {
+            ui.rect(Rect::new(x0 - t / 2, p.min(vy) - t / 2, t, (p - vy).abs() + t), c);
+        }
+        ui.rect(Rect::new(x0, vy - t / 2, x1 - x0, t), c);
+        let broke = if h.broke > 0 { format!("ломает {}", h.broke) } else { "ничего не ломает".into() };
+        ui.tooltip(id2(id("evo-gen"), &h.gen.to_string()), cell, &format!("Поколение {}\nОткрывает {} из {goal}, {broke}", h.gen, h.fixed));
+        prev = Some(vy);
+    }
+    let ly = top + gh + ui.px(8.0);
+    ui.text(gx, ly, fs, th.faint, &format!("поколение {}", hist[0].gen));
+    ui.text_right(x + w, ly, fs, th.faint, &hist[hist.len() - 1].gen.to_string());
+    ly + ui.lh(fs)
 }
 
 fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summary, job: Option<&Job>) -> i32 {
@@ -267,26 +385,11 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summary, jo
     }
     y += ui.lh(fb) + ui.lh(fs) + ui.px(8.0);
     if !res.blocked.is_empty() {
-        let c = if res.controls.is_empty() { "—".to_string() } else { res.controls.join(", ") };
-        y = hint(ui, x, y, w, &format!("Чиним: {}. Не ломаем: {c}", res.blocked.join(", ")));
+        y = target_names(app, ui, x, y + ui.px(4.0), w, res);
     }
-    if !res.dead.is_empty() {
-        y = hint(ui, x, y, w, &format!("Не открываются ни без запрета, ни с одним вариантом — не учитываются: {}", res.dead.join(", ")));
-    }
-    // график лучшего результата по поколениям
     let hist = &res.history[res.history.len().saturating_sub(120)..];
-    if hist.len() > 1 {
-        let gh = ui.px(48.0);
-        let max = hist.iter().map(|h| h.fitness).fold(1e-6, f64::max);
-        let bw = ((w as f64) / hist.len() as f64).min(ui.px(8.0) as f64);
-        for (i, h) in hist.iter().enumerate() {
-            let bh = ((h.fitness.max(0.0) / max) * gh as f64).max(ui.px(4.0) as f64) as i32;
-            let top = h.fixed >= res.blocked_count && h.broke == 0;
-            let bx = x + (i as f64 * bw) as i32;
-            ui.rect(Rect::new(bx, y + gh - bh, (bw as i32 - 1).max(1), bh), if top { th.green } else { th.amber.with_alpha(0.6) });
-        }
-        ui.tooltip(id("evo-spark"), Rect::new(x, y, (bw * hist.len() as f64) as i32, gh), "Лучший результат по поколениям");
-        y += gh + ui.px(12.0);
+    if hist.len() > 1 && res.blocked_count > 0 {
+        y = search_chart(ui, x, y + ui.px(8.0), w, hist, res.blocked_count) + ui.px(20.0);
     }
     let admin = app.status.as_ref().is_some_and(|s| s.admin);
     if res.best.is_empty() {
@@ -304,14 +407,14 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summary, jo
         let block = if !admin {
             Some("Нужны права администратора")
         } else if job.is_some() {
-            Some("Идёт поиск — остановите его или дождитесь конца")
+            Some("Идёт поиск. Остановите его или дождитесь конца")
         } else if b.fixed == 0 && b.helped == 0 {
             Some("Этот вариант ничего не открывает")
         } else {
             None
         };
         let aw = ui.btn_w("Применить", true);
-        let shw = if b.code.is_empty() { 0 } else { ui.tw(ui.font(12.0, true), "Поделиться") + ui.px(12.0) };
+        let shw = if b.code.is_empty() { 0 } else { ui.btn_w("Поделиться", true) + ui.px(8.0) };
         let sx0 = x + ui.px(32.0);
         let steps_w = w - ui.px(32.0) - aw - shw - ui.px(16.0);
         // шаги цепочки
@@ -339,13 +442,13 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summary, jo
         mx += ui.text(mx, my, f, if b.broke > 0 { th.red } else { th.muted }, &broke) + ui.px(16.0);
         // задержка соединения: сколько ждёт браузер, пока стратегия «пробивает» TLS
         if let Some(ms) = b.ms.filter(|m| *m > 0) {
-            let c = if ms >= 400 { th.red } else if ms >= 200 { th.amber } else { th.muted };
+            let c = if ms >= 400 { th.red } else if ms >= 200 { th.text } else { th.muted };
             let lr = Rect::new(mx, my, ui.tw(f, "соединение 0000 мс"), ui.lh(f));
             mx += ui.text(mx, my, f, c, &format!("соединение {ms} мс")) + ui.px(16.0);
             ui.tooltip(id2(id("evo-lat"), &b.key), lr, "Сколько занимает установка защищённого соединения через эту стратегию: на медленных сайтах (один случайный выброс не в счёт), в среднем по проверкам. Меряется и как у curl, и как у браузера или Discord.
 Чем меньше, тем быстрее открываются сайты. Секунды — это выпадение из звонка, когда Discord переподключается");
         }
-        let ev = if b.evals > 1 { format!("проверено {} раза", b.evals) } else { "проверено 1 раз".into() };
+        let ev = format!("проверено {} {}", b.evals, plural(b.evals as usize, "раз", "раза", "раз"));
         ui.text_fit(mx, my, sx0 + steps_w - mx, f, th.faint, &format!("{ev} · {}", b.origin));
         my += ui.lh(f);
         let by = y;
@@ -356,9 +459,9 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summary, jo
         if go {
             apply_b = Some(b.clone());
         }
-        if !b.code.is_empty() && ui.button(id2(id("evo-share"), &b.key), ar.x - shw, by + ui.px(5.0), "Поделиться", Btn::Link, true, true).1 {
+        if !b.code.is_empty() && ui.button(id2(id("evo-share"), &b.key), ar.x - shw, by, "Поделиться", Btn::Normal, true, true).1 {
             set_clipboard(&b.code);
-            app.toast("Код скопирован — отправьте его другу");
+            app.toast("Код скопирован, отправьте его другу");
         }
         y = my.max(ar.b()) + ui.px(10.0);
     }
@@ -367,9 +470,9 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summary, jo
     }
     if !admin {
         let fr = ui.font(13.0, false);
-        y += ui.px(6.0) + ui.para(x, y + ui.px(6.0), w, fr, th.red, "Применить нельзя: Пипо Алексей запущен без прав администратора — перезапустите его и разрешите запрос");
+        y += ui.px(6.0) + ui.para(x, y + ui.px(6.0), w, fr, th.red, "Применить нельзя: Пипо Алексей запущен без прав администратора. Перезапустите его и разрешите запрос");
     } else if job.is_some() {
-        y = hint(ui, x, y, w, "Применить можно после поиска — или нажмите «Остановить», результат сохранится");
+        y = hint(ui, x, y, w, "Применить можно после поиска. Не хотите ждать? Нажмите «Остановить», результат сохранится");
     }
     if let Some(cur) = app.pages.evolve.info.as_ref().and_then(|i| i.current.clone()) {
         y = hint(ui, x, y, w, &format!("Сейчас в службе: {cur}"));
@@ -381,7 +484,7 @@ fn import_card(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let imports = app.pages.evolve.info.as_ref().map(|i| i.imports.clone()).unwrap_or_default();
     let sub = if imports.is_empty() { String::new() } else { format!("{} в стартовом поколении", imports.len()) };
     let mut y = title(ui, x, y, "Код от друга", &sub);
-    y = hint(ui, x, y, w, "Строка вида pipo:v1:fake:…|multisplit:… — её даёт кнопка «Поделиться». Что сработало у друга, у вас может не сработать: DPI у провайдеров разный. С другого компьютера в той же сети — применяйте сразу: стратегия будет точно такой же, а сайты из «своих целей» встанут в «Сплит». У друга с тем же провайдером надёжнее положить код в стартовое поколение — эволюция начнёт с него и доведёт под его подключение");
+    y = hint(ui, x, y, w, "Строку вида pipo:v1:fake:… даёт кнопка «Поделиться». Код со своего второго компьютера в той же сети применяйте сразу. Код друга надёжнее положить в стартовое поколение: DPI у провайдеров разный, и поиск доведёт стратегию под ваше подключение");
     let r = Rect::new(x, y, w, ui.px(60.0));
     ui.textarea(id("evo-code"), r, &mut app.pages.evolve.code, "pipo:v1:…", true);
     y = r.b() + ui.px(12.0);
@@ -403,12 +506,16 @@ fn import_card(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         let c = code.clone();
         save_and_install(app, move || api::evolve_import_save(&c), true);
     }
-    if !imports.is_empty() && super::row_btn(ui, &mut row, id("evo-imp-clear"), "Очистить импорт", Btn::LinkDanger, admin && !app.job_running()) {
-        app.run("evo-import", api::evolve_imports_clear, |app, ()| {
-            if let Some(i) = &mut app.pages.evolve.info {
-                i.imports.clear();
-            }
-        });
+    if !imports.is_empty() {
+        let l = "Очистить импорт";
+        let (bx, by) = row.place(ui, ui.icon_btn_w(l, false), ui.btn_h(false));
+        if ui.icon_button(id("evo-imp-clear"), bx, by, Icon::Trash, l, Btn::Normal, admin && !app.job_running(), false).1 {
+            app.run("evo-import", api::evolve_imports_clear, |app, ()| {
+                if let Some(i) = &mut app.pages.evolve.info {
+                    i.imports.clear();
+                }
+            });
+        }
     }
     y = row.bottom();
     if !imports.is_empty() {
@@ -424,4 +531,14 @@ fn import_card(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         y = tr.bottom();
     }
     y
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn grouped_merges_repeated_names_and_keeps_order() {
+        let names: Vec<String> = ["Hetzner DE", "AWS US", "Hetzner DE", "Vultr"].map(String::from).to_vec();
+        assert_eq!(super::grouped(&names), "Hetzner DE ×2, AWS US, Vultr");
+        assert_eq!(super::grouped(&[]), "");
+    }
 }

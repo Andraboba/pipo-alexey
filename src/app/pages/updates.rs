@@ -16,13 +16,16 @@ fn message(d: Option<&Check>, tg: bool, pack: bool) -> String {
         return e.clone();
     }
     if tg && !d.installed {
-        return "Не установлен — кнопка ниже скачает его в папку запрета".into();
+        return "Не установлен. Кнопка ниже скачает его в папку запрета".into();
     }
     if d.legacy {
-        return "У вас zapret 1. Flowseal перешёл на ядро zapret2 — старые стратегии с winws.exe больше не обновляются".into();
+        return "У вас zapret 1. Flowseal перешёл на ядро zapret2, старые стратегии с winws.exe больше не обновляются".into();
     }
     if pack && !d.installed {
-        return format!("Не установлен — кнопка ниже скачает стратегии в {}, и они появятся в общем списке на «Пульте»", d.dir.as_deref().unwrap_or("папку kinlay0"));
+        return format!("Не установлен. Кнопка ниже скачает стратегии в {}, и они появятся в общем списке на «Пульте»", d.dir.as_deref().unwrap_or("папку kinlay0"));
+    }
+    if !d.installed {
+        return format!("Не установлен. Кнопка ниже скачает запрет в {}", d.dir.as_deref().unwrap_or("папку запрета"));
     }
     if d.newer {
         let date = d.published.as_deref().and_then(|p| p.get(..10)).map(|p| {
@@ -42,18 +45,20 @@ fn confirm_text(app: &App, t: UpdateTarget, d: &Check) -> (String, String, &'sta
         UpdateTarget::Zapret => {
             let title = if d.legacy {
                 format!("Перейти на zapret2: Flowseal {} → {latest}?", d.local.as_deref().unwrap_or(""))
+            } else if !d.installed {
+                format!("Установить запрет {latest}?")
             } else if d.newer {
                 format!("Обновить запрет {local} → {latest}?")
             } else {
                 format!("Переустановить запрет {latest}?")
             };
             let mut b = String::new();
-            if !d.newer {
-                b += "У вас уже последняя версия — файлы будут перезаписаны той же версией.\n\n";
+            if d.installed && !d.newer {
+                b += "У вас уже последняя версия, файлы будут перезаписаны той же версией.\n\n";
             }
             b += "• Скачаю релиз с GitHub и проверю sha256.\n• Остановлю запрет и драйвер WinDivert, сохраню бэкап заменяемых файлов в data\\backups.\n";
             if d.legacy {
-                b += "• Flowseal теперь на ядре zapret2 (winws2.exe): старые стратегии с winws.exe и сам winws.exe уберу (копии — в бэкапе).\n";
+                b += "• Flowseal теперь на ядре zapret2 (winws2.exe): старые стратегии с winws.exe и сам winws.exe уберу (копии останутся в бэкапе).\n";
             }
             b += "• Не трогаю: ваши *-user.txt, ipset-all.txt, игровые профили и настройки игрового фильтра.\n";
             b += if running { "• Служба останется с той же стратегией, если она есть в новой версии, и запустится снова." } else { "• Служба останется с той же стратегией, если она есть в новой версии, и не будет запущена, как и сейчас." };
@@ -71,7 +76,7 @@ fn confirm_text(app: &App, t: UpdateTarget, d: &Check) -> (String, String, &'sta
                 "• Скачаю сборку {} с GitHub и проверю sha256: стратегии general*.bat на том же ядре zapret2 со своими winws2.exe и lua.\n• Папка: {}{}.\n• Стратегии появятся в общем списке на «Пульте» с пометкой [kinlay0]; списки, сплит и игровой фильтр у них общие с Flowseal.\n• На время установки запрет остановится{}.",
                 d.repo.as_deref().unwrap_or("kinlay0"),
                 d.dir.as_deref().unwrap_or(""),
-                if d.installed { ", бэкап заменяемых файлов — в data\\backups" } else { "" },
+                if d.installed { ", бэкап заменяемых файлов в data\\backups" } else { "" },
                 if running { " и потом запустится снова" } else { "" }
             );
             (title, b, "Скачать и установить")
@@ -83,7 +88,7 @@ fn confirm_text(app: &App, t: UpdateTarget, d: &Check) -> (String, String, &'sta
                 format!("Установить TG WS Proxy {latest}?")
             };
             let b = format!(
-                "• Скачаю TgWsProxy_windows.exe с GitHub (Flowseal/tg-ws-proxy) и проверю sha256.\n• {}\n• Конфиг и secret в %APPDATA%\\TgWsProxy не меняются — Telegram переподключать не нужно.",
+                "• Скачаю TgWsProxy_windows.exe с GitHub (Flowseal/tg-ws-proxy) и проверю sha256.\n• {}\n• Конфиг и secret в %APPDATA%\\TgWsProxy не меняются, Telegram переподключать не нужно.",
                 if d.installed { "Остановлю прокси, старый exe сохраню в data\\backups." } else { "Положу его в папку запрета." }
             );
             (title, b, "Скачать и установить")
@@ -130,7 +135,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     if let Some(u) = &app.updates {
         if u.checked_at > 0.0 {
             let (_, _, _, h, mi) = crate::core::local_from_unix(u.checked_at);
-            y = hint(ui, x, y, w - bw - ui.px(16.0), &format!("Проверено в {h:02}:{mi:02}. Проверка только сравнивает номера версий — ничего не скачивается"));
+            y = hint(ui, x, y, w - bw - ui.px(16.0), &format!("Проверено в {h:02}:{mi:02}. Проверка только сравнивает номера версий, ничего не скачивается")) + ui.px(8.0);
         }
     }
     let mut y = y.max(btn_b);
@@ -143,7 +148,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
             u.as_ref().map(|u| u.zapret.clone()),
             false,
             false,
-            if u.as_ref().is_some_and(|u| u.zapret.legacy) { "Перейти на zapret2".into() } else { "Обновить запрет".into() },
+            if u.as_ref().is_some_and(|u| u.zapret.legacy) { "Перейти на zapret2".into() } else if u.as_ref().is_some_and(|u| !u.zapret.installed) { "Установить запрет".into() } else { "Обновить запрет".into() },
             UpdateTarget::Zapret,
         ),
         (
@@ -155,11 +160,13 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
             if u.as_ref().is_some_and(|u| !u.kinlay0.installed) { "Установить kinlay0".into() } else { "Обновить kinlay0".into() },
             UpdateTarget::Kinlay0,
         ),
-        ("TG WS Proxy", "Flowseal/tg-ws-proxy".into(), u.as_ref().map(|u| u.tg.clone()), true, false, "Обновить TG WS Proxy".into(), UpdateTarget::Tg),
+        ("TG WS Proxy", "Flowseal/tg-ws-proxy".into(), u.as_ref().map(|u| u.tg.clone()), true, false, if u.as_ref().is_some_and(|u| !u.tg.installed) { "Установить TG WS Proxy".into() } else { "Обновить TG WS Proxy".into() }, UpdateTarget::Tg),
     ];
     // карточки в ряд по ширине
     let cols = if w >= ui.px(900.0) { 3 } else if w >= ui.px(600.0) { 2 } else { 1 };
     let cw = (w - (cols - 1) * gap) / cols;
+    // кнопки в ряду стоят на одной линии: место под текст — по самому длинному
+    let msg_h = cards.iter().map(|c| ui.para_h(cw - ui.px(40.0), ui.font(13.0, false), &message(c.2.as_ref(), c.3, c.4))).max().unwrap_or(0);
     let mut row_b = y;
     let mut row_y = y;
     for (i, (t, repo, d, tg, pack, action, target)) in cards.into_iter().enumerate() {
@@ -174,22 +181,25 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
             ui.text_fit(x, y, w, fs, th.faint, &repo);
             let mut y = y + ui.lh(fs) + ui.px(12.0);
             let fb = ui.font(16.0, true);
-            let local = d.as_ref().and_then(|d| d.local.clone()).unwrap_or_else(|| if (tg || pack) && d.as_ref().is_some_and(|d| !d.installed) { "нет".into() } else { "—".into() });
+            let missing = d.as_ref().is_some_and(|d| !d.installed && !d.legacy);
+            let local = d.as_ref().and_then(|d| d.local.clone()).filter(|_| !missing).unwrap_or_else(|| if missing { "нет".into() } else { "—".into() });
             let latest = d.as_ref().and_then(|d| d.latest.clone()).unwrap_or_else(|| "—".into());
             let half = w / 2;
             ui.text(x, y, fs, th.faint, "Установлен");
             ui.text(x + half, y, fs, th.faint, "На GitHub");
             y += ui.lh(fs);
-            ui.text_fit(x, y, half - ui.px(8.0), fb, th.text, &local);
+            // отличается — старая версия гаснет, новая остаётся яркой
             let newer = d.as_ref().is_some_and(|d| d.newer);
-            ui.text_fit(x + half, y, half, fb, if newer { th.amber } else { th.text }, &latest);
+            ui.text_fit(x, y, half - ui.px(8.0), fb, if newer { th.muted } else { th.text }, &local);
+            ui.text_fit(x + half, y, half, fb, th.text, &latest);
             y += ui.lh(fb) + ui.px(10.0);
             let f = ui.font(13.0, false);
-            y += ui.para(x, y, w, f, th.muted, &message(d.as_ref(), tg, pack)) + ui.px(12.0);
-            // последняя версия уже стоит — кнопка не обещает обновления, а тихо предлагает переустановить
+            let own_h = ui.para(x, y, w, f, th.muted, &message(d.as_ref(), tg, pack));
+            y += if cols > 1 { msg_h } else { own_h } + ui.px(16.0);
+            // последняя версия уже стоит — кнопка не обещает обновления, а предлагает переустановить
             let current = d.as_ref().is_some_and(|d| d.installed && !d.newer && d.local.is_some()) && !action.starts_with("Перейти");
             if current {
-                let (r, go) = ui.button(id(t), x, y, "Переустановить", Btn::Link, !busy, false);
+                let (r, go) = ui.button(id(t), x, y, "Переустановить", Btn::Normal, !busy, false);
                 if go {
                     run(app, target);
                 }

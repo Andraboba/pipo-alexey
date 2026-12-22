@@ -26,7 +26,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         load(app);
     }
     let gap = ui.px(GAP);
-    let y = intro(ui, x, y, w, "Настройки", "") + ui.px(12.0);
+    let y = intro(ui, x, y, w, "Настройки", "") + ui.px(16.0);
     let y = card(app, ui, x, y, w, paths) + gap;
     let y = card(app, ui, x, y, w, look) + gap;
     card(app, ui, x, y, w, |app, ui, x, y, w| {
@@ -52,12 +52,12 @@ fn paths(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let y = title(ui, x, y, "Папки", "") + ui.px(12.0);
     let mut y = label(ui, x, y, "Папка запрета (Flowseal)");
     y = field(ui, "s-zdir", x, y, w, &mut st.zdir, r"C:\Zapret");
-    y = hint(ui, x, y, w, "Основной набор: service.bat, bin\\winws2.exe и lists\\. Списки, игровой фильтр и сплит отсюда работают для всех стратегий");
+    y = hint(ui, x, y, w, "Основной набор: service.bat, bin\\winws2.exe и lists\\. Списки, игровой фильтр и сплит отсюда работают для всех стратегий") + ui.px(8.0);
     y = label(ui, x, y, "Папка стратегий kinlay0");
     y = field(ui, "s-z2dir", x, y, w, &mut st.z2dir, r"C:\Zapret2");
-    y = hint(ui, x, y, w, "Дополнительный набор стратегий на том же ядре zapret2 — со своими bin\\winws2.exe и lua\\, поэтому в отдельной папке. Если его ещё нет — установите во вкладке «Обновления», папка создастся сама");
+    y = hint(ui, x, y, w, "Дополнительный набор стратегий на том же ядре zapret2. У него свои bin\\winws2.exe и lua\\, поэтому папка отдельная. Если его ещё нет, установите во вкладке «Обновления», папка создастся сама") + ui.px(8.0);
     y = label(ui, x, y, "Путь к TgWsProxy.exe");
-    y = field(ui, "s-tg", x, y, w, &mut st.tg, "Пусто — искать рядом с запретом") + ui.px(16.0);
+    y = field(ui, "s-tg", x, y, w, &mut st.tg, "Если пусто, ищу рядом с запретом") + ui.px(16.0);
     let (zd, z2, tg) = (st.zdir.trim().to_string(), st.z2dir.trim().to_string(), st.tg.trim().to_string());
     if ui.button(id("s-save"), x, y, "Сохранить", Btn::Solid, !busy, false).1 {
         app.run("settings", move || api::settings_save(&zd, &z2, &tg), |app, s| {
@@ -80,11 +80,11 @@ fn look(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         app.save_ui(move |s| s.ui_theme = v);
     }
     let note = if pref == "system" {
-        format!("Как в Windows — сейчас {}", if theme::system_light() { "светлая" } else { "тёмная" })
+        format!("Сейчас в Windows {}", if theme::system_light() { "светлая тема" } else { "тёмная тема" })
     } else {
         "Не зависит от темы Windows".into()
     };
-    y = hint(ui, x, r.b(), w, &note);
+    y = hint(ui, x, r.b(), w, &note) + ui.px(8.0);
     y = label(ui, x, y, "Масштаб интерфейса");
     let scale = app.settings.ui_scale.clone();
     let (r, v) = ui.seg(id("s-scale"), x, y, &[("0.9", "90%"), ("1", "100%"), ("1.1", "110%"), ("1.25", "125%"), ("1.4", "140%")], &scale, true);

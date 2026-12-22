@@ -336,22 +336,21 @@ impl Fonts {
                 let cand = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
                 if self.width(f, &cand) <= max_w || line.is_empty() {
                     line = cand;
-                    // слово длиннее строки — режем по знакам
-                    while self.width(f, &line) > max_w && line.chars().count() > 1 {
-                        let mut cut = String::new();
-                        for ch in line.chars() {
-                            if self.width(f, &format!("{cut}{ch}")) > max_w && !cut.is_empty() {
-                                break;
-                            }
-                            cut.push(ch);
-                        }
-                        let rest = line[cut.len()..].to_string();
-                        out.push(cut);
-                        line = rest;
-                    }
                 } else {
-                    out.push(std::mem::take(&mut line));
-                    line = word.to_string();
+                    out.push(std::mem::replace(&mut line, word.to_string()));
+                }
+                // слово длиннее строки (путь, ссылка) — режем по знакам
+                while self.width(f, &line) > max_w && line.chars().count() > 1 {
+                    let mut cut = String::new();
+                    for ch in line.chars() {
+                        if self.width(f, &format!("{cut}{ch}")) > max_w && !cut.is_empty() {
+                            break;
+                        }
+                        cut.push(ch);
+                    }
+                    let rest = line[cut.len()..].to_string();
+                    out.push(cut);
+                    line = rest;
                 }
             }
             out.push(line);
@@ -660,6 +659,15 @@ mod dw_tests {
         assert_eq!(f.width(font, "Fastly \u{1F1EC}\u{1F1EA}"), f.width(font, "Fastly GE"));
         assert_eq!(f.width(font, "Self check \u{1F9E0}"), f.width(font, "Self check "));
         assert_eq!(f.width(font, "\u{2705}ok\u{2B50}"), f.width(font, "ok"));
+    }
+
+    #[test]
+    fn long_word_after_short_one_is_cut_to_width() {
+        let f = Fonts::new();
+        let font = Font { family: Family::Sans, px: 13, weight: 400 };
+        let lines = f.wrap(font, r"в C:\Users\someone\AppData\Local\Programs\zapret-discord-youtube", 120);
+        assert!(lines.len() > 2, "{lines:?}");
+        assert!(lines.iter().all(|l| f.width(font, l) <= 120), "{lines:?}");
     }
 
     #[test]

@@ -6,7 +6,8 @@ use crate::app::App;
 use crate::core::api::{self, ScanInfo};
 use crate::core::jobs::{Job, Kind, Output, State as JState};
 use crate::core::scan::{CheckRes, Meta, ScanResult, Target};
-use crate::ui::gfx::{Color, Rect};
+use crate::core::zapret::KINLAY_TAG;
+use crate::ui::gfx::{Color, Icon, Rect};
 use crate::ui::theme::Theme;
 use crate::ui::ui::{id, id2, Btn, Ui};
 
@@ -59,7 +60,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         y,
         w,
         "Подбор стратегии",
-        "Запускаю каждую стратегию по очереди и проверяю, доходят ли данные до выбранных сайтов, IP и сетей. Сначала — прогон без запрета, чтобы было видно, что вообще заблокировано. В списке — стратегии обоих наборов на ядре zapret2: Flowseal и kinlay0 (с пометкой «[kinlay0]»)",
+        "Запускаю каждую стратегию по очереди и проверяю, доходят ли данные до выбранных сайтов, IP и сетей. Первый прогон идёт без запрета, чтобы было видно, что вообще заблокировано",
     ) + ui.px(20.0);
     if app.pages.scan.info.is_none() {
         let f = ui.font(14.0, false);
@@ -69,16 +70,15 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let job = scan_job(app);
     let running = job.as_ref().is_some_and(|j| j.state() == JState::Running);
 
-    let (c1, c2) = cols2(ui, w);
-    if two_cols(ui, w) {
-        let a = card(app, ui, x, y, c1, |app, ui, x, y, w| targets(app, ui, x, y, w, running));
-        let b = right_stack(app, ui, x + c1 + gap, y, c2, running);
-        y = a.max(b) + gap;
-    } else {
-        y = card(app, ui, x, y, w, |app, ui, x, y, w| targets(app, ui, x, y, w, running)) + gap;
-        y = right_stack(app, ui, x, y, w, running) + gap;
-    }
-    y = card(app, ui, x, y, w, |app, ui, x, y, w| bar(app, ui, x, y, w, job.as_ref(), running)) + gap;
+    let two = two_cols(ui, w);
+    let (c1, _) = cols2(ui, w);
+    let a = card(app, ui, x, y, c1, |app, ui, x, y, w| targets(app, ui, x, y, w, running)) + gap;
+    let mut col_y = if two { [a, card(app, ui, x + c1 + gap, y, c1, |app, ui, x, y, w| own_targets(app, ui, x, y, w, running)) + gap] } else { [card(app, ui, x, a, c1, |app, ui, x, y, w| own_targets(app, ui, x, y, w, running)) + gap; 2] };
+    // дальше — в более короткую колонку, чтобы под ней не оставалась дыра
+    let ci = usize::from(two && col_y[1] < col_y[0]);
+    col_y[ci] = card(app, ui, x + ci as i32 * (c1 + gap), col_y[ci], c1, |app, ui, x, y, w| freeze(app, ui, x, y, w, running)) + gap;
+    y = col_y[0].max(col_y[1]);
+    y = card(app, ui, x, y, w, |app, ui, x, y, w| strategies(app, ui, x, y, w, running)) + gap;
 
     let partial = job.as_ref().and_then(|j| match &j.lock().result {
         Some(Output::Scan(r)) => Some(r.clone()),
@@ -92,25 +92,22 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     y
 }
 
-fn right_stack(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, running: bool) -> i32 {
-    let gap = ui.px(GAP);
-    let y = card(app, ui, x, y, w, |app, ui, x, y, w| {
-        let y = title(ui, x, y, "Свои цели", "");
-        let y = hint(ui, x, y, w, "Домен, ссылка, IP или IP:порт — по одной в строке");
-        let r = Rect::new(x, y, w, ui.px(120.0));
-        ui.textarea(id("scan-custom"), r, &mut app.pages.scan.custom, "chatgpt.com\n185.40.64.65:443\n[2a03:2880::1]:443", !running);
-        r.b()
-    }) + gap;
-    let y = card(app, ui, x, y, w, |app, ui, x, y, w| {
-        let (_, v) = ui.switch(id("scan-dpi"), x, y, app.pages.scan.dpi, !running, "Проверка заморозки 16–20 КБ");
-        if let Some(v) = v {
-            app.pages.scan.dpi = v;
-        }
-        let f = ui.font(13.0, false);
-        let yy = y + ui.px(32.0);
-        yy + ui.para(x, yy, w, f, ui.th.muted, "36 серверов из набора hyperion-cs: отправляю 64 КБ и смотрю, не замерло ли соединение — так выглядит замедление YouTube и Cloudflare")
-    }) + gap;
-    card(app, ui, x, y, w, |app, ui, x, y, w| strategies(app, ui, x, y, w, running))
+fn own_targets(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, running: bool) -> i32 {
+    let y = title(ui, x, y, "Свои цели", "");
+    let y = hint(ui, x, y, w, "Домен, ссылка, IP или IP:порт, по одной цели в строке");
+    let r = Rect::new(x, y, w, ui.px(120.0));
+    ui.textarea(id("scan-custom"), r, &mut app.pages.scan.custom, "chatgpt.com\n185.40.64.65:443\n[2a03:2880::1]:443", !running);
+    r.b()
+}
+
+fn freeze(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, running: bool) -> i32 {
+    let (_, v) = ui.switch(id("scan-dpi"), x, y, app.pages.scan.dpi, !running, "Проверка заморозки 16–20 КБ");
+    if let Some(v) = v {
+        app.pages.scan.dpi = v;
+    }
+    let f = ui.font(13.0, false);
+    let yy = y + ui.px(32.0);
+    yy + ui.para(x, yy, w, f, ui.th.muted, "36 серверов из набора hyperion-cs. Отправляю 64 КБ и смотрю, не замерло ли соединение: так выглядит замедление YouTube и Cloudflare")
 }
 
 fn targets(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, running: bool) -> i32 {
@@ -123,7 +120,7 @@ fn targets(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, running: bool) ->
 pub fn target_picker(ui: &mut Ui, x: i32, y: i32, w: i32, all: &[Target], picked: &mut BTreeSet<String>, running: bool) -> i32 {
     let th = ui.th;
     let mut y = title(ui, x, y, "Цели", &picked.len().to_string());
-    y = hint(ui, x, y, w, "Список сборки запрета (utils\\targets.txt) и ваши игры. У игр проверяются сайт, лаунчер и API — сам игровой UDP-трафик так не проверить: если в матче лагает, а сайт открывается, это видно только в игре");
+    y = hint(ui, x, y, w, "Список сборки запрета (utils\\targets.txt) и ваши игры. У игр проверяются сайт, лаунчер и API. Сам игровой UDP-трафик так не проверить: если в матче лагает, а сайт открывается, это видно только в игре");
     let mut groups: Vec<(&str, Vec<&Target>)> = Vec::new();
     for t in all {
         match groups.iter_mut().find(|g| g.0 == t.group) {
@@ -179,54 +176,79 @@ pub fn target_picker(ui: &mut Ui, x: i32, y: i32, w: i32, all: &[Target], picked
     y
 }
 
+/// Стратегии двумя наборами: набор целиком включается галочкой, стратегия — щелчком по ней.
 fn strategies(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, running: bool) -> i32 {
     let th = ui.th;
     let st = &mut app.pages.scan;
     let Some(info) = &st.info else { return y };
     let sub = format!("{} из {}", st.strategies.len(), info.strategies.len());
     title(ui, x, y, "Стратегии", &sub);
-    let fl = ui.font(12.0, true);
-    let wn = ui.tw(fl, "Ни одной");
-    let wa = ui.tw(fl, "Все");
-    if ui.button(id("st-none"), x + w - wn, y + ui.px(2.0), "Ни одной", Btn::Link, !running, true).1 {
+    let by = y - ui.px(4.0);
+    let bx = x + w - ui.btn_w("Ни одной", true);
+    if ui.button(id("st-none"), bx, by, "Ни одной", Btn::Normal, !running, true).1 {
         st.strategies.clear();
     }
-    if ui.button(id("st-all"), x + w - wn - ui.px(14.0) - wa, y + ui.px(2.0), "Все", Btn::Link, !running, true).1 {
+    if ui.button(id("st-all"), bx - ui.px(8.0) - ui.btn_w("Все", true), by, "Все", Btn::Normal, !running, true).1 {
         st.strategies = info.strategies.iter().cloned().collect();
     }
-    let mut row = Row::new(ui, x, y + ui.px(32.0), w);
+    let mut y = y + ui.px(40.0);
     let f = ui.font(12.0, false);
     let fs = ui.font(11.0, false);
     let ch = ui.px(28.0);
-    let mut flip = None;
-    for s in &info.strategies {
-        let short = chip_label(s);
-        let short = short.as_str();
-        let cur = info.current.as_deref() == Some(s.as_str());
-        let cw = ui.tw(f, short) + ui.px(20.0) + if cur { ui.tw(fs, "служба") + ui.px(8.0) } else { 0 };
-        let (cx, cy) = row.place(ui, cw, ch);
-        let r = Rect::new(cx, cy, cw, ch);
-        let on = st.strategies.contains(s);
-        if !running && ui.click(id2(id("chip"), s), r) {
-            flip = Some(s.clone());
+    let mut toggles: Vec<(String, bool)> = Vec::new();
+    for (gname, kin) in [("Flowseal", false), ("kinlay0", true)] {
+        let items: Vec<&String> = info.strategies.iter().filter(|s| s.ends_with(KINLAY_TAG) == kin).collect();
+        if items.is_empty() {
+            continue;
         }
-        let hot = !running && ui.hover(r);
-        let (bg, fg, line) = if on { (th.raised, th.text, th.line2) } else { (Color(0), th.muted, if hot { th.line2 } else { th.line }) };
-        ui.rrect(r, 14.0, bg, Some(line));
-        let under = ui.under;
-        ui.under = bg.over(th.panel);
-        let tx = ui.text(cx + ui.px(10.0), cy + (ch - ui.lh(f)) / 2, f, fg.with_alpha(if running { 0.5 } else { 1.0 }), short);
-        if cur {
-            ui.text(cx + ui.px(10.0) + tx + ui.px(8.0), cy + (ch - ui.lh(fs)) / 2, fs, th.amber, "служба");
+        let n = items.iter().filter(|s| st.strategies.contains(**s)).count();
+        let (r, c) = ui.checkbox(id2(id("st-group"), gname), x, y, n == items.len(), gname, !running);
+        ui.text(r.r() + ui.px(8.0), y + ui.px(2.0), f, th.faint, &format!("{n} из {}", items.len()));
+        if c {
+            toggles.extend(items.iter().map(|s| (s.to_string(), n < items.len())));
         }
-        ui.under = under;
+        let mut row = Row::new(ui, x + ui.px(24.0), r.b() + ui.px(10.0), w - ui.px(24.0));
+        for s in items {
+            let short = chip_label(s.strip_suffix(KINLAY_TAG).unwrap_or(s));
+            let cur = info.current.as_deref() == Some(s.as_str());
+            let cw = ui.tw(f, &short) + ui.px(20.0) + if cur { ui.tw(fs, "в службе") + ui.px(8.0) } else { 0 };
+            let (cx, cy) = row.place(ui, cw, ch);
+            let r = Rect::new(cx, cy, cw, ch);
+            let on = st.strategies.contains(s);
+            if !running && ui.click(id2(id("chip"), s), r) {
+                toggles.push((s.clone(), !on));
+            }
+            let hot = !running && ui.hover(r);
+            let (bg, fg, line) = if on { (th.raised, th.text, th.text.with_alpha(0.24)) } else { (Color(0), th.muted, if hot { th.line2 } else { th.line }) };
+            ui.rrect(r, 8.0, bg, Some(line));
+            let under = ui.under;
+            ui.under = bg.over(th.panel);
+            let tx = ui.text(cx + ui.px(10.0), cy + (ch - ui.lh(f)) / 2, f, fg.with_alpha(if running { 0.5 } else { 1.0 }), &short);
+            if cur {
+                ui.text(cx + ui.px(10.0) + tx + ui.px(8.0), cy + (ch - ui.lh(fs)) / 2, fs, th.faint, "в службе");
+            }
+            ui.under = under;
+        }
+        y = row.bottom() + ui.px(16.0);
     }
-    if let Some(s) = flip {
-        if !st.strategies.remove(&s) {
+    for (s, on) in toggles {
+        if on {
             st.strategies.insert(s);
+        } else {
+            st.strategies.remove(&s);
         }
     }
-    row.bottom()
+    y - ui.px(16.0)
+}
+
+pub fn has_footer(app: &App) -> bool {
+    app.pages.scan.info.is_some()
+}
+
+pub fn footer(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) {
+    let job = scan_job(app);
+    let running = job.as_ref().is_some_and(|j| j.state() == JState::Running);
+    bar(app, ui, x, y, w, job.as_ref(), running);
 }
 
 fn bar(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, job: Option<&Job>, running: bool) -> i32 {
@@ -272,11 +294,11 @@ fn start(app: &mut App, n_t: usize, n_s: usize, minutes: usize) {
     let bat = z.as_ref().is_some_and(|z| !running && z.winws_running);
     let mut body = format!("• Займёт около {minutes} мин. Всё это время интернет может подтормаживать.\n• Запрет остановится; каждая стратегия запустится на пару секунд, IPSet временно станет «Все».\n");
     if bat {
-        body += "• winws запущен через .bat — подбор его закроет, и вернуть его сам не сможет: после подбора запустите .bat снова.\n";
+        body += "• winws запущен через .bat. Подбор его закроет, и вернуть его сам не сможет: после подбора запустите .bat снова.\n";
     } else if running {
         body += "• В конце всё вернётся как было, служба запустится снова.\n";
     } else {
-        body += "• В конце всё вернётся как было — служба останется выключенной.\n";
+        body += "• В конце всё вернётся как было, служба останется выключенной.\n";
     }
     body += "• Ничего не применяется само: лучшую стратегию вы выберете кнопкой «Применить».";
     let title = format!(
@@ -316,7 +338,7 @@ fn cell_state(r: Option<&CheckRes>, meta: Option<&Meta>) -> &'static str {
 fn cell_color(th: &Theme, s: &str) -> Color {
     match s {
         "ok" => th.green,
-        "half" => th.amber,
+        "half" => th.green.with_alpha(0.4),
         "bad" => th.red,
         "dead" => th.faint.with_alpha(0.5),
         _ => th.line2,
@@ -396,9 +418,9 @@ fn cell_tip(t: &Target, r: Option<&CheckRes>, base: Option<&CheckRes>, is_base: 
         s += &format!("\nБез запрета: {}", human_detail(&b.detail));
         if let Some(m) = meta {
             if m.status == "open" && st != "ok" && r.is_some() {
-                s += "\nБез запрета проходит — эта стратегия ломает соединение";
+                s += "\nБез запрета проходит, эта стратегия ломает соединение";
             } else if m.status == "blocked" && st == "ok" {
-                s += "\nБез запрета не проходит — эта стратегия починила";
+                s += "\nБез запрета не проходит, эта стратегия починила";
             }
         }
     }
@@ -407,7 +429,7 @@ fn cell_tip(t: &Target, r: Option<&CheckRes>, base: Option<&CheckRes>, is_base: 
         s += match m.status.as_str() {
             "blocked" => "Заблокирована: без запрета не проходит",
             "open" => "Открыта: проходит и без запрета",
-            _ => "Не отвечает ни без запрета, ни с одной стратегией — это не блокировка (или её не пробивает ничто), в оценке не учитывается",
+            _ => "Не отвечает ни без запрета, ни с одной стратегией. Это не блокировка, или её ничто не пробивает. В оценке не учитывается",
         };
     }
     s
@@ -439,7 +461,7 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &ScanResult,
     let cs = ui.px(12.0);
     let mut lx = x;
     y += ui.px(6.0);
-    for (s, l) in [("ok", "проходит"), ("half", "частично"), ("bad", "не проходит"), ("dead", "не отвечает нигде — не учитывается")] {
+    for (s, l) in [("ok", "проходит"), ("half", "частично"), ("bad", "не проходит"), ("dead", "не отвечает нигде, не учитывается")] {
         ui.rrect(Rect::new(lx, y + (ui.lh(f) - cs) / 2, cs, cs), 3.0, cell_color(&th, s), None);
         lx += cs + ui.px(6.0);
         lx += ui.text(lx, y, f, th.muted, l) + ui.px(16.0);
@@ -448,9 +470,9 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &ScanResult,
     y += ui.lh(f) + ui.px(10.0);
     let n = if res.counted > 0 { res.counted } else { res.targets.len() };
     if !res.meta.is_empty() && !running {
-        let mut t = format!("Заблокировано без запрета: {} из {}.", res.blocked, res.targets.len());
+        let mut t = format!("Заблокировано без запрета: {} из {}", res.blocked, res.targets.len());
         if res.targets.len() > n {
-            t += &format!(" Не отвечают нигде и не учитываются: {}.", res.targets.len() - n);
+            t += &format!(". Не отвечают нигде и не учитываются: {}", res.targets.len() - n);
         }
         y = hint(ui, x, y, w, &t);
     }
@@ -543,8 +565,8 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &ScanResult,
 
     // без запрета
     ui.hline(x, y, w, th.line);
-    ui.text(x, y + ui.px(6.0), fn_, th.text, "Без запрета");
-    ui.text(x, y + ui.px(6.0) + ui.lh(fn_), fs, th.faint, &format!("проходит {} из {}", base_ok, res.targets.len()));
+    ui.text(x + ui.px(24.0), y + ui.px(6.0), fn_, th.text, "Без запрета");
+    ui.text(x + ui.px(24.0), y + ui.px(6.0) + ui.lh(fn_), fs, th.faint, &format!("проходит {} из {}", base_ok, res.targets.len()));
     draw_cells(ui, y, &res.baseline, true, "base");
     y += row_h;
 
@@ -555,14 +577,19 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &ScanResult,
         if best {
             ui.rect(Rect::new(x - ui.px(8.0), y + ui.px(1.0), w + ui.px(16.0), row_h - ui.px(1.0)), th.green.with_alpha(0.07));
         }
+        let is_open = open.as_deref() == Some(r.strategy.as_str());
         let nr = Rect::new(x, y, name_w, row_h);
         if ui.click(id2(id("srow"), &r.strategy), nr) {
             toggle_open = Some(r.strategy.clone());
         }
         let hot = ui.hover(nr);
         let fade = if r.state == "done" || r.state == "running" { 1.0 } else { 0.6 };
-        let nm = ui.fonts.ellipsize(fn_, &r.strategy, name_w);
-        ui.text(x, y + ui.px(6.0), fn_, (if hot { th.amber } else { th.text }).with_alpha(fade), &nm);
+        // шеврон: строка раскрывается и показывает ответ каждой цели
+        let tx = x + ui.px(24.0);
+        let tw = name_w - ui.px(24.0);
+        ui.icon(x, y + ui.px(6.0) + (ui.lh(fn_) - ui.px(16.0)) / 2, 16.0, if hot { th.text } else { th.muted }, if is_open { Icon::ChevronDown } else { Icon::ChevronRight });
+        let nm = ui.fonts.ellipsize(fn_, &r.strategy, tw);
+        ui.text(tx, y + ui.px(6.0), fn_, th.text.with_alpha(fade), &nm);
         let mut sub = match r.state.as_str() {
             "running" => "проверяю…".to_string(),
             "pending" => "в очереди".to_string(),
@@ -578,14 +605,14 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &ScanResult,
         if current.as_deref() == Some(r.strategy.as_str()) {
             sub += " · сейчас в службе";
         }
-        let gc = match r.grade.as_deref() {
+        let gc = match r.grade.as_deref().filter(|_| r.state != "skipped") {
             Some("ideal") => th.green,
             Some("broken") | Some("failed") => th.red,
-            Some("partial") => th.amber,
+            Some("partial") => th.muted,
             _ => th.faint,
         };
-        let sub = ui.fonts.ellipsize(fs, sub.trim_start_matches(" · "), name_w);
-        ui.text(x, y + ui.px(6.0) + ui.lh(fn_), fs, gc, &sub);
+        let sub = ui.fonts.ellipsize(fs, sub.trim_start_matches(" · "), tw);
+        ui.text(tx, y + ui.px(6.0) + ui.lh(fn_), fs, gc, &sub);
         draw_cells(ui, y, &r.results, false, &r.strategy);
         let sx = x + w - act_w - score_w - ui.px(12.0);
         if r.state == "done" {
@@ -603,7 +630,7 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &ScanResult,
         }
         y += row_h;
 
-        if open.as_deref() == Some(r.strategy.as_str()) {
+        if is_open {
             let fd = ui.font(12.0, false);
             y += ui.px(4.0);
             if let Some(e) = &r.error {
@@ -614,9 +641,7 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &ScanResult,
                 let xr = r.results.get(&t.id);
                 let m = meta.get(&t.id);
                 let st = cell_state(xr, m);
-                ui.rrect(Rect::new(x + ui.px(16.0), y + (ui.lh(fd) - cs) / 2, cs, cs), 3.0, cell_color(&th, st), None);
                 let nm = ui.fonts.ellipsize(fd, &t.name, dn - ui.px(8.0));
-                ui.text(x + ui.px(36.0), y, fd, th.text, &nm);
                 let mut tail = String::new();
                 let mut tail_c = th.faint;
                 let mut can_direct = false;
@@ -633,19 +658,24 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &ScanResult,
                     }
                     _ => {}
                 }
-                let tail_w = if tail.is_empty() { 0 } else { ui.tw(fd, &tail) + ui.px(12.0) } + if can_direct { ui.tw(ui.font(12.0, true), "Пустить напрямую") + ui.px(12.0) } else { 0 };
+                let tail_w = if tail.is_empty() { 0 } else { ui.tw(fd, &tail) + ui.px(12.0) } + if can_direct { ui.btn_w("Пустить напрямую", true) } else { 0 };
+                // строка с кнопкой выше остальных: текст в ней по центру
+                let line_h = if can_direct { ui.btn_h(true) } else { ui.lh(fd) };
+                let ty = y + (line_h - ui.lh(fd)) / 2;
                 let det = xr.map(|v| human_detail(&v.detail)).unwrap_or_else(|| "—".into());
                 let dw = w - ui.px(36.0) - dn - tail_w;
                 let det_s = ui.fonts.ellipsize(fd, &det, dw);
-                ui.text(x + ui.px(36.0) + dn, y, fd, th.muted, &det_s);
+                ui.rrect(Rect::new(x + ui.px(16.0), y + (line_h - cs) / 2, cs, cs), 3.0, cell_color(&th, st), None);
+                ui.text(x + ui.px(36.0), ty, fd, th.text, &nm);
+                ui.text(x + ui.px(36.0) + dn, ty, fd, th.muted, &det_s);
                 let mut tx = x + w - tail_w;
                 if !tail.is_empty() {
-                    tx += ui.text(tx, y, fd, tail_c, &tail) + ui.px(12.0);
+                    tx += ui.text(tx, ty, fd, tail_c, &tail) + ui.px(12.0);
                 }
-                if can_direct && ui.button(id2(id("direct"), &t.id), tx, y, "Пустить напрямую", Btn::Link, is_admin, true).1 {
+                if can_direct && ui.button(id2(id("direct"), &t.id), tx, y, "Пустить напрямую", Btn::Normal, is_admin, true).1 {
                     direct_host = t.url.as_deref().and_then(host_of);
                 }
-                y += ui.lh(fd) + ui.px(4.0);
+                y += line_h + ui.px(4.0);
             }
             y += ui.px(8.0);
         }
@@ -662,7 +692,7 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &ScanResult,
         let h2 = h.clone();
         app.run("scan-direct", move || api::rule_add(&h2, "direct", "ломает стратегия", None), move |app, r| {
             app.apply_split(r);
-            app.toast(format!("{h} теперь идёт напрямую — перезапустите запрет"));
+            app.toast(format!("{h} теперь идёт напрямую. Перезапустите запрет"));
         });
     }
     let _ = Color(0);
@@ -688,7 +718,7 @@ fn host_of(url: &str) -> Option<String> {
 fn apply(app: &mut App, strategy: String) {
     let installed = app.status.as_ref().is_some_and(|s| s.zapret.service.is_some());
     let body = if installed {
-        "Служба переключится на эту стратегию. Если запрет работает — перезапустите его после этого.".to_string()
+        "Служба переключится на эту стратегию. Если запрет работает, перезапустите его после этого.".to_string()
     } else {
         format!("Служба будет создана со стратегией «{strategy}» без автозапуска и не запустится сама.")
     };

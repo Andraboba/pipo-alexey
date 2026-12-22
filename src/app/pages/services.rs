@@ -45,7 +45,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         y,
         w,
         "Сервисы",
-        "ChatGPT, Gemini, Grok и другие сервисы сами закрыли доступ из России — запрет тут не поможет. Через hosts их домены направляются на обратные прокси из открытых списков. Claude и Anthropic не поддерживаются",
+        "ChatGPT, Gemini, Grok и другие сервисы сами закрыли доступ из России, запрет тут не поможет. Через hosts их домены направляются на обратные прокси из открытых списков. Claude и Anthropic не поддерживаются",
     ) + ui.px(20.0);
     let Some(data) = app.pages.services.data.clone() else {
         let f = ui.font(14.0, false);
@@ -59,7 +59,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
             x,
             y,
             w,
-            &format!("Правил Пипо Алексея больше нет в hosts — скорее всего, их откатил Защитник Windows (он считает такие правки «захватом hosts»). Добавьте файл {} в исключения Защитника и запишите правила заново", st.hosts_path),
+            &format!("Правил Пипо Алексея больше нет в hosts. Скорее всего, их откатил Защитник Windows (он считает такие правки «захватом hosts»). Добавьте файл {} в исключения Защитника и запишите правила заново", st.hosts_path),
             ui.th.red_soft,
         ) + gap;
     }
@@ -70,7 +70,11 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     // источник и что сейчас в hosts
     y = card(app, ui, x, y, w, |app, ui, x, y, w| {
         let th = ui.th;
-        let side = ui.px(200.0);
+        let name = data.sources.iter().find(|s| s.key == st.source).map(|s| s.name.clone()).unwrap_or_default();
+        let sub = if st.in_hosts > 0 { format!("{} {} · {name}", st.sections.len(), plural(st.sections.len(), "сервис", "сервиса", "сервисов")) } else { "ничего".into() };
+        let label = if empty { "Загрузить списки" } else { "Обновить списки" };
+        // правая колонка ровно по своему содержимому — кнопка стоит у края карточки
+        let side = ui.btn_w(label, false).max(ui.tw(ui.font(12.0, false), &sub));
         let ty = title(ui, x, y, "Источник", "") + ui.px(8.0);
         let opts: Vec<(&str, &str)> = data.sources.iter().map(|s| (s.key.as_str(), s.name.as_str())).collect();
         let (r, v) = ui.seg(id("svc-src"), x, ty, &opts, &src.key, true);
@@ -91,10 +95,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         ui.text(sx, y, fe, th.faint, "Сейчас в hosts");
         let fb = ui.font(22.0, true);
         ui.text(sx, y + ui.lh(fe), fb, th.text, &st.in_hosts.to_string());
-        let name = data.sources.iter().find(|s| s.key == st.source).map(|s| s.name.clone()).unwrap_or_default();
-        let sub = if st.in_hosts > 0 { format!("{} серв. · {name}", st.sections.len()) } else { "ничего".into() };
         ui.text(sx, y + ui.lh(fe) + ui.lh(fb), fe, th.faint, &sub);
-        let label = if empty { "Загрузить списки" } else { "Обновить списки" };
         let by = y + ui.lh(fe) + ui.lh(fb) + ui.lh(fe) + ui.px(10.0);
         let busy = app.is_busy("hosts");
         if ui.button(id("svc-refresh"), sx, by, if busy { "Загружаю…" } else { label }, Btn::Normal, !busy && !app.job_running(), false).1 {
@@ -113,34 +114,6 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     if !empty {
         y = card(app, ui, x, y, w, |app, ui, x, y, w| sections(app, ui, x, y, w, &src.sections)) + gap;
     }
-
-    // итог и запись
-    y = card(app, ui, x, y, w, |app, ui, x, y, w| {
-        let th = ui.th;
-        let pst = &app.pages.services;
-        let a: BTreeSet<&String> = pst.picked.iter().collect();
-        let b: BTreeSet<&String> = st.sections.iter().collect();
-        let dirty = pst.source != st.source || a != b;
-        let n = pst.picked.len();
-        let f = ui.font(14.0, false);
-        let bh = ui.btn_h(false);
-        ui.text(x, y + (bh - ui.lh(f)) / 2, f, th.text, &format!("Выбрано {n} · {}", if dirty { "изменения не записаны" } else { "совпадает с hosts" }));
-        let admin = app.status.as_ref().is_some_and(|s| s.admin);
-        let busy = app.is_busy("hosts") || app.job_running();
-        let wl = ui.btn_w("Записать в hosts", false);
-        let (r, go) = ui.button(id("svc-apply"), x + w - wl, y, "Записать в hosts", Btn::Solid, dirty && admin && !busy && !(empty && n > 0), false);
-        if go {
-            let names: Vec<String> = pst.picked.iter().cloned().collect();
-            apply(app, names, src.name.clone());
-        }
-        if st.in_hosts > 0 {
-            let wr = ui.btn_w("Убрать всё", false);
-            if ui.button(id("svc-remove"), r.x - ui.px(8.0) - wr, y, "Убрать всё", Btn::Ghost, admin && !busy, false).1 {
-                apply(app, Vec::new(), src.name.clone());
-            }
-        }
-        y + bh
-    }) + gap;
 
     // быстрая проверка
     card(app, ui, x, y, w, |app, ui, x, y, w| {
@@ -174,6 +147,40 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     })
 }
 
+pub fn has_footer(app: &App) -> bool {
+    app.pages.services.data.is_some()
+}
+
+/// Итог выбора и запись в hosts.
+pub fn footer(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) {
+    let Some(data) = app.pages.services.data.clone() else { return };
+    let source = app.pages.services.source.clone();
+    let Some(src) = data.sources.iter().find(|s| s.key == source).or(data.sources.first()).cloned() else { return };
+    let (st, empty) = (&data.status, src.sections.is_empty());
+    let pst = &app.pages.services;
+    let a: BTreeSet<&String> = pst.picked.iter().collect();
+    let b: BTreeSet<&String> = st.sections.iter().collect();
+    let dirty = pst.source != st.source || a != b;
+    let n = pst.picked.len();
+    let f = ui.font(14.0, false);
+    let bh = ui.btn_h(false);
+    let admin = app.status.as_ref().is_some_and(|s| s.admin);
+    let busy = app.is_busy("hosts") || app.job_running();
+    let mut bx = x + w - ui.btn_w("Записать в hosts", false);
+    if ui.button(id("svc-apply"), bx, y, "Записать в hosts", Btn::Solid, dirty && admin && !busy && !(empty && n > 0), false).1 {
+        let names: Vec<String> = app.pages.services.picked.iter().cloned().collect();
+        apply(app, names, src.name.clone());
+    }
+    if st.in_hosts > 0 {
+        bx -= ui.px(8.0) + ui.btn_w("Убрать всё", false);
+        if ui.button(id("svc-remove"), bx, y, "Убрать всё", Btn::Normal, admin && !busy, false).1 {
+            apply(app, Vec::new(), src.name.clone());
+        }
+    }
+    let line = format!("Выбрано {n} · {}", if dirty { "изменения не записаны" } else { "совпадает с hosts" });
+    ui.text_fit(x, y + (bh - ui.lh(f)) / 2, bx - x - ui.px(16.0), f, ui.th.text, &line);
+}
+
 fn apply(app: &mut App, names: Vec<String>, src_name: String) {
     let n = names.len();
     let source = app.pages.services.source.clone();
@@ -200,7 +207,7 @@ fn apply(app: &mut App, names: Vec<String>, src_name: String) {
 
 fn sections(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, all: &[SectionView]) -> i32 {
     let th = ui.th;
-    title(ui, x, y, "Сервисы", &all.len().to_string());
+    title(ui, x, y, "Все сервисы", &all.len().to_string());
     let sw = ui.px(260.0).min(w / 2);
     ui.edit(id("svc-q"), Rect::new(x + w - sw, y - ui.px(4.0), sw, ui.px(32.0)), &mut app.pages.services.query, "Поиск: сервис или домен", true);
     let mut y = y + ui.px(40.0);
@@ -230,7 +237,7 @@ fn sections(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, all: &[SectionVi
                 flip = Some(s.name.clone());
             }
             let hot = ui.hover(r);
-            let (bg, line) = if on { (th.raised, th.amber.with_alpha(0.5)) } else { (Color(0), if hot { th.line2 } else { th.line }) };
+            let (bg, line) = if on { (th.raised, th.text.with_alpha(0.3)) } else { (Color(0), if hot { th.line2 } else { th.line }) };
             ui.rrect(r, 10.0, bg, Some(line));
             let under = ui.under;
             ui.under = bg.over(th.panel);

@@ -362,9 +362,9 @@ pub fn zapret_view(z: &crate::core::zapret::Status) -> View {
     let on = z.service.as_deref() == Some("running") || z.winws_running;
     if !z.exists {
         if z.packs.iter().any(|p| p.legacy) {
-            return View { label: "Нужно обновление".into(), lamp: "amber", sub: "В папке ещё zapret 1. Flowseal перешёл на zapret2 — обновите его во вкладке «Обновления»".into(), on };
+            return View { label: "Нужно обновление".into(), lamp: "amber", sub: "В папке ещё zapret 1. Flowseal перешёл на zapret2, обновите его во вкладке «Обновления»".into(), on };
         }
-        return View { label: "Не найден".into(), lamp: "red", sub: "Нет ни одного набора стратегий с bin\\winws2.exe — проверьте «Настройки» или установите во вкладке «Обновления»".into(), on };
+        return View { label: "Не найден".into(), lamp: "red", sub: "Нет ни одного набора стратегий с bin\\winws2.exe. Проверьте «Настройки» или установите во вкладке «Обновления»".into(), on };
     }
     match z.service.as_deref() {
         None if z.winws_running => View { label: "Работает (.bat)".into(), lamp: "green", sub: "winws запущен из .bat-файла, не как служба".into(), on },
@@ -418,7 +418,9 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     // меню слева
     let collapsed = app.settings.ui_nav_collapsed;
     let nav_w = ui.px(if collapsed { 64.0 } else { 240.0 });
-    let content = Rect::new(nav_w, header_h, w - nav_w, h - header_h);
+    // внизу длинных вкладок закреплена полоса с главной кнопкой
+    let foot_h = if app.status.is_some() { pages::footer_h(app, ui) } else { 0 };
+    let content = Rect::new(nav_w, header_h, w - nav_w, h - header_h - foot_h);
 
     // страница — первой, чтобы шапка и меню рисовались поверх прокрученного содержимого
     ui.push_clip(content);
@@ -439,6 +441,14 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     let content_h = end + off - content.y + ui.px(96.0);
     ui.pop_clip();
     ui.scrollbar(sid, content, content_h);
+    if foot_h > 0 {
+        let r = Rect::new(content.x, content.b(), content.w, foot_h);
+        ui.rect(r, th.panel);
+        ui.hline(r.x, r.y, r.w, th.line2);
+        ui.under = th.panel;
+        pages::footer(app, ui, cx, r.y + (r.h - ui.btn_h(false)) / 2, cw);
+        ui.under = th.bg;
+    }
 
     // меню вкладок
     nav(app, ui, Rect::new(0, header_h, nav_w, h - header_h), collapsed);
@@ -458,7 +468,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         tour(app, ui, nav_w, header_h);
     }
     ui.blocked = false;
-    toasts(app, ui);
+    toasts(app, ui, foot_h);
     if !app.toasts.is_empty() {
         let next = app.toasts.iter().map(|t| t.until).min().unwrap();
         let ms = next.saturating_duration_since(Instant::now()).as_millis() as u32 + 20;
@@ -509,7 +519,7 @@ fn topbar(app: &mut App, ui: &mut Ui, r: Rect) {
             let ly = br.y + (br.h - ui.lh(fl)) / 2;
             let lw = ui.text(tx, ly, fl, th.muted, label);
             ui.text(tx + lw + ui.px(8.0), ly, fb, th.text, state);
-            ui.tooltip(key, br, "Клик — открыть вкладку, правая кнопка — меню: запустить или остановить");
+            ui.tooltip(key, br, "Клик открывает вкладку, правая кнопка: запустить или остановить");
             ui.under = th.sunk;
         }
     }
@@ -531,18 +541,19 @@ fn topbar(app: &mut App, ui: &mut Ui, r: Rect) {
 
 struct Banner {
     text: &'static str,
-    amber: bool,
+    /// с кнопкой «Перезапустить запрет» (иначе — предупреждение красным)
+    action: bool,
 }
 
 fn banner_list(app: &App) -> Vec<Banner> {
     let mut out = Vec::new();
     if let Some(s) = &app.status {
         if !s.admin {
-            out.push(Banner { text: "Пипо Алексей запущен без прав администратора — можно смотреть, но не управлять запретом. Запустите его заново и разрешите запрос прав администратора", amber: false });
+            out.push(Banner { text: "Пипо Алексей запущен без прав администратора: можно смотреть, но не управлять запретом. Запустите его заново и разрешите запрос прав администратора", action: false });
         }
     }
     if app.restart_needed {
-        out.push(Banner { text: "Списки обновлены, а запрет работает со старыми — перезапустите его, чтобы применить", amber: true });
+        out.push(Banner { text: "Списки обновлены, а запрет работает со старыми. Перезапустите его, чтобы применить новые", action: true });
     }
     out
 }
@@ -552,7 +563,7 @@ fn banners_height(app: &App, ui: &Ui, w: i32) -> i32 {
     banner_list(app)
         .iter()
         .map(|b| {
-            let tw = w - ui.px(48.0) - if b.amber { ui.px(260.0) } else { 0 };
+            let tw = w - ui.px(48.0) - if b.action { ui.px(260.0) } else { 0 };
             ui.para_h(tw, f, b.text).max(ui.px(28.0)) + ui.px(24.0)
         })
         .sum()
@@ -563,16 +574,17 @@ fn banners(app: &mut App, ui: &mut Ui, r: Rect) {
     let f = ui.font(13.0, false);
     let mut y = r.y;
     for b in banner_list(app) {
-        let tw = r.w - ui.px(48.0) - if b.amber { ui.px(260.0) } else { 0 };
+        let tw = r.w - ui.px(48.0) - if b.action { ui.px(260.0) } else { 0 };
         let h = ui.para_h(tw, f, b.text).max(ui.px(28.0)) + ui.px(24.0);
-        let bg = if b.amber { th.amber_soft } else { th.red_soft };
+        // янтарный занят маршрутом «через запрет», поэтому напоминание — нейтральное
+        let bg = if b.action { th.raised } else { th.red_soft };
         ui.rect(Rect::new(r.x, y, r.w, h), th.bg);
         ui.rect(Rect::new(r.x, y, r.w, h), bg);
         ui.hline(r.x, y + h - ui.px(1.0).max(1), r.w, th.line);
         ui.under = bg.over(th.bg);
         let th_ = ui.para_h(tw, f, b.text);
         ui.para(r.x + ui.px(24.0), y + (h - th_) / 2, tw, f, th.text, b.text);
-        if b.amber {
+        if b.action {
             let by = y + (h - ui.btn_h(true)) / 2;
             let bx = r.r() - ui.px(24.0) - ui.btn_w("Позже", true) - ui.px(8.0) - ui.btn_w("Перезапустить запрет", true);
             let busy = app.is_busy("restart");
@@ -612,16 +624,18 @@ fn nav(app: &mut App, ui: &mut Ui, r: Rect, collapsed: bool) {
         }
         let active = app.tab == t;
         let hot = ui.hover(ir);
+        // в светлой теме raised и sunk совпадают: выбранный пункт там белый с рамкой
+        let on_bg = if th.dark { th.raised } else { th.panel };
         if active {
-            ui.rrect(ir, 8.0, th.raised, None);
+            ui.rrect(ir, 8.0, on_bg, Some(if th.dark { th.line } else { th.line2 }));
         } else if hot {
             ui.rrect(ir, 8.0, th.panel, None);
         }
         if tour_tab == Some(t) {
-            ui.rrect(ir.inset(-ui.px(3.0)), 10.0, Color(0), Some(th.amber));
+            ui.rrect(ir.inset(-ui.px(3.0)), 10.0, Color(0), Some(th.text));
         }
-        ui.under = if active { th.raised } else if hot { th.panel } else { th.sunk };
-        let gc = if active { th.amber } else if hot { th.text } else { th.muted };
+        ui.under = if active { on_bg } else if hot { th.panel } else { th.sunk };
+        let gc = if active || hot { th.text } else { th.muted };
         let gx = if collapsed { ir.x + (ir.w - ui.px(20.0)) / 2 } else { ir.x + ui.px(10.0) };
         ui.icon(gx, ir.y + (ih - ui.px(20.0)) / 2, 20.0, gc, glyph);
         if !collapsed {
@@ -686,7 +700,7 @@ fn lamp_menu(app: &mut App, ui: &mut Ui, kind: Lamp, anchor: Rect) {
                     It { label: "Остановить", enabled: running || z.winws_running, act: 2 },
                     It { label: "Перезапустить", enabled: running, act: 3 },
                 ],
-                (!installed).then_some("Служба не установлена — выберите стратегию на «Пульте»"),
+                (!installed).then_some("Служба не установлена. Выберите стратегию на «Пульте»"),
             )
         }
         Lamp::Tg => {
@@ -695,7 +709,7 @@ fn lamp_menu(app: &mut App, ui: &mut Ui, kind: Lamp, anchor: Rect) {
                 "Прокси Telegram",
                 tg_view(t),
                 vec![It { label: "Запустить", enabled: t.installed && !t.running, act: 4 }, It { label: "Остановить", enabled: t.running, act: 5 }],
-                (!t.installed).then_some("Прокси не установлен — его можно поставить во вкладке «Обновления»"),
+                (!t.installed).then_some("Прокси не установлен. Его можно поставить во вкладке «Обновления»"),
             )
         }
     };
@@ -828,11 +842,11 @@ fn dialog(app: &mut App, ui: &mut Ui) {
     }
 }
 
-fn toasts(app: &mut App, ui: &mut Ui) {
+fn toasts(app: &mut App, ui: &mut Ui, foot_h: i32) {
     let th = ui.th;
     let f = ui.font(13.0, false);
     let maxw = ui.px(420.0);
-    let mut y = ui.height - ui.px(24.0);
+    let mut y = ui.height - foot_h - ui.px(24.0);
     for t in app.toasts.iter().rev() {
         let tw = maxw - ui.px(32.0);
         let lines_h = ui.para_h(tw, f, &t.text);
@@ -886,7 +900,7 @@ fn tour(app: &mut App, ui: &mut Ui, nav_w: i32, header_h: i32) {
         let bw = ui.btn_w("Назад", true);
         back = ui.button(id("tour-back"), r.r() - ui.px(20.0) - nw - ui.px(8.0) - bw, by, "Назад", Btn::Ghost, true, true).1;
     }
-    let skip = !last && ui.button(id("tour-skip"), r.x + ui.px(20.0), by + (ui.btn_h(true) - ui.lh(ui.font(12.0, true))) / 2, "Пропустить", Btn::Link, true, true).1;
+    let skip = !last && ui.button(id("tour-skip"), r.x + ui.px(8.0), by, "Пропустить", Btn::Ghost, true, true).1;
     ui.under = th.bg;
     let esc = ui.inp.keys.iter().any(|k| k.vk == 0x1B);
     if next && !last {

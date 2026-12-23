@@ -592,6 +592,9 @@ fn install_pack(
             if zapret::list_strategies(main).contains(strategy) {
                 zapret::reconfigure_service(main)?;
                 job.say(format!("Служба перенастроена на стратегию «{strategy}»"));
+                if let Some(why) = zapret::youtube_ws_problem(main, strategy) {
+                    job.warn(why);
+                }
             } else {
                 job.warn(format!("Стратегии «{strategy}» нет в новой версии — выберите другую на «Пульте»"));
             }

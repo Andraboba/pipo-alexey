@@ -6,7 +6,7 @@ use crate::core::zapret::KINLAY_TAG;
 use crate::ui::gfx::{Icon, Rect};
 use crate::ui::ui::{id, Btn, Item, Ui};
 
-use super::{card, card_pair, cols2, domains, fmt, hint, kv, label, nets, title, two_cols, GAP};
+use super::{card, card_pair, cols2, domains, fmt, hint, inline_banner, kv, label, nets, title, two_cols, GAP};
 
 #[derive(Default)]
 pub struct State {
@@ -144,6 +144,9 @@ fn engine(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     }
     let right_b = hint(ui, ax, ay2 + ui.px(28.0), c2, if z.autostart { "Запрет запускается вместе с Windows" } else { "Запрет стартует только по кнопке «Запустить»" });
     y = if two { left_b.max(right_b) } else { right_b };
+    if let Some(why) = &z.youtube_ws_problem {
+        y = inline_banner(ui, x, y, w, why, th.red_soft) + ui.px(GAP);
+    }
 
     // низ: наборы и удаление службы
     ui.hline(x, y, w, th.line);

@@ -6,6 +6,7 @@
 //!     остановить задачу можно.
 //! Функции блокирующие: окно зовёт их из фоновых потоков.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use super::jobs::{self, Job, Kind, Output};
@@ -72,9 +73,11 @@ pub enum ZAction {
     Remove,
 }
 
-/// Запустить службу, сперва исправив имена фейков в её команде. Не вышло исправить — запрет всё равно
-/// запускаем, но говорим об этом: иначе игры молча остаются без обхода.
+/// Запустить службу, сперва исправив её команду. Набор заменили, и собрать её заново не вышло — не запускаем:
+/// winws2 всё равно не стартует. Не вышло исправить имена фейков — запускаем, но говорим об этом: иначе игры
+/// молча остаются без обхода.
 fn start_repaired() -> Res<()> {
+    zapret::refresh_command(&zdir())?;
     let fix = zapret::repair_blob_names(&zdir());
     zapret::start_service()?;
     fix.map(|_| ()).map_err(no_game_bypass)
@@ -364,7 +367,11 @@ pub fn scan_run(strategies: Vec<String>, target_ids: &[String], custom: &str, dp
     if targets.is_empty() {
         bail!("выберите хотя бы одну цель");
     }
-    jobs::start(Kind::Scan, move |j| Ok(Output::Scan(scan::run_scan(j, &z, &strategies, targets)?)))
+    jobs::start(Kind::Scan, move |j| {
+        let problems: BTreeSet<String> = strategies.iter().filter_map(|s| zapret::youtube_ws_problem(&z, s)).collect();
+        problems.into_iter().for_each(|why| j.warn(why));
+        Ok(Output::Scan(scan::run_scan(j, &z, &strategies, targets)?))
+    })
 }
 
 // ---------- эволюция ----------

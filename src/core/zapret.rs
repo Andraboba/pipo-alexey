@@ -371,26 +371,109 @@ fn dir_prefix(p: &Path) -> String {
     p.to_string_lossy().trim_end_matches(['\\', '/']).to_owned() + "\\"
 }
 
-/// (YoutubeWSOptions, YoutubeWSProfile) — так же, как :youtube_ws_status в service.bat.
+/// Схема YouTube WS: как набор возвращает окно TCP после рукопожатия с googlevideo.com.
+struct WsScheme {
+    /// файлы для --lua-init из папки lua набора
+    files: &'static [&'static str],
+    /// функция из lua\zapret-antidpi.lua, на которой всё держится
+    function: &'static str,
+    /// действия для всех пакетов соединения
+    actions: &'static str,
+}
+
+/// В порядке предпочтения. Новая — первой: обновление поверх старой папки оставляет в ней
+/// wssize-compensate.lua, а service.bat нового выпуска им уже не пользуется.
+const WS_SCHEMES: [WsScheme; 2] = [
+    // main Flowseal после 2.0.0 (коммит 25e5ea9d, 18.12.2026), zapret2 1.0.9 и новее
+    WsScheme {
+        files: &["wssize-retry.lua"],
+        function: "wssize_fixer",
+        actions: "--lua-desync=wssize_first_retry --lua-desync=wssize_fixer:wsize=1:scale=1",
+    },
+    // Flowseal 2.0.0, kinlay0 1.2.1
+    WsScheme {
+        files: &["wssize-compensate.lua", "wssize-retry.lua"],
+        function: "wssize",
+        actions: "--in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate \
+                  --in-range=x --lua-desync=wssize:wsize=1:scale=1",
+    },
+];
+
+/// Определена ли в Lua-файле глобальная функция name.
+fn has_lua_function(file: &Path, name: &str) -> bool {
+    let defines = |line: &str| {
+        let rest = line.trim_start().strip_prefix("function ").and_then(|r| r.trim_start().strip_prefix(name));
+        rest.is_some_and(|r| r.trim_start().starts_with('('))
+    };
+    read_text(file).is_ok_and(|t| t.lines().any(defines))
+}
+
+/// Схема, для которой в наборе есть всё нужное; None — подключать нечего. Смотрим на файлы, а не на версию:
+/// winws2 не запускается, если нет файла из --lua-init или функции из --lua-desync.
+fn youtube_ws_scheme(pack: &Path) -> Option<&'static WsScheme> {
+    let lua = pack.join("lua");
+    WS_SCHEMES.iter().find(|s| {
+        s.files.iter().all(|f| lua.join(f).is_file()) && has_lua_function(&lua.join("zapret-antidpi.lua"), s.function)
+    })
+}
+
+/// (YoutubeWSOptions, YoutubeWSProfile) — так же, как :youtube_ws_status в service.bat набора.
 /// Режим — из основной папки zdir, lua-скрипты — из папки набора pack.
 fn youtube_ws_vars(zdir: &Path, pack: &Path) -> (String, String) {
     let mode = read_youtube_ws(zdir);
-    let Some((actions, extra)) = youtube_ws_action(&mode) else { return (String::new(), String::new()) };
+    let (Some((actions, extra)), Some(scheme)) = (youtube_ws_action(&mode), youtube_ws_scheme(pack)) else {
+        return (String::new(), String::new());
+    };
     let lua = dir_prefix(pack) + "lua\\";
-    let mut opts = format!(
-        "--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@\"{lua}wssize-compensate.lua\" --lua-init=@\"{lua}wssize-retry.lua\""
-    );
+    let mut opts = "--wf-tcp-empty=1 --ipcache-hostname=1".to_owned();
+    for file in scheme.files {
+        opts.push_str(&format!(" --lua-init=@\"{lua}{file}\""));
+    }
     if !extra.is_empty() {
         opts.push(' ');
         opts.push_str(extra);
     }
     let prof = format!(
         "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all \
-         --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate \
-         --in-range=x --lua-desync=wssize:wsize=1:scale=1 \
-         --payload=tls_client_hello {actions} --new"
+         {} --payload=tls_client_hello {actions} --new",
+        scheme.actions
     );
     (opts, prof)
+}
+
+/// Режим YouTube WS включён, и .bat стратегии на него рассчитан.
+fn youtube_ws_wanted(zdir: &Path, kdir: Option<&Path>, strategy: &str) -> bool {
+    let asks = |bat: String| extract_winws_command(&bat).is_ok_and(|c| c.to_lowercase().contains("%youtubewsprofile%"));
+    youtube_ws_action(&read_youtube_ws(zdir)).is_some() && read_text(&bat_in(zdir, kdir, strategy)).is_ok_and(asks)
+}
+
+/// Стратегия рассчитана на YouTube WS, а подключить нечего — текст для пользователя. None — всё в порядке.
+pub fn youtube_ws_problem(zdir: &Path, strategy: &str) -> Option<String> {
+    youtube_ws_problem_in(zdir, kinlay0_dir(zdir).as_deref(), strategy)
+}
+
+fn youtube_ws_problem_in(zdir: &Path, kdir: Option<&Path>, strategy: &str) -> Option<String> {
+    let pack = pack_in(zdir, kdir, strategy);
+    if youtube_ws_scheme(&pack).is_some() || !youtube_ws_wanted(zdir, kdir, strategy) {
+        return None;
+    }
+    let title = if pack == zdir { "Flowseal" } else { "kinlay0" };
+    Some(format!(
+        "Отдельный обход для видео YouTube (YouTube WS) не подключён: в наборе {title} нет нужных ему Lua-файлов. \
+         Остальной обход это не затрагивает. Переустановите набор во вкладке «Обновления», а если не поможет, \
+         скачайте новую версию Пипо Алексея"
+    ))
+}
+
+/// То же для установленной службы: файлы могли вернуться, а она помнит команду, собранную без профиля.
+fn service_ws_problem(zdir: &Path, kdir: Option<&Path>, strategy: &str, cmd: &str) -> Option<String> {
+    youtube_ws_problem_in(zdir, kdir, strategy).or_else(|| {
+        (command_state(zdir, kdir, strategy, cmd) == CommandState::NoYoutubeWs).then(|| {
+            "Отдельный обход для видео YouTube (YouTube WS) не подключён: служба помнит команду без него. \
+             Запустите или перезапустите запрет на «Пульте», и обход подключится"
+                .to_owned()
+        })
+    })
 }
 
 // ---------- режим IPSet ----------
@@ -895,6 +978,50 @@ pub fn reconfigure_service(zdir: &Path) -> Res<bool> {
     Ok(state().as_deref() == Some("running"))
 }
 
+/// Годится ли команда, которую помнит служба, для нынешних файлов набора.
+#[derive(Debug, PartialEq)]
+enum CommandState {
+    Fine,
+    /// winws2 с ней не запустится: в наборе больше нет Lua-файла или функции YouTube WS, которые она просит
+    Broken,
+    /// профиля YouTube WS в ней нет, а сейчас он бы собрался: вернулись файлы или включили режим
+    NoYoutubeWs,
+}
+
+fn command_state(zdir: &Path, kdir: Option<&Path>, strategy: &str, cmd: &str) -> CommandState {
+    let args: Vec<String> = split_args(cmd).iter().map(|a| a.replace('"', "")).collect();
+    let bin = args.first().and_then(|exe| Path::new(exe).parent()).unwrap_or(Path::new(""));
+    let pack = pack_in(zdir, kdir, strategy);
+    if !same_dir(bin, &pack.join("bin")) {
+        // служба из другой папки: service.bat kinlay0 пишет имя без « [kinlay0]», и, собрав команду заново,
+        // мы молча подменили бы стратегию одноимённой от Flowseal
+        return CommandState::Fine;
+    }
+    // service.bat пишет пути к Lua относительно bin
+    let lua: Vec<PathBuf> = args.iter().filter_map(|a| a.strip_prefix("--lua-init=@")).map(|f| bin.join(f)).collect();
+    let calls = |name: &str| args.iter().filter_map(|a| a.strip_prefix("--lua-desync=")).any(|d| d.split(':').next() == Some(name));
+    let undefined = |s: &WsScheme| calls(s.function) && !lua.iter().any(|f| has_lua_function(f, s.function));
+    if lua.iter().any(|f| !f.is_file()) || WS_SCHEMES.iter().any(undefined) {
+        return CommandState::Broken;
+    }
+    let has_profile = args.iter().any(|a| a == "--name=GooglevideoWS");
+    if !has_profile && youtube_ws_scheme(&pack).is_some() && youtube_ws_wanted(zdir, kdir, strategy) {
+        return CommandState::NoYoutubeWs;
+    }
+    CommandState::Fine
+}
+
+/// Собрать команду службы заново, если для нынешних файлов набора она не годится.
+pub fn refresh_command(zdir: &Path) -> Res<()> {
+    let (Some(strategy), Some((_, cmd))) = (installed_strategy(), service_config()) else { return Ok(()) };
+    if command_state(zdir, kinlay0_dir(zdir).as_deref(), &strategy, &cmd) != CommandState::Fine {
+        reconfigure_service(zdir).map_err(|e| {
+            Error(format!("набор стратегий изменился, и прежняя команда службы не подходит: {e}. Выберите стратегию на «Пульте» заново"))
+        })?;
+    }
+    Ok(())
+}
+
 pub fn start_service() -> Res<()> {
     if winws_running() && state().as_deref() != Some("running") {
         bail!("winws уже запущен отдельно (через .bat). Закройте его или нажмите «Остановить».");
@@ -1060,6 +1187,8 @@ pub struct Status {
     pub game_filter: GameFilter,
     pub ipset_mode: String,
     pub youtube_ws: String,
+    /// почему у стратегии службы не подключён YouTube WS; None — всё в порядке
+    pub youtube_ws_problem: Option<String>,
 }
 
 pub fn status(zdir: &Path) -> Status {
@@ -1067,13 +1196,16 @@ pub fn status(zdir: &Path) -> Status {
     let kdir = kinlay0_dir(zdir);
     let strategies = list_in(zdir, kdir.as_deref());
     let installed = service.is_some();
+    let strategy = if installed { installed_strategy() } else { None };
+    let ws_problem = |s: &str| service_ws_problem(zdir, kdir.as_deref(), s, &service_config()?.1);
     Status {
         dir: zdir.display().to_string(),
         exists: !strategies.is_empty(),
         version: local_version(zdir),
         packs: packs_in(zdir, kdir.as_deref()),
         service,
-        strategy: if installed { installed_strategy() } else { None },
+        youtube_ws_problem: strategy.as_deref().and_then(ws_problem),
+        strategy,
         autostart: installed && autostart_enabled() == Some(true),
         winws_running: winws_running(),
         strategies,
@@ -1380,25 +1512,181 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% 
         assert_eq!(args[0], "--chdir");
     }
 
-    #[test]
-    fn youtube_ws_lua_from_pack() {
+    // Lua-файлы наборов: только то, по чему отличаются схемы YouTube WS
+    const RETRY: (&str, &str) = ("wssize-retry.lua", "function wssize_first_retry(ctx, desync)\nend\n");
+    const COMPENSATE: (&str, &str) = ("wssize-compensate.lua", "function wssize_compensate(ctx, desync)\nend\n");
+    const ANTIDPI_107: (&str, &str) = ("zapret-antidpi.lua", "function wssize(ctx, desync)\nend\n");
+    const ANTIDPI_109: (&str, &str) = ("zapret-antidpi.lua", "function wssize(ctx, desync)\nend\n\nfunction wssize_fixer(ctx, desync)\nend\n");
+
+    /// YoutubeWSOptions и YoutubeWSProfile режима ws-disorder из service.bat Flowseal 2.0.0 и kinlay0 1.2.1 (без кавычек).
+    const WS_200: [&str; 2] = [
+        r"--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@..\lua\wssize-compensate.lua --lua-init=@..\lua\wssize-retry.lua",
+        "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero --new",
+    ];
+    /// То же из service.bat ветки main после 25e5ea9d (18.12.2026).
+    const WS_MAIN: [&str; 2] = [
+        r"--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@..\lua\wssize-retry.lua",
+        "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --lua-desync=wssize_first_retry --lua-desync=wssize_fixer:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero --new",
+    ];
+
+    /// Набор Flowseal с такими файлами в lua\ и стратегией, которая просит YouTube WS.
+    fn ws_pack(lua: &[(&str, &str)]) -> Fx {
         let f = fx();
-        write_youtube_ws(&f.z, "ws-disorder").unwrap();
-        let args = build_args_in(&f.z, Some(&f.z2), &tag("general (ALT14)"), &GameFilter::default()).unwrap();
-        assert!(args.contains(&format!("--lua-init=@{}\\lua\\wssize-retry.lua", f.z2.display())), "{args:?}");
-        assert!(args.contains(&"--name=GooglevideoWS".to_owned()));
-        assert!(write_youtube_ws(&f.z, "nope").is_err());
+        write(&f.z.join("general (WS).bat"), BAT2);
+        for (name, text) in lua {
+            write(&f.z.join("lua").join(name), text);
+        }
+        f
+    }
+
+    /// Команда этой стратегии с путями от bin, как в service.bat.
+    fn ws_command(f: &Fx) -> String {
+        let args = build_args_in(&f.z, None, "general (WS)", &GameFilter::default()).unwrap();
+        args.join(" ").replace(&f.z.display().to_string(), "..")
+    }
+
+    #[test]
+    fn youtube_ws_old_pack_keeps_compensate() {
+        let cmd = ws_command(&ws_pack(&[RETRY, COMPENSATE, ANTIDPI_107]));
+        assert!(WS_200.iter().all(|s| cmd.contains(s)), "{cmd}");
+    }
+
+    #[test]
+    fn youtube_ws_new_pack_uses_fixer() {
+        let cmd = ws_command(&ws_pack(&[RETRY, ANTIDPI_109]));
+        assert!(WS_MAIN.iter().all(|s| cmd.contains(s)), "{cmd}");
+        assert!(!cmd.contains("compensate"), "{cmd}"); // такого файла в наборе нет — winws2 не запустится
+    }
+
+    /// Обновление кладёт файлы поверх и ничего не удаляет: wssize-compensate.lua остаётся от прежнего выпуска,
+    /// но service.bat нового выпуска им уже не пользуется.
+    #[test]
+    fn youtube_ws_updated_over_old_pack_uses_fixer() {
+        let cmd = ws_command(&ws_pack(&[RETRY, COMPENSATE, ANTIDPI_109]));
+        assert!(WS_MAIN.iter().all(|s| cmd.contains(s)), "{cmd}");
+        assert!(!cmd.contains("compensate"), "{cmd}");
+    }
+
+    /// У каждого набора своя схема и свои Lua-файлы: Flowseal уже обновился, kinlay0 ещё нет.
+    #[test]
+    fn youtube_ws_scheme_is_per_pack() {
+        let f = ws_pack(&[RETRY, ANTIDPI_109]);
+        for (name, text) in [RETRY, COMPENSATE, ANTIDPI_107] {
+            write(&f.z2.join("lua").join(name), text);
+        }
+        let command = |strategy: &str, pack: &Path| {
+            let args = build_args_in(&f.z, Some(&f.z2), strategy, &GameFilter::default()).unwrap();
+            args.join(" ").replace(&format!(r"{}\lua", pack.display()), r"..\lua")
+        };
+        let (flowseal, kinlay0) = (command("general (WS)", &f.z), command(&tag("general (ALT14)"), &f.z2));
+        assert!(WS_MAIN.iter().all(|s| flowseal.contains(s)), "{flowseal}");
+        assert!(WS_200.iter().all(|s| kinlay0.contains(s)), "{kinlay0}");
+    }
+
+    /// Схему сменили ещё раз или файлы пропали: стратегия собирается без профиля YouTube WS, а не ломается.
+    #[test]
+    fn youtube_ws_without_any_scheme_is_left_out() {
+        let similar = ("zapret-antidpi.lua", "function wssize_fixer2(ctx, desync)\nend\n"); // похожее имя — не та функция
+        for lua in [&[RETRY, ANTIDPI_107][..], &[COMPENSATE, ANTIDPI_109], &[RETRY, COMPENSATE, similar], &[]] {
+            let f = ws_pack(lua);
+            let cmd = ws_command(&f);
+            write_youtube_ws(&f.z, "disabled").unwrap();
+            assert_eq!(cmd, ws_command(&f)); // ровно та же команда, что с выключенным режимом
+            assert!(!cmd.contains("wssize") && !cmd.contains("GooglevideoWS"), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn youtube_ws_problem_only_when_asked_for_and_missing() {
+        let f = ws_pack(&[RETRY, ANTIDPI_107]);
+        let problem = |s: &str| youtube_ws_problem_in(&f.z, Some(&f.z2), s);
+        let text = problem("general (WS)").unwrap();
+        assert!(text.contains("YouTube") && text.contains("наборе Flowseal") && text.contains("«Обновления»"), "{text}");
+        assert!(problem(&tag("general (ALT14)")).unwrap().contains("наборе kinlay0"));
+        assert_eq!(problem("general"), None); // этот .bat профиля YouTube WS не просит
+        write_youtube_ws(&f.z, "disabled").unwrap();
+        assert_eq!(problem("general (WS)"), None); // пользователь выключил режим сам
+        assert_eq!(youtube_ws_problem_in(&ws_pack(&[RETRY, ANTIDPI_109]).z, None, "general (WS)"), None);
+    }
+
+    /// Служба помнит команду, собранную из прежних файлов: набор заменили — winws2 с ней не запустится.
+    #[test]
+    fn service_command_broken_after_pack_replaced() {
+        let f = ws_pack(&[RETRY, COMPENSATE, ANTIDPI_107, ("zapret-lib.lua", "")]);
+        let command = || build_bin_path_in(&f.z, None, "general (WS)", &GameFilter::default()).unwrap();
+        let state = |cmd: &str| command_state(&f.z, None, "general (WS)", cmd);
+        let old = command();
+        assert_eq!(state(&old), CommandState::Fine);
+        // чистая установка нового выпуска: старого файла больше нет
+        std::fs::remove_file(f.z.join("lua").join(COMPENSATE.0)).unwrap();
+        write(&f.z.join("lua").join(ANTIDPI_109.0), ANTIDPI_109.1);
+        assert_eq!(state(&old), CommandState::Broken);
+        let new = command();
+        assert_eq!(state(&new), CommandState::Fine);
+        // вернулись на прежний выпуск: файлы на месте, но функции wssize_fixer нет
+        write(&f.z.join("lua").join(ANTIDPI_107.0), ANTIDPI_107.1);
+        assert_eq!(state(&new), CommandState::Broken);
+    }
+
+    /// Команду собрали, когда подключать было нечего. Файлы вернулись — вернуть и профиль, а до тех пор говорить,
+    /// что в службе его нет.
+    #[test]
+    fn service_command_regains_youtube_ws() {
+        let f = ws_pack(&[ANTIDPI_107, ("zapret-lib.lua", "")]);
+        let bare = build_bin_path_in(&f.z, None, "general (WS)", &GameFilter::default()).unwrap();
+        let state = |cmd: &str| command_state(&f.z, None, "general (WS)", cmd);
+        let problem = |cmd: &str| service_ws_problem(&f.z, None, "general (WS)", cmd);
+        assert_eq!(state(&bare), CommandState::Fine);
+        assert!(problem(&bare).unwrap().contains("Lua-файлов"));
+        for (name, text) in [RETRY, COMPENSATE] {
+            write(&f.z.join("lua").join(name), text);
+        }
+        assert_eq!(state(&bare), CommandState::NoYoutubeWs);
+        assert!(problem(&bare).unwrap().contains("перезапустите"));
+        let full = build_bin_path_in(&f.z, None, "general (WS)", &GameFilter::default()).unwrap();
+        assert_eq!(state(&full), CommandState::Fine);
+        assert_eq!(problem(&full), None);
+        write_youtube_ws(&f.z, "disabled").unwrap(); // выключил пользователь — возвращать нечего
+        assert_eq!(state(&bare), CommandState::Fine);
+        assert_eq!(problem(&bare), None);
+    }
+
+    /// service.bat пишет в службу пути к Lua относительно bin и в кавычках — такая команда исправна.
+    #[test]
+    fn service_command_from_service_bat_is_fine() {
+        let f = ws_pack(&[RETRY, COMPENSATE, ANTIDPI_107]);
+        let exe = f.z.join("bin").join("winws2.exe");
+        let state = |file: &str| {
+            let cmd = format!(r#""{}" --chdir --lua-init=@"..\lua\{file}" --name=GooglevideoWS"#, exe.display());
+            command_state(&f.z, None, "general (WS)", &cmd)
+        };
+        assert_eq!(state("wssize-retry.lua"), CommandState::Fine);
+        assert_eq!(state("no-such-file.lua"), CommandState::Broken);
+    }
+
+    /// service.bat kinlay0 пишет имя стратегии без « [kinlay0]», а у Flowseal есть стратегия с тем же именем:
+    /// собрав команду заново, мы молча подменили бы одну другой.
+    #[test]
+    fn service_of_another_folder_is_left_alone() {
+        let f = ws_pack(&[RETRY, COMPENSATE, ANTIDPI_107]);
+        write(&f.z2.join("general (WS).bat"), BAT2);
+        let exe = f.z2.join("bin").join("winws2.exe");
+        let cmd = format!(r#""{}" --chdir --lua-init=@"..\lua\no-such-file.lua""#, exe.display());
+        assert_eq!(command_state(&f.z, Some(&f.z2), "general (WS)", &cmd), CommandState::Fine);
+        assert_eq!(service_ws_problem(&f.z, Some(&f.z2), "general (WS)", &cmd), None);
+        assert_eq!(command_state(&f.z, Some(&f.z2), &tag("general (WS)"), &cmd), CommandState::Broken);
     }
 
     #[test]
     fn youtube_ws_default_and_unknown() {
-        let f = fx();
+        let f = ws_pack(&[RETRY, COMPENSATE, ANTIDPI_107]);
         assert_eq!(read_youtube_ws(&f.z), "ws-disorder"); // файла нет — как service.bat
+        assert!(ws_command(&f).contains("GooglevideoWS"));
         write(&f.z.join("utils").join("youtube_ws.enabled"), "mode=weird\n");
         assert_eq!(read_youtube_ws(&f.z), "disabled");
+        assert!(write_youtube_ws(&f.z, "nope").is_err());
         write_youtube_ws(&f.z, "disabled").unwrap();
-        let args = build_args_in(&f.z, Some(&f.z2), &tag("general (ALT14)"), &GameFilter::default()).unwrap();
-        assert!(!args.iter().any(|a| a.contains("Googlevideo")));
+        assert!(!ws_command(&f).contains("GooglevideoWS"));
     }
 
     #[test]

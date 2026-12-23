@@ -579,6 +579,11 @@ fn cmd_unescape(s: &str) -> String {
     out
 }
 
+/// Аргументы командной строки без кавычек.
+fn plain_args(cmd: &str) -> Vec<String> {
+    split_args(cmd).iter().map(|a| a.replace('"', "")).collect()
+}
+
 fn split_args(s: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
@@ -881,8 +886,36 @@ pub fn installed_strategy_exists(zdir: &Path) -> bool {
 
 /// Папка набора, из которого запускается служба: winws2.exe лежит в её bin и стоит в команде первым.
 fn command_root(cmd: &str) -> Option<PathBuf> {
-    let exe = split_args(cmd).first()?.replace('"', "");
-    Some(Path::new(&exe).parent()?.parent()?.to_path_buf())
+    Some(Path::new(plain_args(cmd).first()?).parent()?.parent()?.to_path_buf())
+}
+
+/// Почему на службу не действуют «Сплит», игровые профили и режим IPSet — текст для пользователя; None —
+/// предупреждать не о чем. Они меняют списки основной папки, а служба из service.bat kinlay0 или посторонней папки
+/// читает свои. И служба программы читает прежние, если основную папку сменили в «Настройках».
+fn lists_problem(zdir: &Path, cmd: &str) -> Option<String> {
+    let args = plain_args(cmd);
+    let bin = Path::new(args.first()?).parent()?; // service.bat пишет пути к спискам относительно bin
+    let options = args.iter().filter(|a| a.starts_with("--hostlist") || a.starts_with("--ipset"));
+    // без «\» — не файл, а домены и адреса прямо в команде (--hostlist-domains, --ipset-ip)
+    let files = options.filter_map(|a| a.split_once('=')).map(|(_, v)| v).filter(|v| v.contains('\\'));
+    let mut dirs: Vec<PathBuf> = files.filter_map(|f| std::path::absolute(bin.join(f).parent()?).ok()).collect();
+    dirs.dedup(); // папка почти всегда одна, а same_dir каждый раз ходит на диск
+    let (theirs, ours) = (dirs.first()?, zdir.join("lists"));
+    if dirs.iter().any(|d| same_dir(d, &ours)) {
+        return None;
+    }
+    // без списков Flowseal и *-user.txt winws2 с новой командой не запустится; и те и другие кладёт установка Flowseal
+    let step = if ["list-general.txt", "list-general-user.txt"].iter().all(|name| ours.join(name).is_file()) {
+        "выберите стратегию (можно ту же) и нажмите «Сменить стратегию»"
+    } else {
+        "установите или переустановите Flowseal и обновите списки во вкладке «Обновления»"
+    };
+    Some(format!(
+        "«Сплит», игровые профили и режим IPSet на службу не действуют: она берёт списки из {}. Чтобы перевести её \
+         на настройки программы, {step}. Потом проверьте игровой фильтр в «Играх», а свои домены из прежних списков \
+         внесите в «Сплит»",
+        theirs.display()
+    ))
 }
 
 fn set_registered_strategy(strategy: &str) -> Res<()> {
@@ -1060,7 +1093,7 @@ fn command_state(zdir: &Path, kdir: Option<&Path>, strategy: &str, cmd: &str) ->
     if !command_root(cmd).is_some_and(|root| same_dir(&root, &pack)) {
         return CommandState::Fine; // служба из посторонней папки: при запуске молча менять набор нельзя
     }
-    let args: Vec<String> = split_args(cmd).iter().map(|a| a.replace('"', "")).collect();
+    let args = plain_args(cmd);
     // service.bat пишет пути к Lua относительно bin
     let bin = pack.join("bin");
     let lua: Vec<PathBuf> = args.iter().filter_map(|a| a.strip_prefix("--lua-init=@")).map(|f| bin.join(f)).collect();
@@ -1254,6 +1287,8 @@ pub struct Status {
     pub youtube_ws: String,
     /// почему у стратегии службы не подключён YouTube WS; None — всё в порядке
     pub youtube_ws_problem: Option<String>,
+    /// почему на службу не действуют «Сплит», игровые профили и режим IPSet; None — предупреждать не о чем
+    pub lists_problem: Option<String>,
 }
 
 pub fn status(zdir: &Path) -> Status {
@@ -1262,6 +1297,7 @@ pub fn status(zdir: &Path) -> Status {
     let kdir = kinlay0_dir(zdir);
     let strategies = list_in(zdir, kdir.as_deref());
     let current = service.as_ref().and_then(|_| installed(zdir));
+    let lists = service.as_ref().and_then(|_| service_config()).and_then(|(_, cmd)| lists_problem(zdir, &cmd));
     let ws_problem = |s: &Installed| service_ws_problem(&s.zdir, s.kdir.as_deref(), &s.name, &s.cmd);
     Status {
         dir: zdir.display().to_string(),
@@ -1271,6 +1307,7 @@ pub fn status(zdir: &Path) -> Status {
         service,
         game_filter: game_filter_in(zdir, current.as_ref()),
         youtube_ws_problem: current.as_ref().and_then(ws_problem),
+        lists_problem: lists,
         strategy: current.map(|s| s.strategy),
         autostart,
         winws_running: winws_running(),
@@ -1815,6 +1852,49 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% 
         let ours = rebuilt(&tag("general (ALT14)"));
         assert!(ours.starts_with(&exe) && ours.contains(&main_lists) && !ours.contains(&own_lists), "{ours}");
         assert!(ours.contains("GooglevideoWS"), "{ours}");
+    }
+
+    /// «Сплит», игровые профили и режим IPSet меняют списки основной папки. Служба, которую поставил service.bat из
+    /// другой папки, читает свои, и правила программы молча не работают — об этом надо сказать.
+    #[test]
+    fn service_with_other_lists_is_reported() {
+        let f = fx();
+        let problem = |cmd: &str| lists_problem(&f.z, cmd);
+        let of = |name: &str| build_bin_path_in(&f.z, Some(&f.z2), name, &gf("all", DEFAULT_GAME_RANGE, DEFAULT_GAME_RANGE)).unwrap();
+        // списки основной папки: ставила программа или service.bat из этой же папки
+        assert_eq!(problem(&of("general (ALT)")), None);
+        assert_eq!(problem(&of(&tag("general (ALT14)"))), None);
+        assert_eq!(problem(&bat_command(&f.z)), None);
+        assert_eq!(problem(&bat_command(Path::new(&f.z.display().to_string().to_uppercase()))), None); // регистр пути не важен
+        // в самодельной стратегии часть списков своя, но «Сплит» она слушает
+        let mixed = format!(r#""{}" --hostlist="C:\my\sites.txt" --ipset="..\lists\ipset-all.txt""#, winws_exe(&f.z).display());
+        assert_eq!(problem(&mixed), None);
+
+        // service.bat kinlay0: первым стоит YouTube WS с доменом прямо в команде, в конец вписан свой список
+        let ws = "--chdir --hostlist-domains=googlevideo.com ";
+        let kinlay0 = bat_command(&f.z2).replace("--chdir ", ws) + r#" --hostlist="..\lists\my-sites.txt""#;
+        // что советуем: (установить Flowseal, сменить стратегию)
+        let advice = || {
+            let why = problem(&kinlay0).unwrap();
+            assert!(why.contains(&format!("из {}.", f.z2.join("lists").display())), "{why}");
+            // фильтр и свои домены после этого другие — сказать надо в любом случае
+            assert!(why.ends_with("проверьте игровой фильтр в «Играх», а свои домены из прежних списков внесите в «Сплит»"), "{why}");
+            (why.contains("установите или переустановите Flowseal"), why.contains("«Сменить стратегию»"))
+        };
+        // менять стратегию рано, пока в основной папке нет списков Flowseal или *-user.txt: winws2 не запустится
+        let (base, user) = (f.z.join("lists").join("list-general.txt"), f.z.join("lists").join("list-general-user.txt"));
+        assert!(!base.exists() && user.is_file());
+        assert_eq!(advice(), (true, false));
+        write(&base, "discord.com\n");
+        assert_eq!(advice(), (false, true));
+        std::fs::remove_file(&user).unwrap(); // Flowseal распаковали вручную и ни разу не запускали
+        assert_eq!(advice(), (true, false));
+        // посторонняя папка, даже с пробелом в пути; в «Настройках» сменили основную папку
+        assert!(problem(&bat_command(&f.tmp.join("My zapret"))).unwrap().contains(r"My zapret\lists."));
+        assert!(lists_problem(&f.tmp.join("New"), &of("general (ALT)")).unwrap().contains(&format!("из {}.", f.z.join("lists").display())));
+        // списков в команде нет — сказать нечего
+        assert_eq!(problem(""), None);
+        assert_eq!(problem(r#""C:\Other\bin\winws2.exe" --chdir --filter-tcp=443"#), None);
     }
 
     /// Режим YouTube WS такой службы — тоже из папки kinlay0: выключен там — не жалуемся и не включаем заново.

@@ -144,7 +144,7 @@ fn engine(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     }
     let right_b = hint(ui, ax, ay2 + ui.px(28.0), c2, if z.autostart { "Запрет запускается вместе с Windows" } else { "Запрет стартует только по кнопке «Запустить»" });
     y = if two { left_b.max(right_b) } else { right_b };
-    if let Some(why) = &z.youtube_ws_problem {
+    for why in [&z.lists_problem, &z.youtube_ws_problem].into_iter().flatten() {
         y = inline_banner(ui, x, y, w, why, th.red_soft) + ui.px(GAP);
     }
 

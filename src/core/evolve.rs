@@ -27,7 +27,7 @@ use serde::ser::{SerializeMap, SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::jobs::{Job, Output};
-use super::scan::{self, py_round, py_round_int, Target};
+use super::scan::{self, latency_penalty, py_round, py_round_int, CheckRes, Target};
 use super::{settings, split, suspend, winutil, zapret, Error, Res, Rng};
 use crate::bail;
 
@@ -658,32 +658,20 @@ struct StateHead {
 
 // ---------- движок ----------
 
-/// До стольких мс задержка — обычная разница между стратегиями, дальше её уже видно в жизни.
-pub const LAT_OK_MS: f64 = 500.0;
-
-/// Штраф за задержку TLS-соединения. До LAT_OK_MS — 0,05 за каждые 100 мс: больше разницы в длине
-/// цепочки, но меньше одной починенной цели. Сверх — по 1 за секунду, без потолка: рукопожатие в
-/// несколько секунд роняет звонок в Discord, и такая стратегия хуже той, что чинит на сайт меньше.
-pub fn latency_penalty(ms: f64) -> f64 {
-    ms.min(LAT_OK_MS) / 100.0 * 0.05 + (ms - LAT_OK_MS).max(0.0) / 1000.0
-}
-
-/// Второй по медленности сайт (один сайт — он сам; 0 — ни один не открылся). Не медиана:
-/// медленный Discord среди быстрых сайтов — это и есть выпадение из звонка. Но и не самый
-/// медленный: сервер и без запрета иногда отвечает секунду (vk.com), а стратегия, что тянет
-/// рукопожатие, тянет его на многих сайтах — у Discord одних целей четыре.
-fn slow_ms(v: impl IntoIterator<Item = u64>) -> u64 {
-    let mut v: Vec<u64> = v.into_iter().collect();
-    v.sort_unstable_by(|a, b| b.cmp(a));
-    v.get(1).or(v.first()).copied().unwrap_or(0)
-}
-
 /// Версия замера ms в пуле: 1 — задержка curl, медиана по сайтам; 2 — худшее из curl и
 /// браузерного ClientHello, второй по медленности сайт. Замеры другой версии не сравнить — перемеряем.
 pub const LAT_VERSION: u32 = 2;
 
-/// (балл каждой цели, задержка соединения в мс — slow_ms по открывшимся сайтам)
+/// (балл каждой цели, задержка соединения в мс — scan::slow_ms)
 pub type EvalResult = Option<(BTreeMap<String, f64>, u64)>;
+
+/// Что поиск берёт из проверки: сырой балл (не CheckRes::points) и задержку. За сайт, которого не
+/// дождался браузер, наказывает latency_penalty — снять ещё и полбалла значило бы посчитать одно и то
+/// же дважды, а замеры в сохранённом пуле стали бы несравнимы с новыми.
+fn measured(res: BTreeMap<String, CheckRes>) -> (BTreeMap<String, f64>, u64) {
+    let ms = scan::slow_ms(res.values().filter_map(|r| r.lat));
+    (res.into_iter().map(|(k, r)| (k, r.score)).collect(), ms)
+}
 
 /// Всё, что движку нужно от мира, — подменяется в тестах (без сети и winws).
 pub struct Params<'a> {
@@ -1377,8 +1365,7 @@ pub fn run_evolve(job: &Job, zdir: &Path, targets: Vec<Target>, hours: f64, resu
                 let proc = proc?; // трижды не запустился — winws2 не принимает эти аргументы
                 let res = scan::check_all(t_ref, p_ref);
                 scan::stop_winws(Some(proc));
-                let ms = slow_ms(res.values().filter_map(|r| r.lat));
-                Some((res.into_iter().map(|(k, r)| (k, r.score)).collect(), ms))
+                Some(measured(res))
             },
             baseline,
             deadline,
@@ -1659,21 +1646,20 @@ mod tests {
         [("blocked1".to_string(), b), ("blocked2".to_string(), b), ("open1".to_string(), open)].into()
     }
 
-    /// «Игрушечный DPI»: пробивает фейк с tcp_md5 перед разрезанием посередине домена (midsld);
-    /// фейк без обмана ломает открытый сайт.
     #[test]
-    fn latency_ranks_equal_candidates_and_seconds_cost_more_than_a_fix() {
-        assert_eq!(slow_ms([300, 100, 1200, 200]), 300); // один выброс не в счёт
-        assert_eq!(slow_ms([6000, 100, 6200, 200]), 6000);
-        assert_eq!(slow_ms([700]), 700);
-        assert_eq!(slow_ms([]), 0);
-        // +100 мс весят больше лишнего шага цепочки (0,02); до секунды — меньше одной починенной цели
-        assert!(latency_penalty(100.0) > 0.02);
-        assert!(latency_penalty(150.0) < latency_penalty(400.0));
-        assert!(latency_penalty(1000.0) < 1.0);
-        // рукопожатие в 6 с (выпадение из звонка) хуже, чем не починить несколько сайтов
-        assert!(latency_penalty(1500.0) > 1.0);
-        assert!(latency_penalty(6000.0) > 5.0);
+    fn hanging_site_costs_the_search_latency_and_not_points() {
+        let site = |lat| CheckRes { score: 1.0, detail: "TLS1.2 200; TLS1.3 200".into(), ms: 700, lat: Some(lat) };
+        let (scores, ms) = measured([("a".to_string(), site(3000)), ("b".to_string(), site(3000)), ("c".to_string(), site(250))].into());
+        assert_eq!(scores.into_values().collect::<Vec<_>>(), [1.0, 1.0, 1.0]);
+        assert_eq!(ms, 3000);
+        let mut g = Grader::new(vec![0.0, 0.0, 1.0]);
+        let mut c = Cand::new(vec![ps("multisplit:pos=2")], "", 0);
+        c.evals.push(vec![1.0; 3]);
+        c.ms.push(ms);
+        g.see(&c);
+        // 2 починенных сайта − 0,02 за шаг − 2,75 за три секунды — как в поисках, что уже лежат на диске
+        assert_eq!(g.score(&c).fitness, -0.77);
+        assert_eq!(LAT_VERSION, 2);
     }
 
     #[test]
@@ -1691,6 +1677,8 @@ mod tests {
         assert!(g.score(&fast).fitness > g.score(&slow).fitness);
     }
 
+    /// «Игрушечный DPI»: пробивает фейк с tcp_md5 перед разрезанием посередине домена (midsld);
+    /// фейк без обмана ломает открытый сайт.
     fn toy_dpi(g: &[Step]) -> EvalResult {
         let fakes: Vec<&Step> = g.iter().filter(|s| s.func == "fake").collect();
         let term = g.last().filter(|s| s.func != "fake");

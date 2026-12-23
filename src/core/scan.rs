@@ -5,6 +5,8 @@
 //!   * сайт — curl HEAD по HTTPS отдельно с TLS 1.2 и TLS 1.3; ошибка сертификата = подмена
 //!     (блокировка), а не «работает». Если сайт ответил — ещё POST 64 КБ на него же: ТСПУ часто
 //!     пропускает рукопожатие и короткий ответ, но замораживает соединение после 16–20 КБ;
+//!   * сверх тестера — рукопожатие размером как у браузера: у curl оно короче, и стратегия, быстрая
+//!     для curl, в браузере может зависать. Не прошло — сайт открыт наполовину;
 //!   * «16–20 КБ» — набор hyperion-cs/dpi-checkers: POST 64 КБ; отправили, а в ответ ничего
 //!     до таймаута — характерная заморозка соединения DPI;
 //!   * IP/подсеть игры — TCP-подключение к порту + ping.
@@ -57,6 +59,33 @@ pub struct CheckRes {
     pub lat: Option<u64>,
 }
 
+/// Балл за одно только «curl не умеет TLS 1.3» (Windows 10): сам сайт при этом не открылся.
+const ONLY_UNSUPPORTED: f64 = 0.25;
+
+impl CheckRes {
+    /// curl сайт открыл, а браузер бы не дождался.
+    pub fn stuck(&self) -> bool {
+        self.hung() && self.score > ONLY_UNSUPPORTED
+    }
+
+    /// Балл цели в «Подборе»: открывает только curl — половина, не открывает никто — ноль. Поле score
+    /// остаётся сырым замером: по нему и lat считает «Эволюция», а за зависший сайт берёт latency_penalty.
+    pub fn points(&self) -> f64 {
+        if self.stuck() {
+            self.score / 2.0
+        } else if self.hung() {
+            0.0
+        } else {
+            self.score
+        }
+    }
+
+    /// Рукопожатие размером как у браузера не прошло или тянулось HELLO_TIMEOUT_MS и дольше.
+    fn hung(&self) -> bool {
+        self.lat.is_some_and(|ms| ms >= HELLO_TIMEOUT_MS)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Row {
     pub strategy: String,
@@ -70,7 +99,7 @@ pub struct Row {
     pub ms: Option<u64>,
     #[serde(default)]
     pub error: Option<String>,
-    /// ideal | partial | broken | failed
+    /// ideal | slow | partial | broken | failed
     #[serde(default)]
     pub grade: Option<String>,
     #[serde(default)]
@@ -358,9 +387,9 @@ pub fn url_hostname(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_lowercase())
 }
 
-/// Порт из https-URL (по умолчанию 443).
+/// Порт из URL (по умолчанию 443, у http:// — 80).
 fn url_port(url: &str) -> Option<u16> {
-    let (_, rest) = url.split_once("://")?;
+    let (scheme, rest) = url.split_once("://")?;
     let netloc = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
     let hostport = netloc.rsplit_once('@').map(|(_, h)| h).unwrap_or(netloc);
     let tail = match hostport.strip_prefix('[') {
@@ -369,7 +398,7 @@ fn url_port(url: &str) -> Option<u16> {
     };
     match tail.strip_prefix(':') {
         Some(p) => p.parse().ok(),
-        None => Some(443),
+        None => Some(if scheme.eq_ignore_ascii_case("http") { 80 } else { 443 }),
     }
 }
 
@@ -648,25 +677,85 @@ pub fn check_all(targets: &[Target], payload: &Path) -> BTreeMap<String, CheckRe
     check_all_with(targets, &|t| check_one(t, payload))
 }
 
+// ---------- задержка соединения, общая с evolve ----------
+
+/// До стольких мс задержка — обычная разница между стратегиями, дальше её уже видно в жизни.
+pub const LAT_OK_MS: f64 = 500.0;
+
+/// С секунды стратегия «медленная»: столько добавляет уже она, а не дорога до далёкого сервера.
+pub const LAT_SLOW_MS: u64 = 1000;
+
+/// Штраф за задержку TLS-соединения. До LAT_OK_MS — 0,05 за каждые 100 мс: больше разницы в длине
+/// цепочки, но меньше одной починенной цели. Сверх — по 1 за секунду, без потолка: рукопожатие в
+/// несколько секунд роняет звонок в Discord, и такая стратегия хуже той, что чинит на сайт меньше.
+pub fn latency_penalty(ms: f64) -> f64 {
+    ms.min(LAT_OK_MS) / 100.0 * 0.05 + (ms - LAT_OK_MS).max(0.0) / 1000.0
+}
+
+/// Второй по медленности сайт (один сайт — он сам; 0 — ни один не открылся). Не медиана:
+/// медленный Discord среди быстрых сайтов — это и есть выпадение из звонка. Но и не самый
+/// медленный: сервер и без запрета иногда отвечает секунду (vk.com), а стратегия, что тянет
+/// рукопожатие, тянет его на многих сайтах — у Discord одних целей четыре.
+/// Так посчитаны ms в сохранённом поиске: изменится правило — поднять evolve::LAT_VERSION.
+pub fn slow_ms(v: impl IntoIterator<Item = u64>) -> u64 {
+    let mut v: Vec<u64> = v.into_iter().collect();
+    v.sort_unstable_by(|a, b| b.cmp(a));
+    v.get(1).or(v.first()).copied().unwrap_or(0)
+}
+
+/// Задержка соединения со стратегией в «Подборе» — slow_ms по сайтам, которые открылись. Lat бывает и у
+/// закрытого: на Windows 10 curl получает балл за то, что не умеет TLS 1.3, и рукопожатие меряется.
+pub fn lat_of(results: &BTreeMap<String, CheckRes>) -> u64 {
+    slow_ms(results.values().filter(|r| r.points() > 0.0).filter_map(|r| r.lat))
+}
+
+/// «соединение 312 мс». Дольше HELLO_TIMEOUT_MS браузерного ответа не ждём, точного числа там нет.
+pub fn lat_text(ms: u64) -> String {
+    if ms >= HELLO_TIMEOUT_MS {
+        format!("соединение дольше {} с", HELLO_TIMEOUT_MS / 1000)
+    } else {
+        format!("соединение {ms} мс")
+    }
+}
+
 // ---------- оценка ----------
+
+/// Доля от потолка цели: 1 — проходит так, как она вообще может.
+fn part(m: &Meta, r: Option<&CheckRes>) -> f64 {
+    r.map_or(0.0, |r| (r.points() / m.cap).min(1.0))
+}
+
+/// Стратегия ломает цель: та открыта и без запрета, а с ней хуже.
+pub fn breaks(m: &Meta, r: Option<&CheckRes>, base: Option<&CheckRes>) -> bool {
+    m.status == "open" && r.is_some_and(|r| r.points() < base.map_or(0.0, CheckRes::points))
+}
+
+/// Сумма долей по целям, которые вообще отвечают.
+fn total(targets: &[Target], meta: &BTreeMap<String, Meta>, results: &BTreeMap<String, CheckRes>) -> f64 {
+    let alive = targets.iter().filter_map(|t| Some((t, meta.get(&t.id)?))).filter(|(_, m)| m.cap > 0.0);
+    py_round(alive.map(|(t, m)| part(m, results.get(&t.id))).sum(), 2)
+}
 
 /// Оценка стратегий относительно базовой линии.
 ///
-/// Для каждой цели «потолок» — лучший результат без запрета или с любой стратегией:
+/// Для каждой цели «потолок» — лучший сырой балл (score) без запрета или с любой стратегией:
 ///   * потолок 0 — цель не отвечает вообще — не учитываем;
-///   * без запрета уже на потолке — цель открыта, стратегия не должна её сломать;
-///   * без запрета ниже потолка — цель заблокирована, стратегии её чинят.
-/// Счёт стратегии — сумма долей от потолка по учитываемым целям.
+///   * ни одна стратегия не лучше, чем без запрета, — цель открыта, её нельзя сломать;
+///   * с какой-то стратегией лучше — цель заблокирована, стратегии её чинят.
+/// Счёт стратегии — сумма долей от потолка по учитываемым целям. Сайт, которого не дождался браузер,
+/// даёт половину (CheckRes::points) и потолка не снижает: если он не открылся браузеру ни с одной
+/// стратегией, «идеальных» нет.
 pub fn grade(res: &mut ScanResult) {
-    let score_of = |m: &BTreeMap<String, CheckRes>, tid: &str| m.get(tid).map(|r| r.score).unwrap_or(0.0);
     let mut meta = BTreeMap::new();
     for t in &res.targets {
-        let base = score_of(&res.baseline, &t.id);
-        let mut cap = base;
-        for r in res.rows.iter().filter(|r| r.state == "done") {
-            cap = cap.max(score_of(&r.results, &t.id));
+        let base = res.baseline.get(&t.id);
+        let done = res.rows.iter().filter(|r| r.state == "done").filter_map(|r| r.results.get(&t.id));
+        let (mut cap, mut best) = (0.0f64, 0.0f64);
+        for r in base.into_iter().chain(done).filter(|r| r.points() > 0.0) {
+            cap = cap.max(r.score);
+            best = best.max(r.points());
         }
-        let status = if cap == 0.0 { "dead" } else if base >= cap { "open" } else { "blocked" };
+        let status = if cap == 0.0 { "dead" } else if base.map_or(0.0, CheckRes::points) >= best { "open" } else { "blocked" };
         meta.insert(t.id.clone(), Meta { cap, status: status.into() });
     }
     let counted: Vec<&str> = res.targets.iter().map(|t| t.id.as_str()).filter(|id| meta[*id].status != "dead").collect();
@@ -677,35 +766,57 @@ pub fn grade(res: &mut ScanResult) {
             r.grade = Some("failed".into());
             continue;
         }
-        let part: Vec<f64> = counted.iter().map(|tid| (score_of(&r.results, tid) / meta[*tid].cap).min(1.0)).collect();
-        r.score = py_round(part.iter().sum(), 2);
+        r.score = total(&res.targets, &meta, &r.results);
         r.of = Some(n);
-        r.fixed = Some(counted.iter().zip(&part).filter(|(tid, p)| meta[**tid].status == "blocked" && **p >= 1.0).count());
-        r.broke = Some(counted.iter().zip(&part).filter(|(tid, p)| meta[**tid].status == "open" && **p < 1.0).count());
-        // идеальная — всё учитываемое проходит, частичная — хоть что-то
-        let g = if n > 0 && r.score >= n as f64 - 1e-9 { "ideal" } else if r.score > 0.0 { "partial" } else { "broken" };
+        let cells: Vec<_> = counted.iter().map(|tid| (&meta[*tid], r.results.get(*tid), res.baseline.get(*tid))).collect();
+        r.fixed = Some(cells.iter().filter(|(m, x, _)| m.status == "blocked" && part(m, *x) >= 1.0).count());
+        r.broke = Some(cells.iter().filter(|(m, x, base)| breaks(m, *x, *base)).count());
+        // идеальная — всё учитываемое проходит, и быстро; частичная — проходит хоть что-то
+        let g = if r.score <= 0.0 {
+            "broken"
+        } else if r.score < n as f64 - 1e-9 {
+            "partial"
+        } else if lat_of(&r.results) >= LAT_SLOW_MS {
+            "slow"
+        } else {
+            "ideal"
+        };
         r.grade = Some(g.into());
         r.avg_ms = Some(py_round_int(r.ms.unwrap_or(0) as f64 / ntargets.max(1) as f64));
     }
     res.blocked = meta.values().filter(|m| m.status == "blocked").count();
     res.meta = meta;
     res.counted = n;
-    res.best = None;
-    let mut best: Option<&Row> = None;
-    for r in res.rows.iter().filter(|r| r.state == "done") {
-        let k = |r: &Row| (r.score, -(r.broke.unwrap_or(0) as i64), -(r.avg_ms.unwrap_or(0) as i64));
-        let better = match best {
-            None => true,
-            Some(b) => {
-                let (a, c) = (k(r), k(b));
-                a.0 > c.0 || (a.0 == c.0 && (a.1, a.2) > (c.1, c.2))
-            }
-        };
-        if better {
-            best = Some(r);
-        }
-    }
-    res.best = best.map(|r| r.strategy.clone());
+    // Зависающую лучшей не называем, даже если быстрой замены нет: с ней рвётся звонок в Discord.
+    // Но если браузер зависает и без запрета, стратегия ни при чём.
+    let hangs = |r: &BTreeMap<String, CheckRes>| lat_of(r) >= HELLO_TIMEOUT_MS;
+    res.best = first(res).filter(|r| !hangs(&r.results) || hangs(&res.baseline)).map(|r| r.strategy.clone());
+}
+
+/// Строки в порядке показа: лучшие первыми, непроверенные в конце.
+///
+/// Впереди те, с которыми лучше, чем без запрета; среди них — по баллу за вычетом штрафа за задержку,
+/// как у «Эволюции»: медленная уступает той, что чинит на сайт меньше. Без первого условия стратегия,
+/// которая открывает всё, но с задержкой, оказалась бы ниже той, что не открывает ничего.
+/// Зависшие сайты снимают и по полбалла, и штраф: балл знает, сколько их, а штраф — только как долго
+/// тянет второй по медленности.
+pub fn ranked(res: &ScanResult) -> Vec<&Row> {
+    let base = total(&res.targets, &res.meta, &res.baseline);
+    let mut rows: Vec<(f64, &Row)> = res.rows.iter().map(|r| (r.score - latency_penalty(lat_of(&r.results) as f64), r)).collect();
+    rows.sort_by(|(ka, a), (kb, b)| {
+        (b.state == "done")
+            .cmp(&(a.state == "done"))
+            .then((b.score > base).cmp(&(a.score > base)))
+            .then(kb.total_cmp(ka))
+            .then(a.broke.cmp(&b.broke))
+            .then(a.avg_ms.cmp(&b.avg_ms))
+    });
+    rows.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Первая в списке; None — ни одну не проверили.
+fn first(res: &ScanResult) -> Option<&Row> {
+    ranked(res).into_iter().next().filter(|r| r.state == "done")
 }
 
 // ---------- последний результат ----------
@@ -720,7 +831,10 @@ fn save_last_to(path: &Path, res: &ScanResult) -> Res<()> {
 
 fn load_last_from(path: &Path) -> Option<ScanResult> {
     let text = settings::read_text(path).ok()?;
-    serde_json::from_str(&text).ok()
+    let mut res: ScanResult = serde_json::from_str(&text).ok()?;
+    // оценка выводится из замеров, а файл мог записать выпуск с другими правилами
+    grade(&mut res);
+    Some(res)
 }
 
 pub fn save_last(res: &ScanResult) -> Res<()> {
@@ -816,7 +930,7 @@ fn scan_body(job: &Job, res: &mut ScanResult, d: &Deps) -> Res<()> {
     job.say("Прогон без запрета — что вообще заблокировано");
     res.baseline = (d.check)(&res.targets);
     publish(res);
-    let blocked = res.baseline.values().filter(|r| r.score < 1.0).count();
+    let blocked = res.baseline.values().filter(|r| r.points() < 1.0).count();
     job.say(format!("Без запрета не проходит {blocked} из {ntargets} целей"));
 
     let nrows = res.rows.len();
@@ -834,7 +948,7 @@ fn scan_body(job: &Job, res: &mut ScanResult, d: &Deps) -> Res<()> {
                 let results = (d.check)(&res.targets);
                 (d.stop)(proc);
                 let row = &mut res.rows[i];
-                row.score = py_round(results.values().map(|r| r.score).sum(), 2);
+                row.score = py_round(results.values().map(CheckRes::points).sum(), 2);
                 row.ms = Some(results.values().map(|r| r.ms).sum());
                 row.results = results;
                 row.state = "done".into();
@@ -857,14 +971,15 @@ fn scan_body(job: &Job, res: &mut ScanResult, d: &Deps) -> Res<()> {
         }
     }
     grade(res);
-    if let Some(best) = res.best.as_ref().and_then(|b| res.rows.iter().find(|r| &r.strategy == b)) {
-        job.ok(format!(
-            "Лучшая: {} — {} из {}, в среднем {} мс",
-            best.strategy,
-            fmt_g(best.score),
-            res.counted,
-            best.avg_ms.unwrap_or(0)
-        ));
+    if let Some(top) = first(res) {
+        let lat = lat_of(&top.results);
+        if res.best.is_some() {
+            // у IP и «16–20 КБ» соединения нет — остаётся среднее время проверки
+            let time = if lat > 0 { lat_text(lat) } else { format!("в среднем {} мс", top.avg_ms.unwrap_or(0)) };
+            job.ok(format!("Лучшая: {} — {} из {}, {time}", top.strategy, fmt_g(top.score), res.counted));
+        } else {
+            job.warn(format!("Лучшей нет: у первой в списке, {}, {}", top.strategy, lat_text(lat)));
+        }
     }
     let dead: Vec<&str> = res
         .targets
@@ -1029,6 +1144,155 @@ mod tests {
         assert_eq!((res.counted, res.blocked), (2, 1));
     }
 
+    /// Сайт, который curl открыл; lat от HELLO_TIMEOUT_MS — браузер не дождался.
+    fn open(lat: u64) -> CheckRes {
+        CheckRes { score: 1.0, detail: "TLS1.2 200; TLS1.3 200".into(), ms: 700, lat: Some(lat) }
+    }
+
+    const STUCK: u64 = HELLO_TIMEOUT_MS;
+
+    fn shut() -> CheckRes {
+        cr(0.0, 4000)
+    }
+
+    /// Оценённый подбор: цели t0, t1, … без запрета и по строке на стратегию.
+    fn graded(base: Vec<CheckRes>, rows: Vec<(&str, Vec<CheckRes>)>) -> ScanResult {
+        let ids: Vec<String> = (0..base.len()).map(|i| format!("t{i}")).collect();
+        let by_id = |v: Vec<CheckRes>| -> BTreeMap<String, CheckRes> { ids.iter().cloned().zip(v).collect() };
+        let names: Vec<String> = rows.iter().map(|(n, _)| n.to_string()).collect();
+        let mut res = new_result(ids.iter().map(|i| target(i, i, "url", "g")).collect(), &names);
+        res.baseline = by_id(base);
+        for (r, (_, v)) in res.rows.iter_mut().zip(rows) {
+            r.state = "done".into();
+            r.ms = Some(v.iter().map(|x| x.ms).sum());
+            r.results = by_id(v);
+        }
+        grade(&mut res);
+        res
+    }
+
+    fn row<'a>(res: &'a ScanResult, name: &str) -> &'a Row {
+        res.rows.iter().find(|r| r.strategy == name).unwrap()
+    }
+
+    #[test]
+    fn site_that_hangs_in_the_browser_is_half_opened() {
+        // t0 закрыт, t1 открыт, на t2 браузер не дожидается ответа и без запрета, и с любой стратегией
+        let res = graded(
+            vec![shut(), open(200), open(STUCK)],
+            vec![("быстрая", vec![open(250), open(200), open(STUCK)]), ("тянет", vec![open(STUCK), open(STUCK), open(STUCK)])],
+        );
+        let st: Vec<&str> = res.meta.values().map(|m| m.status.as_str()).collect();
+        assert_eq!(st, ["blocked", "open", "open"]);
+        let (fast, slow) = (row(&res, "быстрая"), row(&res, "тянет"));
+        assert_eq!((fast.score, fast.of, fast.fixed, fast.broke), (2.5, Some(3), Some(1), Some(0)));
+        assert_eq!((slow.score, slow.of, slow.fixed, slow.broke), (1.5, Some(3), Some(0), Some(1)));
+        assert_eq!((fast.grade.as_deref(), slow.grade.as_deref()), (Some("partial"), Some("partial")));
+    }
+
+    #[test]
+    fn site_no_strategy_opens_to_the_browser_is_not_fixed() {
+        let res = graded(vec![shut()], vec![("а", vec![open(STUCK)]), ("б", vec![open(STUCK + 400)])]);
+        for r in &res.rows {
+            assert_eq!((r.score, r.fixed, r.grade.as_deref()), (0.5, Some(0), Some("partial")), "{}", r.strategy);
+        }
+    }
+
+    fn order(res: &ScanResult) -> Vec<&str> {
+        ranked(res).iter().map(|r| r.strategy.as_str()).collect()
+    }
+
+    #[test]
+    fn slow_strategies_sink_and_do_not_win() {
+        let four = |a: u64, b: u64| vec![open(a), open(b), open(240), open(250)];
+        let rows = |fast: bool| {
+            let mut v = vec![
+                ("зависает", vec![open(STUCK), open(STUCK), open(STUCK), open(STUCK)]),
+                ("тянет 2,6 с", four(2600, 2700)),
+                ("секунда", four(1200, 1300)),
+                ("без одного", vec![open(250), open(260), open(240), shut()]),
+                ("никакая", vec![shut(), shut(), shut(), shut()]),
+            ];
+            if fast {
+                v.push(("быстрая", four(2900, 260))); // один медленный сайт — случайный выброс, не в счёт
+            }
+            v
+        };
+        let base = || vec![shut(), shut(), shut(), shut()];
+        let res = graded(base(), rows(true));
+        assert_eq!(order(&res), ["быстрая", "секунда", "без одного", "тянет 2,6 с", "зависает", "никакая"]);
+        assert_eq!(res.best.as_deref(), Some("быстрая"));
+        let g = |n: &str| row(&res, n).grade.clone().unwrap();
+        // «идеальная» — всё открывает и не тянет: иначе зелёная подпись стояла бы у стратегии внизу списка
+        assert_eq!((g("быстрая"), g("секунда"), g("тянет 2,6 с")), ("ideal".into(), "slow".into(), "slow".into()));
+        assert_eq!((g("без одного"), g("зависает"), g("никакая")), ("partial".into(), "partial".into(), "broken".into()));
+        // быстрых, что открывают столько же, нет — секунда ожидания лучше неоткрытого сайта
+        assert_eq!(graded(base(), rows(false)).best.as_deref(), Some("секунда"));
+    }
+
+    #[test]
+    fn slow_strategy_still_beats_one_that_opens_nothing_new() {
+        // «тянет» хоть и с задержкой, но открывает оба закрытых сайта; «пустая» — ничего сверх того, что и так открыто
+        let scan = |ms| {
+            let rows = vec![("пустая", vec![shut(), shut(), open(200)]), ("тянет", vec![open(ms), open(ms), open(200)])];
+            graded(vec![shut(), shut(), open(200)], rows)
+        };
+        let slow = scan(1400);
+        assert_eq!((order(&slow), slow.best.as_deref()), (vec!["тянет", "пустая"], Some("тянет")));
+        // зависает: из списка видно, что она открывает больше, но предлагать её нельзя — рвётся звонок в Discord
+        let hangs = scan(STUCK);
+        assert_eq!((order(&hangs), hangs.best.as_deref()), (vec!["тянет", "пустая"], None));
+        // два сайта не отвечают браузеру и без запрета — стратегия ни при чём
+        let res = graded(vec![open(STUCK), open(STUCK), shut()], vec![("а", vec![open(STUCK), open(STUCK), open(200)])]);
+        assert_eq!(res.best.as_deref(), Some("а"));
+    }
+
+    #[test]
+    fn closed_site_on_windows_10_is_closed_and_has_no_latency() {
+        // curl там не умеет TLS 1.3: открытый сайт получает 0,75, закрытый — 0,25, и браузерное рукопожатие ему всё равно шлют
+        let win10 = |curl: &str, hello: &dyn Fn(&str) -> Result<u64, String>| {
+            let first = if curl.is_empty() { (28, "", "timeout") } else { (0, curl, "") };
+            let c = FakeCurl::new(&[first, (35, "", "schannel: TLS 1.3 not supported on Windows 10 or older")]);
+            check_url_with(&url_target(), None, &|a, d| c.call(a, d), hello)
+        };
+        let shut = || win10("", &|_| Err("нет ответа за 3 с".into()));
+        let open = |ms: u64| win10("200 0.050", &|_| Ok(ms));
+        assert_eq!((shut().score, shut().points(), shut().stuck()), (0.25, 0.0, false));
+        assert_eq!((open(200).score, open(200).points()), (0.75, 0.75));
+        // curl не открыл, а браузеру сервер ответил — наполовину закрытый, но не зависший
+        assert_eq!((win10("", &|_| Ok(200)).points(), win10("", &|_| Ok(200)).stuck()), (0.25, false));
+
+        let opens = |n: usize, ms: u64| (0..6).map(|i| if i < n { open(ms) } else { shut() }).collect::<Vec<_>>();
+        let res = graded(opens(0, 0), vec![("быстрая", opens(4, 250)), ("тянет", opens(5, 2600))]);
+        let fast = row(&res, "быстрая");
+        assert_eq!((fast.score, fast.of, fast.fixed, lat_of(&fast.results)), (4.0, Some(5), Some(4), 250));
+        assert_eq!((order(&res), res.best.as_deref()), (vec!["быстрая", "тянет"], Some("быстрая")));
+        assert_eq!(res.meta["t5"].status, "dead"); // закрыт со всеми — не «открыт и без запрета»
+    }
+
+    #[test]
+    fn plain_http_target_has_no_browser_handshake() {
+        let c = FakeCurl::new(&[(0, "200 0.000", ""), (0, "200 0.000", "")]);
+        let t = Target { url: Some("http://x/".into()), ..url_target() };
+        let r = check_url_with(&t, None, &|a, d| c.call(a, d), &|_| panic!("у http:// нет TLS"));
+        assert_eq!((r.points(), r.lat), (1.0, None));
+    }
+
+    #[test]
+    fn latency_ranks_equal_candidates_and_seconds_cost_more_than_a_fix() {
+        assert_eq!(slow_ms([300, 100, 1200, 200]), 300); // один выброс не в счёт
+        assert_eq!(slow_ms([6000, 100, 6200, 200]), 6000);
+        assert_eq!(slow_ms([700]), 700);
+        assert_eq!(slow_ms([]), 0);
+        // +100 мс весят больше лишнего шага цепочки (0,02); до секунды — меньше одной починенной цели
+        assert!(latency_penalty(100.0) > 0.02);
+        assert!(latency_penalty(150.0) < latency_penalty(400.0));
+        assert!(latency_penalty(1000.0) < 1.0);
+        // рукопожатие в 6 с (выпадение из звонка) хуже, чем не починить несколько сайтов
+        assert!(latency_penalty(1500.0) > 1.0);
+        assert!(latency_penalty(6000.0) > 5.0);
+    }
+
     #[test]
     fn dpi_freeze_detection() {
         let mut t = target("d", "d", "dpi", "g");
@@ -1066,6 +1330,8 @@ mod tests {
         let r = check_url_with(&url_target(), None, &|a, d| c.call(a, d), &|_| Err("нет ответа за 3 с".into()));
         assert_eq!(r.lat, Some(HELLO_TIMEOUT_MS));
         assert!(r.detail.ends_with("браузерное рукопожатие: нет ответа за 3 с"), "{}", r.detail);
+        // балл остаётся сырым, по нему считает «Эволюция»; половину снимает только «Подбор»
+        assert_eq!((r.score, r.points()), (1.0, 0.5));
         // сайт не открылся у curl — браузерный не тратим
         let c = FakeCurl::repeat((28, "", "timeout"));
         let r = check_url_with(&url_target(), None, &|a, d| c.call(a, d), &|_| panic!("лишний замер"));
@@ -1218,6 +1484,24 @@ mod tests {
             _ => panic!("в задаче нет результата"),
         }
         assert!(job.lock().log.iter().any(|l| l.text == "general (ALT): 2 из 2"));
+        assert!(job.lock().log.iter().any(|l| l.text == "Лучшая: general (ALT) — 2 из 2, в среднем 100 мс")); // задержку не мерили
+    }
+
+    #[test]
+    fn log_does_not_call_hanging_sites_open_and_names_latency() {
+        let ab = |a, b| -> BTreeMap<String, CheckRes> { [("a".to_string(), a), ("b".to_string(), b)].into() };
+        let (_, job, _) = run_with(vec![ab(open(STUCK), open(200)), ab(open(STUCK), open(STUCK)), ab(open(250), open(240))], &[]);
+        let log: Vec<String> = job.lock().log.iter().map(|l| l.text.clone()).collect();
+        for want in ["Без запрета не проходит 1 из 2 целей", "general: 1 из 2", "Лучшая: general (ALT) — 2 из 2, соединение 240 мс"] {
+            assert!(log.iter().any(|l| l == want), "{want}: {log:?}");
+        }
+        // одни зависающие: лучшей нет, и сказано почему
+        let (res, job, _) = run_with(vec![ab(shut(), shut()), ab(open(STUCK), open(STUCK)), ab(shut(), shut())], &[]);
+        assert_eq!(res.best, None);
+        let log: Vec<String> = job.lock().log.iter().map(|l| l.text.clone()).collect();
+        assert!(log.iter().any(|l| l == "Лучшей нет: у первой в списке, general, соединение дольше 3 с"), "{log:?}");
+        assert_eq!(lat_text(1217), "соединение 1217 мс");
+        assert_eq!(lat_text(STUCK), "соединение дольше 3 с"); // столько ждали, сколько нужно на деле — неизвестно
     }
 
     #[test]
@@ -1230,18 +1514,71 @@ mod tests {
 
     #[test]
     fn last_result_roundtrip_and_python_format() {
-        let path = std::env::temp_dir().join(format!("pipo-scan-last-{}-{}.json", std::process::id(), super::super::Rng::new().next_u64()));
         // файл Python-версии: целые баллы, null-порт, строки без части полей
         let py = r#"{"targets": [{"id": "a", "name": "a", "kind": "ip", "group": "g", "host": "1.1.1.1", "port": null}],
             "baseline": {"a": {"score": 1, "detail": "", "ms": 5}},
             "rows": [{"strategy": "s", "state": "skipped", "results": {}, "score": 0, "grade": "failed"}],
             "best": null, "meta": {"a": {"cap": 1, "status": "open"}}, "counted": 1, "blocked": 0, "finished_at": 1.5}"#;
-        std::fs::write(&path, py).unwrap();
+        let path = tmp_json(py);
         let r = load_last_from(&path).unwrap();
         assert_eq!(r.baseline["a"].score, 1.0);
         assert_eq!(r.rows[0].grade.as_deref(), Some("failed"));
         save_last_to(&path, &r).unwrap();
         assert_eq!(load_last_from(&path), Some(r));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn tmp_json(text: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("pipo-scan-last-{}-{}.json", std::process::id(), super::super::Rng::new().next_u64()));
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// scan-last.json от 0.6.4: замер уже браузерный, а оценка ещё его не видит.
+    const FILE_064: &str = r#"{"targets":[
+        {"id":"main","name":"DiscordMain","kind":"url","group":"Discord","url":"https://discord.com","about":"Discord"},
+        {"id":"gate","name":"DiscordGateway","kind":"url","group":"Discord","url":"https://gateway.discord.gg","about":"Discord"}],
+        "baseline":{"main":{"score":0.0,"detail":"TLS1.2 ошибка 28; TLS1.3 ошибка 28","ms":4084},
+                    "gate":{"score":0.0,"detail":"TLS1.2 ошибка 28; TLS1.3 ошибка 28","ms":4084}},
+        "rows":[{"strategy":"general (EXP1) [kinlay0]","state":"done","results":{
+            "main":{"score":1.0,"detail":"TLS1.2 200; TLS1.3 200; браузерное рукопожатие: нет ответа за 3 с","ms":3700,"lat":3000},
+            "gate":{"score":1.0,"detail":"TLS1.2 404; TLS1.3 404; браузерное рукопожатие: нет ответа за 3 с","ms":3700,"lat":3000}},
+            "score":2.0,"ms":7400,"error":null,"grade":"ideal","of":2,"fixed":2,"broke":0,"avg_ms":3700},
+          {"strategy":"general (EXP7) [kinlay0]","state":"done","results":{
+            "main":{"score":1.0,"detail":"TLS1.2 200; TLS1.3 200","ms":4100,"lat":248},
+            "gate":{"score":1.0,"detail":"TLS1.2 404; TLS1.3 404","ms":4100,"lat":231}},
+            "score":2.0,"ms":8200,"error":null,"grade":"ideal","of":2,"fixed":2,"broke":0,"avg_ms":4100},
+          {"strategy":"general (ALT)","state":"skipped","results":{},"score":0.0,"ms":null,"error":null,"grade":"failed","of":null,"fixed":null,"broke":null,"avg_ms":null}],
+        "best":"general (EXP1) [kinlay0]","meta":{"main":{"cap":1.0,"status":"blocked"},"gate":{"cap":1.0,"status":"blocked"}},
+        "counted":2,"blocked":2,"finished_at":1797890000.0}"#;
+
+    #[test]
+    fn result_saved_by_previous_version_is_graded_by_new_rules() {
+        let path = tmp_json(FILE_064);
+        let r = load_last_from(&path).unwrap();
+        assert_eq!(r.best.as_deref(), Some("general (EXP7) [kinlay0]"));
+        let (hangs, fast) = (row(&r, "general (EXP1) [kinlay0]"), row(&r, "general (EXP7) [kinlay0]"));
+        assert_eq!((hangs.grade.as_deref(), hangs.score, hangs.fixed), (Some("partial"), 1.0, Some(0)));
+        assert_eq!((fast.grade.as_deref(), fast.score, fast.fixed), (Some("ideal"), 2.0, Some(2)));
+        // сами замеры и дата не меняются
+        let raw: ScanResult = serde_json::from_str(FILE_064).unwrap();
+        assert_eq!((&r.targets, &r.baseline, r.finished_at), (&raw.targets, &raw.baseline, raw.finished_at));
+        assert!(r.rows.iter().zip(&raw.rows).all(|(a, b)| a.results == b.results && a.state == b.state));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn result_without_browser_measurements_opens_unchanged() {
+        // до 0.6.0 задержки в файле нет, до 0.6.2 она только от curl: оценка — та же, что записана
+        let old = r#"{"targets":[{"id":"a","name":"a","kind":"url","group":"g","url":"https://a"},{"id":"b","name":"b","kind":"url","group":"g","url":"https://b"}],
+            "baseline":{"a":{"score":0,"detail":"TLS1.2 ошибка 28; TLS1.3 ошибка 28","ms":4000},"b":{"score":1,"detail":"TLS1.2 200; TLS1.3 200","ms":300}},
+            "rows":[{"strategy":"s1","state":"done","results":{"a":{"score":0,"detail":"TLS1.2 ошибка 28; TLS1.3 ошибка 28","ms":4000},"b":{"score":0.5,"detail":"TLS1.2 200; TLS1.3 ошибка 28","ms":4300}},
+                "score":0.5,"ms":8300,"error":null,"grade":"partial","of":2,"fixed":0,"broke":1,"avg_ms":4150},
+              {"strategy":"s2","state":"done","results":{"a":{"score":1,"detail":"TLS1.2 200; TLS1.3 200","ms":500},"b":{"score":1,"detail":"TLS1.2 200; TLS1.3 200","ms":300,"lat":120}},
+                "score":2,"ms":800,"error":null,"grade":"ideal","of":2,"fixed":1,"broke":0,"avg_ms":400}],
+            "best":"s2","meta":{"a":{"cap":1,"status":"blocked"},"b":{"cap":1,"status":"open"}},"counted":2,"blocked":1,"finished_at":1.5}"#;
+        let path = tmp_json(old);
+        assert_eq!(load_last_from(&path), Some(serde_json::from_str(old).unwrap()));
         let _ = std::fs::remove_file(&path);
     }
 }

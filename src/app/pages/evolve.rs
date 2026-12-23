@@ -6,6 +6,7 @@ use crate::app::{App, Tab};
 use crate::core::api::{self, EvolveInfo};
 use crate::core::evolve::{Hist, Summary, Top};
 use crate::core::jobs::{Job, Kind, Output, State as JState};
+use crate::core::scan::lat_text;
 use crate::ui::gfx::{Icon, Rect};
 use crate::ui::ui::{id, id2, set_clipboard, Btn, Ui};
 
@@ -443,8 +444,9 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summary, jo
         // задержка соединения: сколько ждёт браузер, пока стратегия «пробивает» TLS
         if let Some(ms) = b.ms.filter(|m| *m > 0) {
             let c = if ms >= 400 { th.red } else if ms >= 200 { th.text } else { th.muted };
-            let lr = Rect::new(mx, my, ui.tw(f, "соединение 0000 мс"), ui.lh(f));
-            mx += ui.text(mx, my, f, c, &format!("соединение {ms} мс")) + ui.px(16.0);
+            let l = lat_text(ms);
+            let lr = Rect::new(mx, my, ui.tw(f, &l), ui.lh(f));
+            mx += ui.text(mx, my, f, c, &l) + ui.px(16.0);
             ui.tooltip(id2(id("evo-lat"), &b.key), lr, "Сколько занимает установка защищённого соединения через эту стратегию: на медленных сайтах (один случайный выброс не в счёт), в среднем по проверкам. Меряется и как у curl, и как у браузера или Discord.
 Чем меньше, тем быстрее открываются сайты. Секунды — это выпадение из звонка, когда Discord переподключается");
         }

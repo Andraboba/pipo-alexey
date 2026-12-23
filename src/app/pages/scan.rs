@@ -5,11 +5,11 @@ use std::collections::BTreeSet;
 use crate::app::App;
 use crate::core::api::{self, ScanInfo};
 use crate::core::jobs::{Job, Kind, Output, State as JState};
-use crate::core::scan::{CheckRes, Meta, ScanResult, Target};
+use crate::core::scan::{breaks, lat_of, lat_text, ranked, CheckRes, Meta, ScanResult, Target, HELLO_TIMEOUT_MS, LAT_OK_MS, LAT_SLOW_MS};
 use crate::core::zapret::KINLAY_TAG;
 use crate::ui::gfx::{Color, Icon, Rect};
 use crate::ui::theme::Theme;
-use crate::ui::ui::{id, id2, Btn, Ui};
+use crate::ui::ui::{id, id2, Btn, Id, Ui};
 
 use super::{card, cols2, fmt, hint, intro, plural, title, two_cols, when, Row, GAP};
 
@@ -325,7 +325,7 @@ fn cell_state(r: Option<&CheckRes>, meta: Option<&Meta>) -> &'static str {
     }
     let Some(r) = r else { return "" };
     let cap = meta.map(|m| m.cap).filter(|c| *c > 0.0).unwrap_or(1.0);
-    let part = r.score / cap;
+    let part = r.points() / cap;
     if part >= 1.0 {
         "ok"
     } else if part > 0.0 {
@@ -371,6 +371,18 @@ fn part(s: &str) -> String {
     s.to_string()
 }
 
+/// Начало причины, по которой браузерное рукопожатие не прошло (так её пишет core::scan).
+const BROWSER: &str = "браузерное рукопожатие: ";
+
+fn browser_error(why: &str) -> String {
+    match why.split_once(' ') {
+        Some(("обрыв:" | "отправка:", e)) => format!("соединение оборвалось ({e})"),
+        Some(("TCP", e)) => format!("не подключился ({e})"),
+        Some(("DNS:", e)) => format!("{e} в DNS"),
+        _ => why.to_string(),
+    }
+}
+
 /// Сырые итоги проверок («TLS1.2 404; TLS1.3 ошибка 28») — в понятный текст.
 pub fn human_detail(detail: &str) -> String {
     if detail.is_empty() {
@@ -386,6 +398,11 @@ pub fn human_detail(detail: &str) -> String {
             format!("TLS 1.2 и 1.3: {}", tls[0].1)
         } else {
             tls.iter().map(|(v, t)| format!("TLS 1.{v}: {t}")).collect::<Vec<_>>().join(" · ")
+        };
+        // первой: из-за неё клетка не зелёная, а длинную строку в узком окне обрежет
+        let head = match chunks.iter().find_map(|c| c.strip_prefix(BROWSER)) {
+            Some(why) => format!("браузер: {} · {head}", browser_error(why)),
+            None => head,
         };
         let freeze = chunks.iter().find_map(|c| c.strip_prefix("заморозка: отправлено ").and_then(|r| r.strip_suffix(" КБ, ответа нет")));
         return match freeze {
@@ -408,27 +425,35 @@ fn state_text(s: &str) -> &'static str {
     STATE_TEXT.iter().find(|x| x.0 == s).map(|x| x.1).unwrap_or("")
 }
 
+/// Ответ цели и время соединения. Браузер не дождался — вместо времени причина, она уже в тексте.
+fn cell_text(r: &CheckRes) -> String {
+    let d = human_detail(&r.detail);
+    match r.lat {
+        Some(ms) if !r.detail.contains(BROWSER) => format!("{d} · {}", lat_text(ms)),
+        _ => d,
+    }
+}
+
 fn cell_tip(t: &Target, r: Option<&CheckRes>, base: Option<&CheckRes>, is_base: bool, meta: Option<&Meta>) -> String {
     let mut s = format!("{}\n{}\n{}", t.name, t.about.as_deref().unwrap_or(&t.group), t.url.clone().unwrap_or_else(|| format!("{}{}", t.host.as_deref().unwrap_or(""), t.port.map(|p| format!(":{p}")).unwrap_or_default())));
     let st = cell_state(r, meta);
     if let Some(r) = r {
-        s += &format!("\n{}: {} · {}", if is_base { "Без запрета" } else { "Здесь" }, state_text(st), human_detail(&r.detail));
+        s += &format!("\n{}: {} · {}", if is_base { "Без запрета" } else { "Здесь" }, state_text(st), cell_text(r));
+        if st == "half" && r.stuck() {
+            s += "\nПростому запросу сайт отвечает, а браузеру и Discord нет: откроется через несколько секунд или не откроется";
+        }
     }
     if let (Some(b), false) = (base, is_base) {
-        s += &format!("\nБез запрета: {}", human_detail(&b.detail));
-        if let Some(m) = meta {
-            if m.status == "open" && st != "ok" && r.is_some() {
-                s += "\nБез запрета проходит, эта стратегия ломает соединение";
-            } else if m.status == "blocked" && st == "ok" {
-                s += "\nБез запрета не проходит, эта стратегия починила";
-            }
-        }
+        s += &format!("\nБез запрета: {}", cell_text(b));
     }
     if let Some(m) = meta {
         s += "\n";
         s += match m.status.as_str() {
+            "blocked" if !is_base && st == "ok" => "Без запрета не проходит, эта стратегия починила",
             "blocked" => "Заблокирована: без запрета не проходит",
-            "open" => "Открыта: проходит и без запрета",
+            "open" if breaks(m, r, base) => "Без запрета лучше, эта стратегия ломает соединение",
+            "open" if cell_state(base, meta) == "ok" => "Открыта: проходит и без запрета",
+            "open" => "Полностью не проходит ни без запрета, ни с одной стратегией",
             _ => "Не отвечает ни без запрета, ни с одной стратегией. Это не блокировка, или её ничто не пробивает. В оценке не учитывается",
         };
     }
@@ -438,12 +463,16 @@ fn cell_tip(t: &Target, r: Option<&CheckRes>, base: Option<&CheckRes>, is_base: 
 fn grade_text(g: &str) -> &'static str {
     match g {
         "ideal" => "Идеальная",
+        "slow" => "Медленная",
         "partial" => "Частично",
         "broken" => "Не работает",
         "failed" => "Не запустилась",
         _ => "",
     }
 }
+
+const LAT_TIP: &str = "Сколько занимает установка защищённого соединения через эту стратегию: на медленных сайтах (один случайный выброс не в счёт). Меряется и как у curl, и как у браузера или Discord.
+Секунды — это выпадение из звонка, когда Discord переподключается, поэтому медленные стратегии стоят ниже, даже если открывают столько же";
 
 #[allow(clippy::too_many_arguments)]
 fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &ScanResult, running: bool, progress: Option<f64>) -> i32 {
@@ -466,7 +495,12 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &ScanResult,
         lx += cs + ui.px(6.0);
         lx += ui.text(lx, y, f, th.muted, l) + ui.px(16.0);
     }
-    ui.text(lx, y, f, th.faint, "Наведите на клетку, чтобы увидеть адрес");
+    let tip = "Наведите на клетку, чтобы увидеть адрес и ответ";
+    if lx + ui.tw(f, tip) > x + w {
+        lx = x; // узкое окно: рядом с легендой не помещается
+        y += ui.lh(f) + ui.px(4.0);
+    }
+    ui.text(lx, y, f, th.faint, tip);
     y += ui.lh(f) + ui.px(10.0);
     let n = if res.counted > 0 { res.counted } else { res.targets.len() };
     if !res.meta.is_empty() && !running {
@@ -480,7 +514,7 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &ScanResult,
     // раскладка колонок
     let name_w = ui.px(260.0).min(w / 3);
     let act_w = ui.btn_w("Применить", true);
-    let score_w = ui.px(80.0);
+    let score_w = ui.tw(ui.font(12.0, false), &lat_text(HELLO_TIMEOUT_MS)) + ui.px(8.0);
     let cells_x = x + name_w + ui.px(12.0);
     let cells_w = w - name_w - score_w - act_w - ui.px(36.0);
     let step = ui.px(14.0);
@@ -534,16 +568,8 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &ScanResult,
     let is_admin = app.status.as_ref().is_some_and(|s| s.admin);
 
     // строка «без запрета» и стратегии
-    let base_ok = res.baseline.values().filter(|r| r.score >= 1.0).count();
-    let mut rows: Vec<&crate::core::scan::Row> = res.rows.iter().collect();
-    if !running {
-        rows.sort_by(|a, b| {
-            (b.state == "done")
-                .cmp(&(a.state == "done"))
-                .then(b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal))
-                .then(a.avg_ms.unwrap_or(u64::MAX).cmp(&b.avg_ms.unwrap_or(u64::MAX)))
-        });
-    }
+    let base_ok = res.baseline.values().filter(|r| r.points() >= 1.0).count();
+    let rows = if running { res.rows.iter().collect() } else { ranked(res) };
     let current = app.pages.scan.info.as_ref().and_then(|i| i.current.clone());
     let mut apply_s = None;
     let mut direct_host = None;
@@ -563,11 +589,24 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &ScanResult,
         }
     };
 
+    // задержка соединения — под баллом; красным — от LAT_SLOW_MS
+    let sx = x + w - act_w - score_w - ui.px(12.0);
+    let draw_lat = |ui: &mut Ui, y: i32, results: &std::collections::BTreeMap<String, CheckRes>, key: Id, tip: &str| {
+        let ms = lat_of(results);
+        if ms > 0 {
+            let c = if ms >= LAT_SLOW_MS { th.red } else if ms as f64 > LAT_OK_MS { th.text } else { th.muted };
+            let ly = y + ui.px(6.0) + ui.lh(fn_);
+            let lw = ui.text(sx, ly, fs, c, &lat_text(ms));
+            ui.tooltip(key, Rect::new(sx, ly, lw, ui.lh(fs)), tip);
+        }
+    };
+
     // без запрета
     ui.hline(x, y, w, th.line);
     ui.text(x + ui.px(24.0), y + ui.px(6.0), fn_, th.text, "Без запрета");
     ui.text(x + ui.px(24.0), y + ui.px(6.0) + ui.lh(fn_), fs, th.faint, &format!("проходит {} из {}", base_ok, res.targets.len()));
     draw_cells(ui, y, &res.baseline, true, "base");
+    draw_lat(ui, y, &res.baseline, id("base-lat"), "Соединение без запрета, для сравнения: по сайтам, которые открываются и так");
     y += row_h;
 
     let open = app.pages.scan.open.clone();
@@ -608,18 +647,19 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &ScanResult,
         let gc = match r.grade.as_deref().filter(|_| r.state != "skipped") {
             Some("ideal") => th.green,
             Some("broken") | Some("failed") => th.red,
-            Some("partial") => th.muted,
+            Some("partial") | Some("slow") => th.muted,
             _ => th.faint,
         };
         let sub = ui.fonts.ellipsize(fs, sub.trim_start_matches(" · "), tw);
         ui.text(tx, y + ui.px(6.0) + ui.lh(fn_), fs, gc, &sub);
         draw_cells(ui, y, &r.results, false, &r.strategy);
-        let sx = x + w - act_w - score_w - ui.px(12.0);
         if r.state == "done" {
-            let fsc = ui.font(13.0, true);
-            ui.text(sx, y + ui.px(6.0), fsc, th.text, &format!("{} / {}", fmt_score(r.score), r.of.unwrap_or(n)));
-            if let Some(ms) = r.avg_ms {
-                ui.text(sx, y + ui.px(6.0) + ui.lh(fsc), fs, th.faint, &format!("{} мс", fmt(ms as usize)));
+            ui.text(sx, y + ui.px(6.0), fn_, th.text, &format!("{} / {}", fmt_score(r.score), r.of.unwrap_or(n)));
+            if res.targets.iter().any(|t| t.kind == "url") {
+                draw_lat(ui, y, &r.results, id2(id("scan-lat"), &r.strategy), LAT_TIP);
+            } else if let Some(ms) = r.avg_ms {
+                // у IP и «16–20 КБ» соединения нет — среднее время проверки
+                ui.text(sx, y + ui.px(6.0) + ui.lh(fn_), fs, th.faint, &format!("{} мс", fmt(ms as usize)));
             }
             if r.score > 0.0 && !running {
                 let by = y + (row_h - ui.btn_h(true)) / 2;
@@ -651,7 +691,7 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &ScanResult,
                         tail_c = th.green;
                     }
                     Some("dead") => tail = "не отвечает нигде".into(),
-                    Some("open") if xr.is_some() && t.kind == "url" && st != "ok" => {
+                    _ if t.kind == "url" && m.is_some_and(|m| breaks(m, xr, res.baseline.get(&t.id))) => {
                         tail = "сломала".into();
                         tail_c = th.red;
                         can_direct = true;
@@ -662,7 +702,7 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &ScanResult,
                 // строка с кнопкой выше остальных: текст в ней по центру
                 let line_h = if can_direct { ui.btn_h(true) } else { ui.lh(fd) };
                 let ty = y + (line_h - ui.lh(fd)) / 2;
-                let det = xr.map(|v| human_detail(&v.detail)).unwrap_or_else(|| "—".into());
+                let det = xr.map(cell_text).unwrap_or_else(|| "—".into());
                 let dw = w - ui.px(36.0) - dn - tail_w;
                 let det_s = ui.fonts.ellipsize(fd, &det, dw);
                 ui.rrect(Rect::new(x + ui.px(16.0), y + (line_h - cs) / 2, cs, cs), 3.0, cell_color(&th, st), None);
@@ -755,5 +795,184 @@ mod chip_tests {
         assert_eq!(super::chip_label("general (ALT14)"), "ALT14");
         assert_eq!(super::chip_label("general (ALT14) [kinlay0]"), "ALT14 [kinlay0]");
         assert_eq!(super::chip_label("general (FAKE TLS AUTO ALT2)"), "FAKE TLS AUTO ALT2");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Итог проверки сайта, как его отдаёт ядро: curl открыл и по TLS 1.2, и по TLS 1.3.
+    fn site(lat: u64, tail: &str) -> CheckRes {
+        CheckRes { score: 1.0, detail: format!("TLS1.2 200; TLS1.3 200{tail}"), ms: 700, lat: Some(lat) }
+    }
+
+    fn stuck() -> CheckRes {
+        site(3000, "; браузерное рукопожатие: нет ответа за 3 с")
+    }
+
+    fn shut() -> CheckRes {
+        CheckRes { score: 0.0, detail: "TLS1.2 ошибка 28; TLS1.3 ошибка 28".into(), ms: 4000, lat: None }
+    }
+
+    fn meta(status: &str) -> Meta {
+        Meta { cap: 1.0, status: status.into() }
+    }
+
+    #[test]
+    fn site_the_browser_cannot_open_is_not_green() {
+        for m in [Some(meta("blocked")), Some(meta("open")), None] {
+            // None — подбор ещё идёт, оценок нет
+            assert_eq!(cell_state(Some(&stuck()), m.as_ref()), "half", "{m:?}");
+            assert_eq!(cell_state(Some(&site(250, "")), m.as_ref()), "ok", "{m:?}");
+        }
+    }
+
+    #[test]
+    fn closed_site_on_windows_10_is_red() {
+        let r = CheckRes { score: 0.25, detail: "TLS1.2 ошибка 28; TLS1.3 не поддерживается; браузерное рукопожатие: нет ответа за 3 с".into(), ms: 7000, lat: Some(3000) };
+        let m = Meta { cap: 0.75, status: "blocked".into() };
+        assert_eq!(cell_state(Some(&r), Some(&m)), "bad");
+        let tip = cell_tip(&youtube(), Some(&r), Some(&r), false, Some(&m));
+        assert!(!tip.contains("Простому запросу сайт отвечает"), "{tip}");
+    }
+
+    #[test]
+    fn reason_of_failed_browser_handshake_is_kept_and_readable() {
+        assert_eq!(human_detail(&stuck().detail), "браузер: нет ответа за 3 с · TLS 1.2 и 1.3: сервер ответил 200");
+        // остальные причины из hello_probe — без имён ошибок вместо слов
+        let why = |w: &str| human_detail(&format!("TLS1.2 404; TLS1.3 ошибка 28; браузерное рукопожатие: {w}"));
+        let tail = " · TLS 1.2: сервер ответил 404 · TLS 1.3: нет ответа, вышло время (код 28)";
+        assert_eq!(why("сервер отказал (TLS alert)"), format!("браузер: сервер отказал (TLS alert){tail}"));
+        assert_eq!(why("обрыв: ConnectionResetError"), format!("браузер: соединение оборвалось (ConnectionResetError){tail}"));
+        assert_eq!(why("отправка: ConnectionAbortedError"), format!("браузер: соединение оборвалось (ConnectionAbortedError){tail}"));
+        assert_eq!(why("TCP TimeoutError"), format!("браузер: не подключился (TimeoutError){tail}"));
+        assert_eq!(why("DNS: адрес не найден"), format!("браузер: адрес не найден в DNS{tail}"));
+        // обе беды сразу: и браузер не дождался, и большой запрос замёрз
+        assert_eq!(
+            human_detail("TLS1.2 200; TLS1.3 200; браузерное рукопожатие: нет ответа за 3 с; заморозка: отправлено 64 КБ, ответа нет"),
+            "браузер: нет ответа за 3 с · TLS 1.2 и 1.3: сервер ответил 200, но соединение замерзло: 64 КБ ушли, ответа нет"
+        );
+        // без браузерной беды текст прежний
+        assert_eq!(human_detail("TLS1.2 200; TLS1.3 200"), "TLS 1.2 и 1.3: сервер ответил 200");
+    }
+
+    fn youtube() -> Target {
+        let mut t = crate::core::scan::target("yt", "YouTubeWeb", "url", "YouTube");
+        t.url = Some("https://www.youtube.com".into());
+        t
+    }
+
+    #[test]
+    fn cell_tip_tells_why_and_how_slow() {
+        let tip = cell_tip(&youtube(), Some(&stuck()), Some(&shut()), false, Some(&meta("blocked")));
+        assert!(tip.contains("\nЗдесь: частично · браузер: нет ответа за 3 с · TLS 1.2 и 1.3: сервер ответил 200\n"), "{tip}");
+        assert!(tip.contains("Простому запросу сайт отвечает, а браузеру и Discord нет"), "{tip}");
+        assert!(!tip.contains("починила"), "{tip}");
+        // прошло, но медленно: по подсказке видно, какой сайт тянет
+        let tip = cell_tip(&youtube(), Some(&site(1400, "")), Some(&shut()), false, Some(&meta("blocked")));
+        assert!(tip.contains("Здесь: проходит · TLS 1.2 и 1.3: сервер ответил 200 · соединение 1400 мс"), "{tip}");
+        assert!(tip.contains("эта стратегия починила"), "{tip}");
+        assert!(!tip.contains("Простому запросу"), "{tip}");
+    }
+
+    #[test]
+    fn strategy_is_blamed_only_when_worse_than_without_it() {
+        let ok = site(250, "");
+        let broke = "Без запрета лучше, эта стратегия ломает соединение";
+        let tip = |here: &CheckRes, base: &CheckRes| cell_tip(&youtube(), Some(here), Some(base), false, Some(&meta("open")));
+        assert!(tip(&stuck(), &ok).contains(broke));
+        assert!(!tip(&ok, &ok).contains(broke));
+    }
+
+    #[test]
+    fn cell_tip_ends_with_one_verdict() {
+        // браузеру сайт не отвечает и без запрета: «проходит» писать нельзя, но и стратегия ни при чём
+        let nobody = "Полностью не проходит ни без запрета, ни с одной стратегией";
+        let worse = "Без запрета лучше, эта стратегия ломает соединение";
+        let open = "Открыта: проходит и без запрета";
+        let verdict = |here: CheckRes, base: CheckRes, is_base: bool, status: &str| {
+            let tip = cell_tip(&youtube(), Some(&here), Some(&base), is_base, Some(&meta(status)));
+            tip.lines().last().unwrap().to_string()
+        };
+        assert_eq!(verdict(stuck(), stuck(), false, "open"), nobody);
+        assert_eq!(verdict(stuck(), stuck(), true, "open"), nobody);
+        // один TLS без запрета и зависший браузер со стратегией — оба наполовину
+        let half = CheckRes { score: 0.5, detail: "TLS1.2 200; TLS1.3 ошибка 28".into(), ms: 4100, lat: Some(200) };
+        assert_eq!(verdict(half.clone(), half.clone(), true, "open"), nobody);
+        assert_eq!(verdict(stuck(), half, false, "open"), nobody);
+        // стратегия закрыла и то, что без запрета хоть как-то отвечало
+        assert_eq!(verdict(shut(), stuck(), false, "open"), worse);
+        assert_eq!(verdict(stuck(), site(250, ""), false, "open"), worse);
+        assert_eq!(verdict(site(300, ""), site(250, ""), false, "open"), open);
+        assert_eq!(verdict(site(250, ""), site(250, ""), true, "open"), open);
+        assert_eq!(verdict(site(250, ""), shut(), false, "blocked"), "Без запрета не проходит, эта стратегия починила");
+        assert_eq!(verdict(stuck(), shut(), false, "blocked"), "Заблокирована: без запрета не проходит");
+    }
+
+    /// Подбор на двух адресах Discord и открытом сайте, как его отдаёт ядро.
+    fn scanned() -> ScanResult {
+        let ids = ["DiscordMain", "DiscordGateway", "www.ea.com"];
+        let by = |v: [CheckRes; 3]| -> std::collections::BTreeMap<String, CheckRes> { ids.iter().map(|i| i.to_string()).zip(v).collect() };
+        let row = |name: &str, v: [CheckRes; 3]| crate::core::scan::Row {
+            strategy: name.into(), state: "done".into(), results: by(v), score: 0.0, ms: Some(900), error: None, grade: None, of: None, fixed: None, broke: None, avg_ms: None,
+        };
+        let mut res = ScanResult {
+            targets: ids.iter().map(|i| Target { url: Some(format!("https://{i}")), ..crate::core::scan::target(i, i, "url", "g") }).collect(),
+            baseline: by([shut(), shut(), site(180, "")]),
+            rows: vec![row("зависает", [stuck(), stuck(), stuck()]), row("тянет", [site(1400, ""), site(1300, ""), site(190, "")]), row("быстрая", [site(260, ""), site(250, ""), site(190, "")])],
+            finished_at: Some(1.0),
+            ..Default::default()
+        };
+        crate::core::scan::grade(&mut res);
+        res
+    }
+
+    /// Тексты карточки «Результаты» в порядке рисования.
+    fn drawn(res: &ScanResult, open: &str) -> Vec<String> {
+        use crate::ui::gfx::{Cmd, Fonts};
+        let mut app = App::new();
+        app.pages.scan.open = Some(open.into());
+        let (fonts, inp, mut st) = (Fonts::new(), Default::default(), Default::default());
+        let mut ui = Ui::new(&fonts, crate::ui::theme::DARK, 1.0, &inp, &mut st, 1056, 900);
+        results(&mut app, &mut ui, 0, 0, 1016, res, false, None);
+        ui.finish().cmds.into_iter().filter_map(|c| if let Cmd::Text(.., s) = c { Some(s) } else { None }).collect()
+    }
+
+    #[test]
+    fn results_put_slow_strategies_lower_and_show_latency() {
+        let t = drawn(&scanned(), "");
+        let at = |s: &str| t.iter().position(|x| x == s).unwrap_or_else(|| panic!("нет «{s}»: {t:?}"));
+        assert!(at("быстрая") < at("тянет") && at("тянет") < at("зависает"));
+        assert_eq!(t[at("быстрая")..at("тянет")], ["быстрая", "Идеальная · чинит 2 из 2", "3 / 3", "соединение 250 мс", "Применить"]);
+        assert_eq!(t[at("тянет")..at("зависает")], ["тянет", "Медленная · чинит 2 из 2", "3 / 3", "соединение 1300 мс", "Применить"]);
+        assert_eq!(t[at("зависает")..], ["зависает", "Частично · ломает 1", "1.5 / 3", "соединение дольше 3 с", "Применить"]);
+        assert_eq!(t[at("Без запрета")..at("быстрая")], ["Без запрета", "проходит 1 из 3", "соединение 180 мс"]);
+    }
+
+    #[test]
+    fn targets_without_a_connection_still_show_average_time() {
+        // IP и «16–20 КБ»: рукопожатия там не меряем
+        let mut res = scanned();
+        for t in &mut res.targets {
+            t.kind = "ip".into();
+        }
+        for r in res.baseline.values_mut().chain(res.rows.iter_mut().flat_map(|r| r.results.values_mut())) {
+            r.lat = None;
+        }
+        crate::core::scan::grade(&mut res);
+        let t = drawn(&res, "");
+        assert_eq!(t.iter().filter(|x| *x == "300 мс").count(), 3, "{t:?}");
+        assert!(!t.iter().any(|x| x.starts_with("соединение")), "{t:?}");
+    }
+
+    #[test]
+    fn opened_row_tells_why_a_site_is_not_green() {
+        let t = drawn(&scanned(), "зависает");
+        let from = t.iter().position(|x| x == "зависает").unwrap();
+        assert_eq!(t[from..].iter().filter(|x| x.starts_with("браузер: нет ответа за 3 с · TLS 1.2 и 1.3")).count(), 3, "{t:?}");
+        // открытый сайт сломала она, закрытые Discord не «починила»
+        assert_eq!(t[from..].iter().filter(|x| *x == "сломала").count(), 1);
+        assert!(!t[from..].iter().any(|x| x == "починила"));
     }
 }

@@ -117,8 +117,7 @@ pub fn game_filter(mode: &str, tcp: &str, udp: &str) -> Res<(zapret::Status, boo
         bail!("порты: например 1024-65535 или 1024-1934,1936-65535");
     };
     let z = zdir();
-    zapret::write_game_filter(&z, &zapret::GameFilter { mode: mode.into(), tcp: vt, udp: vu })?;
-    let restart = zapret::reconfigure_service(&z)?;
+    let restart = zapret::set_game_filter(&z, &zapret::GameFilter { mode: mode.into(), tcp: vt, udp: vu })?;
     Ok((zapret::status(&z), restart))
 }
 
@@ -345,7 +344,7 @@ pub fn scan_info() -> ScanInfo {
     ScanInfo {
         targets: scan::available_targets(&z),
         strategies: zapret::list_strategies(&z),
-        current: zapret::installed_strategy(),
+        current: zapret::installed_strategy(&z),
         last: scan::load_last(),
     }
 }
@@ -392,7 +391,7 @@ pub fn evolve_info() -> EvolveInfo {
         targets: scan::available_targets(&z),
         last: evolve::load_last(),
         can_resume: evolve::can_resume(),
-        current: zapret::installed_strategy(),
+        current: zapret::installed_strategy(&z),
         imports: evolve::load_imports(),
     }
 }

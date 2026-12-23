@@ -78,7 +78,8 @@ trait Ops {
     fn data(&self) -> PathBuf;
     fn apply_split(&self, zdir: &Path, ipset: &str) -> Res<()>;
     fn service_state(&self) -> Option<String>;
-    fn installed_strategy(&self) -> Option<String>;
+    /// имя из реестра как есть: у службы, которая ещё не переехала, оно без « [kinlay0]»
+    fn registered_strategy(&self) -> Option<String>;
     fn list_strategies(&self, zdir: &Path) -> Vec<String>;
     fn stop_all(&self) -> Res<()>;
     fn install_service(&self, zdir: &Path, strategy: &str, start: bool) -> Res<()>;
@@ -99,8 +100,8 @@ impl Ops for Real {
         zapret::service_state(zapret::SERVICE)
     }
 
-    fn installed_strategy(&self) -> Option<String> {
-        zapret::installed_strategy()
+    fn registered_strategy(&self) -> Option<String> {
+        zapret::registered_strategy()
     }
 
     fn list_strategies(&self, zdir: &Path) -> Vec<String> {
@@ -146,7 +147,7 @@ fn move_to_common(ops: &dyn Ops, log: Log, engine: &str, zdir: &Path, kdir: &Pat
         log(&format!("Не удалось перенести настройки: {e}"), Level::Warn);
     }
 
-    let strategy = if ops.service_state().is_some() { ops.installed_strategy() } else { None };
+    let strategy = if ops.service_state().is_some() { ops.registered_strategy() } else { None };
     let Some(strategy) = strategy.filter(|s| !s.is_empty() && !s.ends_with(zapret::KINLAY_TAG)) else { return };
     let new = strategy.clone() + zapret::KINLAY_TAG;
     if !ops.list_strategies(zdir).contains(&new) {
@@ -196,7 +197,7 @@ mod tests {
             self.state.clone()
         }
 
-        fn installed_strategy(&self) -> Option<String> {
+        fn registered_strategy(&self) -> Option<String> {
             self.strategy.clone()
         }
 

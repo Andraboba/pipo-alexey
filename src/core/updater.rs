@@ -564,7 +564,7 @@ fn install_pack(
         copy.len(),
         if keep.is_empty() { "—".to_owned() } else { keep.join(", ") }
     ));
-    let strategy = zapret::installed_strategy();
+    let strategy = zapret::installed_strategy(main);
     job.say("Останавливаю запрет и драйвер WinDivert");
     let log = job.logger();
     // что бы ни случилось с файлами, запрет вернётся в прежнее состояние
@@ -589,10 +589,10 @@ fn install_pack(
             }
         }
         if let (Some(_), Some(strategy)) = (&was.service, &strategy) {
-            if zapret::list_strategies(main).contains(strategy) {
+            if zapret::installed_strategy_exists(main) {
                 zapret::reconfigure_service(main)?;
                 job.say(format!("Служба перенастроена на стратегию «{strategy}»"));
-                if let Some(why) = zapret::youtube_ws_problem(main, strategy) {
+                if let Some(why) = zapret::status(main).youtube_ws_problem {
                     job.warn(why);
                 }
             } else {

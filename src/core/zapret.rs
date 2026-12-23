@@ -7,6 +7,9 @@
 //!   * Flowseal — основная папка: в ней списки, игровой фильтр, YouTube WS, сплит;
 //!   * kinlay0 — своя папка со своими winws2.exe и lua; её .bat показываются с пометкой « [kinlay0]»,
 //!     а списки и настройки берут из основной папки.
+//!
+//! Служба, которую поставил service.bat kinlay0, живёт по спискам и настройкам папки kinlay0, пока стратегию
+//! не выберут в программе.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -83,6 +86,11 @@ pub fn kinlay0_dir(zdir: &Path) -> Option<PathBuf> {
 
 fn kinlay0_of(zdir: &Path, kdir: &Path) -> Option<PathBuf> {
     (!same_dir(kdir, zdir)).then(|| kdir.to_path_buf())
+}
+
+/// Набор kinlay0, где бы он ни лежал: его service.bat проверяет обновления в своём репозитории.
+fn is_kinlay0(root: &Path) -> bool {
+    read_text(&root.join("service.bat")).is_ok_and(|t| t.contains(KINLAY_REPO))
 }
 
 pub fn local_version(root: &Path) -> Option<String> {
@@ -326,6 +334,26 @@ pub fn write_game_filter(zdir: &Path, gf: &GameFilter) -> Res<()> {
     write_text_atomic(&game_filter_file(zdir), &format!("mode={}\ntcp={}\nudp={}\n", gf.mode, gf.tcp, gf.udp))
 }
 
+/// Сменить игровой фильтр — в настройках и в команде службы. true — служба запущена, нужен перезапуск.
+pub fn set_game_filter(zdir: &Path, gf: &GameFilter) -> Res<bool> {
+    set_game_filter_in(zdir, installed(zdir).as_ref(), gf)?;
+    reconfigure_service(zdir)
+}
+
+/// Игровой фильтр, с которым работает служба; службы нет — из основной папки.
+fn game_filter_in(zdir: &Path, service: Option<&Installed>) -> GameFilter {
+    read_game_filter(service.map_or(zdir, |s| &s.zdir))
+}
+
+/// Служба может жить по настройкам своей папки, а стратегия, выбранная в программе, берёт их из основной — пишем в обе.
+fn set_game_filter_in(zdir: &Path, service: Option<&Installed>, gf: &GameFilter) -> Res<()> {
+    write_game_filter(zdir, gf)?;
+    match service {
+        Some(s) if s.zdir != zdir => write_game_filter(&s.zdir, gf),
+        _ => Ok(()),
+    }
+}
+
 // ---------- YouTube WS ----------
 
 pub const YOUTUBE_WS_MODES: [&str; 4] = ["disabled", "ws-disorder", "ws-disorder2", "ws-fake"];
@@ -457,7 +485,7 @@ fn youtube_ws_problem_in(zdir: &Path, kdir: Option<&Path>, strategy: &str) -> Op
     if youtube_ws_scheme(&pack).is_some() || !youtube_ws_wanted(zdir, kdir, strategy) {
         return None;
     }
-    let title = if pack == zdir { "Flowseal" } else { "kinlay0" };
+    let title = if pack != zdir || is_kinlay0(&pack) { "kinlay0" } else { "Flowseal" };
     Some(format!(
         "Отдельный обход для видео YouTube (YouTube WS) не подключён: в наборе {title} нет нужных ему Lua-файлов. \
          Остальной обход это не затрагивает. Переустановите набор во вкладке «Обновления», а если не поможет, \
@@ -658,9 +686,9 @@ pub fn repair_blob_names(zdir: &Path) -> Res<bool> {
     if let Some(k) = kinlay0_dir(zdir) {
         repair_evo_bats(&k)?;
     }
-    let (Some(strategy), Some((_, cmd))) = (installed_strategy(), service_config()) else { return Ok(false) };
-    let fixed = fix_bat_blobs(&strategy_pack(zdir, &strategy), &cmd);
-    if fixed == cmd {
+    let Some(s) = installed(zdir) else { return Ok(false) };
+    let fixed = fix_bat_blobs(&pack_in(&s.zdir, s.kdir.as_deref(), &s.name), &s.cmd);
+    if fixed == s.cmd {
         return Ok(false);
     }
     change_config(Some(&fixed), None)?;
@@ -802,11 +830,62 @@ fn state() -> Option<String> {
     service_state(SERVICE)
 }
 
-pub fn installed_strategy() -> Option<String> {
+/// Имя стратегии в реестре службы — как его записали мы или service.bat.
+pub fn registered_strategy() -> Option<String> {
     winutil::reg_get_string(true, STRATEGY_REG_KEY, STRATEGY_REG_VALUE)
 }
 
-fn set_installed_strategy(strategy: &str) -> Res<()> {
+/// Установленная служба.
+struct Installed {
+    /// имя стратегии, как в общем списке
+    strategy: String,
+    cmd: String,
+    // из чего собирать команду заново: основная папка, папка kinlay0 и имя стратегии для них
+    zdir: PathBuf,
+    kdir: Option<PathBuf>,
+    name: String,
+}
+
+/// Программа пишет имя стратегии kinlay0 с пометкой « [kinlay0]» и берёт списки и настройки из основной папки.
+/// service.bat kinlay0 пишет имя без пометки, как у одноимённой стратегии Flowseal, и берёт всё из своей папки.
+/// Такую службу узнаём по папке, из которой запускается winws2, и собираем так, будто основная папка — эта.
+fn installed_in(zdir: &Path, kdir: Option<&Path>, name: String, cmd: String) -> Installed {
+    let untagged = !name.is_empty() && !name.ends_with(KINLAY_TAG);
+    let other = command_root(&cmd).filter(|r| untagged && !same_dir(r, zdir));
+    match other.filter(|r| kdir.is_some_and(|k| same_dir(r, k)) || is_kinlay0(r)) {
+        Some(root) => Installed { strategy: format!("{name}{KINLAY_TAG}"), cmd, zdir: root, kdir: None, name },
+        None => Installed { strategy: name.clone(), cmd, zdir: zdir.into(), kdir: kdir.map(Into::into), name },
+    }
+}
+
+impl Installed {
+    fn bat(&self) -> PathBuf {
+        bat_in(&self.zdir, self.kdir.as_deref(), &self.name)
+    }
+}
+
+fn installed(zdir: &Path) -> Option<Installed> {
+    let (_, cmd) = service_config()?;
+    Some(installed_in(zdir, kinlay0_dir(zdir).as_deref(), registered_strategy()?, cmd))
+}
+
+/// Стратегия установленной службы — так, как она называется в общем списке.
+pub fn installed_strategy(zdir: &Path) -> Option<String> {
+    installed(zdir).map(|s| s.strategy)
+}
+
+/// На месте ли .bat этой стратегии: в новой версии набора его может не быть.
+pub fn installed_strategy_exists(zdir: &Path) -> bool {
+    installed(zdir).is_some_and(|s| s.bat().is_file())
+}
+
+/// Папка набора, из которого запускается служба: winws2.exe лежит в её bin и стоит в команде первым.
+fn command_root(cmd: &str) -> Option<PathBuf> {
+    let exe = split_args(cmd).first()?.replace('"', "");
+    Some(Path::new(&exe).parent()?.parent()?.to_path_buf())
+}
+
+fn set_registered_strategy(strategy: &str) -> Res<()> {
     winutil::reg_set_string(true, STRATEGY_REG_KEY, STRATEGY_REG_VALUE, strategy)
 }
 
@@ -944,7 +1023,7 @@ pub fn install_service(zdir: &Path, strategy: &str, start: bool, autostart: Opti
     } else {
         change_config(Some(&bin_path), autostart.map(start_type))?;
     }
-    set_installed_strategy(strategy)?;
+    set_registered_strategy(strategy)?;
     if start {
         start_service()?;
     }
@@ -953,14 +1032,17 @@ pub fn install_service(zdir: &Path, strategy: &str, start: bool, autostart: Opti
 
 /// Пересобрать binPath установленной службы. true — служба запущена, нужен перезапуск.
 pub fn reconfigure_service(zdir: &Path) -> Res<bool> {
-    let strategy = installed_strategy();
-    let Some(strategy) = strategy.filter(|s| !s.is_empty()) else { return Ok(false) };
+    let Some(service) = installed(zdir).filter(|s| !s.name.is_empty()) else { return Ok(false) };
     if state().is_none() {
         return Ok(false);
     }
-    let bin_path = build_bin_path(zdir, &strategy, &read_game_filter(zdir))?;
-    change_config(Some(&bin_path), None)?;
+    change_config(Some(&rebuilt_command(&service)?), None)?;
     Ok(state().as_deref() == Some("running"))
+}
+
+/// Команда службы из нынешних файлов набора: та же стратегия с настройками из той же папки.
+fn rebuilt_command(s: &Installed) -> Res<String> {
+    build_bin_path_in(&s.zdir, s.kdir.as_deref(), &s.name, &read_game_filter(&s.zdir))
 }
 
 /// Годится ли команда, которую помнит служба, для нынешних файлов набора.
@@ -974,15 +1056,13 @@ enum CommandState {
 }
 
 fn command_state(zdir: &Path, kdir: Option<&Path>, strategy: &str, cmd: &str) -> CommandState {
-    let args: Vec<String> = split_args(cmd).iter().map(|a| a.replace('"', "")).collect();
-    let bin = args.first().and_then(|exe| Path::new(exe).parent()).unwrap_or(Path::new(""));
     let pack = pack_in(zdir, kdir, strategy);
-    if !same_dir(bin, &pack.join("bin")) {
-        // служба из другой папки: service.bat kinlay0 пишет имя без « [kinlay0]», и, собрав команду заново,
-        // мы молча подменили бы стратегию одноимённой от Flowseal
-        return CommandState::Fine;
+    if !command_root(cmd).is_some_and(|root| same_dir(&root, &pack)) {
+        return CommandState::Fine; // служба из посторонней папки: при запуске молча менять набор нельзя
     }
+    let args: Vec<String> = split_args(cmd).iter().map(|a| a.replace('"', "")).collect();
     // service.bat пишет пути к Lua относительно bin
+    let bin = pack.join("bin");
     let lua: Vec<PathBuf> = args.iter().filter_map(|a| a.strip_prefix("--lua-init=@")).map(|f| bin.join(f)).collect();
     let calls = |name: &str| args.iter().filter_map(|a| a.strip_prefix("--lua-desync=")).any(|d| d.split(':').next() == Some(name));
     let undefined = |s: &WsScheme| calls(s.function) && !lua.iter().any(|f| has_lua_function(f, s.function));
@@ -998,8 +1078,8 @@ fn command_state(zdir: &Path, kdir: Option<&Path>, strategy: &str, cmd: &str) ->
 
 /// Собрать команду службы заново, если для нынешних файлов набора она не годится.
 pub fn refresh_command(zdir: &Path) -> Res<()> {
-    let (Some(strategy), Some((_, cmd))) = (installed_strategy(), service_config()) else { return Ok(()) };
-    if command_state(zdir, kinlay0_dir(zdir).as_deref(), &strategy, &cmd) != CommandState::Fine {
+    let Some(s) = installed(zdir) else { return Ok(()) };
+    if command_state(&s.zdir, s.kdir.as_deref(), &s.name, &s.cmd) != CommandState::Fine {
         reconfigure_service(zdir).map_err(|e| {
             Error(format!("набор стратегий изменился, и прежняя команда службы не подходит: {e}. Выберите стратегию на «Пульте» заново"))
         })?;
@@ -1178,23 +1258,23 @@ pub struct Status {
 
 pub fn status(zdir: &Path) -> Status {
     let service = state();
+    let autostart = service.is_some() && autostart_enabled() == Some(true);
     let kdir = kinlay0_dir(zdir);
     let strategies = list_in(zdir, kdir.as_deref());
-    let installed = service.is_some();
-    let strategy = if installed { installed_strategy() } else { None };
-    let ws_problem = |s: &str| service_ws_problem(zdir, kdir.as_deref(), s, &service_config()?.1);
+    let current = service.as_ref().and_then(|_| installed(zdir));
+    let ws_problem = |s: &Installed| service_ws_problem(&s.zdir, s.kdir.as_deref(), &s.name, &s.cmd);
     Status {
         dir: zdir.display().to_string(),
         exists: !strategies.is_empty(),
         version: local_version(zdir),
         packs: packs_in(zdir, kdir.as_deref()),
         service,
-        youtube_ws_problem: strategy.as_deref().and_then(ws_problem),
-        strategy,
-        autostart: installed && autostart_enabled() == Some(true),
+        game_filter: game_filter_in(zdir, current.as_ref()),
+        youtube_ws_problem: current.as_ref().and_then(ws_problem),
+        strategy: current.map(|s| s.strategy),
+        autostart,
         winws_running: winws_running(),
         strategies,
-        game_filter: read_game_filter(zdir),
         ipset_mode: ipset_mode(zdir),
         youtube_ws: read_youtube_ws(zdir),
     }
@@ -1649,17 +1729,115 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% 
         assert_eq!(state("no-such-file.lua"), CommandState::Broken);
     }
 
-    /// service.bat kinlay0 пишет имя стратегии без « [kinlay0]», а у Flowseal есть стратегия с тем же именем:
-    /// собрав команду заново, мы молча подменили бы одну другой.
+    /// Служба с такой командой; name — имя стратегии в реестре.
+    fn service(f: &Fx, name: &str, cmd: &str) -> Installed {
+        installed_in(&f.z, Some(&f.z2), name.to_owned(), cmd.to_owned())
+    }
+
+    /// Начало команды, как его пишет service.bat набора из папки root.
+    fn bat_command(root: &Path) -> String {
+        format!(r#""{}" --chdir --hostlist="..\lists\list-general.txt""#, root.join("bin").join("winws2.exe").display())
+    }
+
+    /// Службу из посторонней папки при запуске не трогаем: собрав команду заново, мы молча сменили бы ей набор.
     #[test]
     fn service_of_another_folder_is_left_alone() {
         let f = ws_pack(&[RETRY, COMPENSATE, ANTIDPI_107]);
-        write(&f.z2.join("general (WS).bat"), BAT2);
-        let exe = f.z2.join("bin").join("winws2.exe");
-        let cmd = format!(r#""{}" --chdir --lua-init=@"..\lua\no-such-file.lua""#, exe.display());
-        assert_eq!(command_state(&f.z, Some(&f.z2), "general (WS)", &cmd), CommandState::Fine);
-        assert_eq!(service_ws_problem(&f.z, Some(&f.z2), "general (WS)", &cmd), None);
-        assert_eq!(command_state(&f.z, Some(&f.z2), &tag("general (WS)"), &cmd), CommandState::Broken);
+        let command = |root: &Path| bat_command(root) + r#" --lua-init=@"..\lua\no-such-file.lua""#;
+        let (ours, other) = (command(&f.z), command(&f.tmp.join("Other")));
+        assert_eq!(command_state(&f.z, Some(&f.z2), "general (WS)", &ours), CommandState::Broken);
+        assert_eq!(command_state(&f.z, Some(&f.z2), "general (WS)", &other), CommandState::Fine);
+        assert_eq!(service_ws_problem(&f.z, Some(&f.z2), "general (WS)", &other), None);
+    }
+
+    /// service.bat kinlay0 пишет имя без « [kinlay0]», а у Flowseal есть стратегия с тем же именем. Раньше смена
+    /// игрового фильтра или обновление набора собирали команду из папки Flowseal и молча подменяли стратегию.
+    #[test]
+    fn service_from_kinlay0_bat_is_not_flowseal() {
+        let f = fx();
+        write(&f.z.join("general (ALT14).bat"), BAT);
+        let (name, tagged) = ("general (ALT14)", tag("general (ALT14)"));
+        let of = |root: &Path, name: &str| {
+            let s = service(&f, name, &bat_command(root));
+            (s.strategy, s.zdir)
+        };
+        assert_eq!(of(&f.z2, name), (tagged.clone(), f.z2.clone()));
+        let upper = PathBuf::from(f.z2.display().to_string().to_uppercase());
+        assert_eq!(of(&upper, name), (tagged.clone(), upper)); // регистр пути не важен
+        assert_eq!(of(&f.z2, &tagged), (tagged.clone(), f.z.clone())); // ставила программа: настройки — из основной папки
+        assert_eq!(of(&f.z, name), (name.into(), f.z.clone())); // служба Flowseal
+        // папка не из «Настроек»: чей это набор, говорит его service.bat
+        let other = f.tmp.join("Other");
+        assert_eq!(of(&other, name), (name.into(), f.z.clone()));
+        write(&other.join("service.bat"), &format!("set \"GITHUB_VERSION_URL=https://raw.githubusercontent.com/{KINLAY_REPO}/main\"\n"));
+        assert_eq!(of(&other, name), (tagged, other.clone()));
+        // после обновления .bat стратегии ищем там же, где живёт служба
+        for (root, name) in [(&f.z, name), (&f.z2, name), (&f.z2, &tag(name)), (&other, name)] {
+            assert_eq!(service(&f, name, &bat_command(root)).bat(), root.join("general (ALT14).bat"));
+        }
+        // kinlay0 указан основной папкой: набор один, и пометка не нужна
+        let single = installed_in(&other, None, name.into(), bat_command(&other));
+        assert_eq!((single.strategy, single.zdir), (name.into(), other));
+        assert_eq!(of(&f.z2, "").0, ""); // имени нет — помечать нечего
+    }
+
+    /// Списки, игровой фильтр и YouTube WS, выбранные в service.bat kinlay0, лежат в его папке. Пока стратегию
+    /// не выбрали в программе, команда собирается заново с ними, а не с настройками основной папки.
+    #[test]
+    fn service_from_kinlay0_bat_keeps_its_settings() {
+        let f = fx();
+        for (name, text) in [RETRY, COMPENSATE, ANTIDPI_107] {
+            write(&f.z2.join("lua").join(name), text);
+        }
+        write_game_filter(&f.z2, &gf("tcp", "5000-6000", DEFAULT_GAME_RANGE)).unwrap();
+        write_youtube_ws(&f.z2, "disabled").unwrap();
+        let of = |name: &str| service(&f, name, &bat_command(&f.z2));
+        let rebuilt = |name: &str| rebuilt_command(&of(name)).unwrap();
+        let exe = format!("\"{}\"", f.z2.join("bin").join("winws2.exe").display());
+        let (main_lists, own_lists) = (format!(r"{}\lists\", f.z.display()), format!(r"{}\lists\", f.z2.display()));
+
+        let own = rebuilt("general (ALT14)");
+        assert!(own.starts_with(&exe) && own.contains(&own_lists) && !own.contains(&main_lists), "{own}");
+        assert!(own.contains("--wf-tcp-out=80,443,5000-6000 ") && !own.contains("GooglevideoWS"), "{own}");
+        // «Игры» показывают фильтр, с которым служба работает: иначе «Сохранить порты» выключало бы его
+        let shown = |s: Option<Installed>| game_filter_in(&f.z, s.as_ref()).mode;
+        assert_eq!(shown(Some(of("general (ALT14)"))), "tcp");
+        assert_eq!(shown(Some(of(&tag("general (ALT14)")))), "all");
+        assert_eq!(shown(None), "all");
+        // игровой фильтр сменили в программе — он доходит и до такой службы, остальное прежнее
+        let new = gf("udp", DEFAULT_GAME_RANGE, "40000-41000");
+        set_game_filter_in(&f.z, Some(&of("general (ALT14)")), &new).unwrap();
+        assert_eq!(read_game_filter(&f.z), new);
+        let own = rebuilt("general (ALT14)");
+        assert!(own.contains("--wf-tcp-out=80,443,12 ") && own.contains("--wf-udp-out=443,40000-41000 "), "{own}");
+        assert!(own.contains(&own_lists) && !own.contains(&main_lists) && !own.contains("GooglevideoWS"), "{own}");
+        // ту же стратегию ставила программа: настройки основной папки, YouTube WS там включён
+        let ours = rebuilt(&tag("general (ALT14)"));
+        assert!(ours.starts_with(&exe) && ours.contains(&main_lists) && !ours.contains(&own_lists), "{ours}");
+        assert!(ours.contains("GooglevideoWS"), "{ours}");
+    }
+
+    /// Режим YouTube WS такой службы — тоже из папки kinlay0: выключен там — не жалуемся и не включаем заново.
+    #[test]
+    fn service_from_kinlay0_bat_has_its_youtube_ws_mode() {
+        let f = fx();
+        let url = format!("https://raw.githubusercontent.com/{KINLAY_REPO}/main/.service/version.txt");
+        write(&f.z2.join("service.bat"), &format!("set \"GITHUB_VERSION_URL={url}\"\n"));
+        let s = service(&f, "general (ALT14)", &bat_command(&f.z2));
+        let state = || command_state(&s.zdir, s.kdir.as_deref(), &s.name, &s.cmd);
+        let problem = || service_ws_problem(&s.zdir, s.kdir.as_deref(), &s.name, &s.cmd);
+        assert_eq!(state(), CommandState::Fine);
+        assert!(problem().unwrap().contains("в наборе kinlay0 нет")); // режим включён, но Lua-файлов нет
+        write_youtube_ws(&f.z2, "disabled").unwrap();
+        assert_eq!((state(), problem()), (CommandState::Fine, None));
+        for (name, text) in [RETRY, COMPENSATE, ANTIDPI_107] {
+            write(&f.z2.join("lua").join(name), text);
+        }
+        assert_eq!((state(), problem()), (CommandState::Fine, None));
+        write_youtube_ws(&f.z2, "ws-disorder").unwrap();
+        write_youtube_ws(&f.z, "disabled").unwrap(); // режим основной папки к этой службе не относится
+        assert_eq!(state(), CommandState::NoYoutubeWs);
+        assert!(problem().unwrap().contains("перезапустите"));
     }
 
     #[test]

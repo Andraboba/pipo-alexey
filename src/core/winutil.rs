@@ -30,7 +30,7 @@ use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, 
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_NOEXPAND,
-    RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
@@ -549,6 +549,16 @@ pub fn reg_get_string(hklm: bool, key: &str, value: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Числовое (REG_DWORD) значение реестра.
+pub fn reg_get_u32(hklm: bool, key: &str, value: &str) -> Option<u32> {
+    let (k, v) = (wide(key), wide(value));
+    let (mut data, mut cb) = (0u32, size_of::<u32>() as u32);
+    let rc = unsafe {
+        RegGetValueW(root(hklm), k.as_ptr(), v.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&mut data as *mut u32).cast(), &mut cb)
+    };
+    (rc == ERROR_SUCCESS).then_some(data)
 }
 
 pub fn reg_set_string(hklm: bool, key: &str, value: &str, data: &str) -> Res<()> {

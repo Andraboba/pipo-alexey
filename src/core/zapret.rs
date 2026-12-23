@@ -13,11 +13,11 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-    OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceStatus, StartServiceW, QUERY_SERVICE_CONFIGW,
-    SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
-    SERVICE_CHANGE_CONFIG, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONTROL_STOP, SERVICE_DEMAND_START,
-    SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_NO_CHANGE, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS,
-    SERVICE_START, SERVICE_STATUS, SERVICE_STOP, SERVICE_WIN32_OWN_PROCESS,
+    OpenSCManagerW, OpenServiceW, QueryServiceStatus, StartServiceW, SC_HANDLE, SC_MANAGER_CONNECT,
+    SC_MANAGER_CREATE_SERVICE, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG,
+    SERVICE_CONFIG_DESCRIPTION, SERVICE_CONTROL_STOP, SERVICE_DEMAND_START, SERVICE_DESCRIPTIONW,
+    SERVICE_ERROR_NORMAL, SERVICE_NO_CHANGE, SERVICE_QUERY_STATUS, SERVICE_START, SERVICE_STATUS, SERVICE_STOP,
+    SERVICE_WIN32_OWN_PROCESS,
 };
 
 use super::settings::{self, read_text, write_text_atomic};
@@ -830,30 +830,15 @@ fn tcp_timestamps_enable() -> Res<()> {
     Ok(())
 }
 
-/// Тип запуска и командная строка службы; None — службы нет.
+/// Тип запуска и командная строка службы; None — службы нет. Читаем из реестра, а не через QueryServiceConfigW:
+/// та отдаёт не больше 8 КБ, а команды большинства стратегий kinlay0 и трети стратегий Flowseal длиннее.
 fn service_config() -> Option<(u32, String)> {
-    let s = open_service(SERVICE, SERVICE_QUERY_CONFIG).ok()?;
-    let mut need = 0u32;
-    unsafe {
-        QueryServiceConfigW(s.0, std::ptr::null_mut(), 0, &mut need);
-    }
-    if need == 0 {
-        return None;
-    }
-    // буфер из u64 — чтобы структура легла выровненной
-    let mut buf = vec![0u64; (need as usize).div_ceil(8)];
-    let cfg = buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW;
-    if unsafe { QueryServiceConfigW(s.0, cfg, (buf.len() * 8) as u32, &mut need) } == 0 {
-        return None;
-    }
-    let (start, bin) = unsafe { ((*cfg).dwStartType, (*cfg).lpBinaryPathName) };
-    let bin = if bin.is_null() {
-        String::new()
-    } else {
-        let n = (0..).take_while(|&i| unsafe { *bin.add(i) } != 0).count();
-        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(bin, n) })
-    };
-    Some((start, bin))
+    service_config_in(true, STRATEGY_REG_KEY)
+}
+
+fn service_config_in(hklm: bool, key: &str) -> Option<(u32, String)> {
+    let start = winutil::reg_get_u32(hklm, key, "Start")?;
+    Some((start, winutil::reg_get_string(hklm, key, "ImagePath").unwrap_or_default()))
 }
 
 /// Some(true) — AUTO_START, None — службы нет.
@@ -1725,6 +1710,30 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% 
     fn extract_command_needs_start_line() {
         assert!(extract_winws_command("@echo off\nwinws2.exe --x\n").is_err());
         assert_eq!(extract_winws_command("START \"\" \"C:\\bin\\WINWS2.EXE\" --a ^\n--b\n--c").unwrap(), "--a --b");
+    }
+
+    /// Команда большинства стратегий длиннее 4000 символов. Раньше программа такую службу не видела: не чинила её
+    /// команду, показывала автозапуск выключенным, а при неудачном запуске писала, что служба пропала.
+    #[test]
+    fn long_service_command_is_read_whole() {
+        use windows_sys::Win32::System::Registry::{RegDeleteKeyW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD};
+        let key = format!(r"Software\PipoAlexeyTest-service-{}", std::process::id());
+        let cmd = format!(r#""C:\Zapret2\bin\winws2.exe" --chdir {}"#, "--lua-desync=fake:blob=tls_google ".repeat(250));
+        assert!(cmd.len() > 8000);
+        winutil::reg_set_string(false, &key, "ImagePath", &cmd).unwrap();
+        assert_eq!(service_config_in(false, &key), None); // типа запуска нет — это не служба
+        let start = SERVICE_AUTO_START;
+        unsafe {
+            RegSetKeyValueW(HKEY_CURRENT_USER, wide(&key).as_ptr(), wide("Start").as_ptr(), REG_DWORD, (&start as *const u32).cast(), 4);
+        }
+        assert_eq!(service_config_in(false, &key), Some((SERVICE_AUTO_START, cmd)));
+        unsafe {
+            RegDeleteKeyW(HKEY_CURRENT_USER, wide(&key).as_ptr());
+        }
+        assert_eq!(service_config_in(false, &key), None);
+        // настоящая служба Windows
+        let (start, cmd) = service_config_in(true, r"SYSTEM\CurrentControlSet\Services\EventLog").unwrap();
+        assert!(start == SERVICE_AUTO_START && cmd.to_lowercase().starts_with(r"%systemroot%\system32\svchost.exe"), "{start} {cmd}");
     }
 
     #[test]

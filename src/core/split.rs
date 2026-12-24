@@ -601,7 +601,7 @@ fn nameprep(label: &str) -> Option<String> {
 }
 
 /// host.encode("idna") (IDNA 2003): не-ASCII метки → xn--punycode.
-fn idna_encode(host: &str) -> Option<String> {
+pub(super) fn idna_encode(host: &str) -> Option<String> {
     if host.is_ascii() {
         let labels: Vec<&str> = host.split('.').collect();
         let (last, rest) = labels.split_last()?;

@@ -430,7 +430,8 @@ pub const HELLO_TIMEOUT_MS: u64 = 3000;
 /// стратегия, быстрая для curl, на настоящем браузере может тянуть рукопожатие секундами.
 pub const HELLO_SIZE: usize = 1850;
 
-/// hostname из URL как urlsplit(url).hostname: без схемы — None; в нижнем регистре, без порта.
+/// hostname из URL как urlsplit(url).hostname: без схемы — None; в нижнем регистре, без порта. Кириллица — в
+/// punycode: под таким именем домен знают DNS, сервер и списки «Сплита».
 pub fn url_hostname(url: &str) -> Option<String> {
     let (_, rest) = url.split_once("://")?;
     let netloc = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
@@ -440,7 +441,8 @@ pub fn url_hostname(url: &str) -> Option<String> {
     } else {
         hostport.split(':').next().unwrap_or("")
     };
-    (!host.is_empty()).then(|| host.to_lowercase())
+    let host = host.to_lowercase();
+    (!host.is_empty()).then(|| split::idna_encode(&host).unwrap_or(host))
 }
 
 /// Порт из URL (по умолчанию 443, у http:// — 80).
@@ -1442,6 +1444,17 @@ mod tests {
         for (score, detail) in [(0.75, "TLS1.2 200; TLS1.3 не поддерживается"), (0.5, "TLS1.2 ошибка 28; TLS1.3 200")] {
             assert_eq!(cell(score, detail, Some(200)).points(), score, "{detail}");
         }
+    }
+
+    #[test]
+    fn cyrillic_target_is_checked_by_its_dns_name() {
+        let t = &parse_custom("Кто.рф")[0];
+        let c = FakeCurl::repeat((0, "200 0.050", ""));
+        let r = check_url_with(t, None, &|a, d| c.call(a, d), &|host| {
+            assert_eq!(host, "xn--j1ail.xn--p1ai");
+            Ok(60)
+        });
+        assert_eq!((r.points(), r.lat), (1.0, Some(60)));
     }
 
     #[test]

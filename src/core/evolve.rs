@@ -2071,7 +2071,9 @@ mod tests {
         b.url = Some("https://youtube.com".into());
         let mut c = scan::target("3", "x2", "url", "Свои");
         c.url = Some("https://x.com".into());
-        assert_eq!(custom_domains(&[a, b, c]), strs(&["x.com"]));
+        let mut d = scan::target("4", "кто.рф", "url", "Свои");
+        d.url = Some("https://кто.рф".into()); // в списки «Сплита» домен попадает в punycode
+        assert_eq!(custom_domains(&[a, b, c, d]), strs(&["x.com", "xn--j1ail.xn--p1ai"]));
     }
 
     #[test]

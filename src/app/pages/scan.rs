@@ -335,6 +335,11 @@ fn cell_state(r: Option<&CheckRes>, meta: Option<&Meta>) -> &'static str {
     }
 }
 
+/// Сколько целей проходит без запрета: столько же, сколько зелёных клеток в строке «Без запрета».
+fn base_ok(res: &ScanResult) -> usize {
+    res.baseline.iter().filter(|(id, r)| cell_state(Some(r), res.meta.get(*id)) == "ok").count()
+}
+
 fn cell_color(th: &Theme, s: &str) -> Color {
     match s {
         "ok" => th.green,
@@ -364,9 +369,6 @@ fn part(s: &str) -> String {
     }
     if let Some(c) = s.strip_prefix("ошибка ").filter(|c| c.chars().all(|x| x.is_ascii_digit())) {
         return curl_error(c);
-    }
-    if s == "не поддерживается" {
-        return "клиент не поддерживает".into();
     }
     s.to_string()
 }
@@ -568,7 +570,6 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &ScanResult,
     let is_admin = app.status.as_ref().is_some_and(|s| s.admin);
 
     // строка «без запрета» и стратегии
-    let base_ok = res.baseline.values().filter(|r| r.points() >= 1.0).count();
     let rows = if running { res.rows.iter().collect() } else { ranked(res) };
     let current = app.pages.scan.info.as_ref().and_then(|i| i.current.clone());
     let mut apply_s = None;
@@ -604,7 +605,7 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &ScanResult,
     // без запрета
     ui.hline(x, y, w, th.line);
     ui.text(x + ui.px(24.0), y + ui.px(6.0), fn_, th.text, "Без запрета");
-    ui.text(x + ui.px(24.0), y + ui.px(6.0) + ui.lh(fn_), fs, th.faint, &format!("проходит {} из {}", base_ok, res.targets.len()));
+    ui.text(x + ui.px(24.0), y + ui.px(6.0) + ui.lh(fn_), fs, th.faint, &format!("проходит {} из {}", base_ok(res), res.targets.len()));
     draw_cells(ui, y, &res.baseline, true, "base");
     draw_lat(ui, y, &res.baseline, id("base-lat"), "Соединение без запрета, для сравнения: по сайтам, которые открываются и так");
     y += row_h;
@@ -829,12 +830,25 @@ mod tests {
     }
 
     #[test]
-    fn closed_site_on_windows_10_is_red() {
-        let r = CheckRes { score: 0.25, detail: "TLS1.2 ошибка 28; TLS1.3 не поддерживается; браузерное рукопожатие: нет ответа за 3 с".into(), ms: 7000, lat: Some(3000) };
-        let m = Meta { cap: 0.75, status: "blocked".into() };
-        assert_eq!(cell_state(Some(&r), Some(&m)), "bad");
-        let tip = cell_tip(&youtube(), Some(&r), Some(&r), false, Some(&m));
+    fn results_saved_on_windows_10_tell_open_sites_from_closed() {
+        // по 0.6.4 открытый сайт записан там как 0,75, закрытый — как 0,25
+        let saved = |score: f64, detail: &str, lat| CheckRes { score, detail: detail.into(), ms: 7000, lat };
+        let open = saved(0.75, "TLS1.2 200; TLS1.3 не поддерживается", Some(180));
+        let closed = saved(0.25, "TLS1.2 ошибка 28; TLS1.3 не поддерживается", None);
+        let hung = saved(0.25, "TLS1.2 ошибка 28; TLS1.3 не поддерживается; браузерное рукопожатие: нет ответа за 3 с", Some(3000));
+        let mut res = ScanResult::default();
+        for (id, r, status) in [("a", &open, "open"), ("b", &open, "open"), ("c", &closed, "blocked"), ("d", &hung, "blocked")] {
+            res.baseline.insert(id.into(), r.clone());
+            res.meta.insert(id.into(), Meta { cap: 0.75, status: status.into() });
+        }
+        assert_eq!(base_ok(&res), 2);
+        for (id, state) in [("a", "ok"), ("c", "bad"), ("d", "bad")] {
+            assert_eq!(cell_state(res.baseline.get(id), res.meta.get(id)), state, "{id}");
+        }
+        let tip = cell_tip(&youtube(), Some(&hung), Some(&hung), false, res.meta.get("d"));
         assert!(!tip.contains("Простому запросу сайт отвечает"), "{tip}");
+        // чего не поддержали и кто — сервер или curl — по записи не видно
+        assert_eq!(human_detail(&open.detail), "TLS 1.2: сервер ответил 200 · TLS 1.3: не поддерживается");
     }
 
     #[test]

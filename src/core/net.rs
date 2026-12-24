@@ -5,12 +5,14 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{verify_server_name, Resumption};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme};
+use rustls::server::ParsedCertificate;
+use rustls::{AlertDescription, ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme};
 use sha2::{Digest, Sha256};
 
 use super::jobs::{Job, Level};
@@ -23,12 +25,12 @@ const MAX_BODY: u64 = 64 * 1024 * 1024;
 
 // ---------- конфигурации rustls ----------
 //
-// Две маленькие конфигурации на весь процесс: с проверкой сертификата (корни webpki-roots) и без.
-// ALPN и отключение SNI — в короткоживущей копии на одно соединение.
+// Маленькие конфигурации на весь процесс: с проверкой сертификата (корни webpki-roots), без неё и строго TLS 1.3.
+// У первых двух ALPN и отключение SNI — в короткоживущей копии на одно соединение.
 
 // ring без постквантового обмена ключами — ровно то, что умеет и Python ssl; aws-lc не тянем ради размера
 #[allow(deprecated)]
-fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+pub(super) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
@@ -54,26 +56,56 @@ fn insecure_config() -> Arc<ClientConfig> {
             .with_safe_default_protocol_versions()
             .expect("протоколы TLS по умолчанию")
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAll(p)))
+            .with_custom_certificate_verifier(Arc::new(AnyIssuer { provider: p, check_name: false }))
             .with_no_client_auth();
         Arc::new(cfg)
     })
     .clone()
 }
 
-/// Принимает любой сертификат: для подключения по IP без SNI (как CERT_NONE в Python).
-#[derive(Debug)]
-struct AcceptAll(Arc<rustls::crypto::CryptoProvider>);
+/// Только TLS 1.3 — для проверки сайтов там, где curl его не умеет. Сертификат нужен на имя сайта, а кем он
+/// выдан, не смотрим: антивирус с проверкой HTTPS подписывает сайты сам, и корень его лежит в хранилище Windows.
+/// Поэтому сайт, которому не верит Windows (банк с сертификатом Минцифры), здесь откроется, а у curl — нет.
+fn tls13_config() -> Arc<ClientConfig> {
+    static CFG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    CFG.get_or_init(|| {
+        let mut p = (*provider()).clone();
+        // ключ rustls шлёт только для первой группы; X25519 берут почти все, а P-384 просят заменить — лишний обмен
+        p.kx_groups.sort_by_key(|g| g.name() != rustls::NamedGroup::X25519);
+        let p = Arc::new(p);
+        let mut cfg = ClientConfig::builder_with_provider(p.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyIssuer { provider: p, check_name: true }))
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        cfg.resumption = Resumption::disabled(); // каждое рукопожатие с нуля, как у curl
+        Arc::new(cfg)
+    })
+    .clone()
+}
 
-impl ServerCertVerifier for AcceptAll {
+/// Принимает любой сертификат, не глядя на срок и подпись: для подключения по IP без SNI (как CERT_NONE в
+/// Python). С check_name сверяет имя: сертификат на чужое — это заглушка провайдера.
+#[derive(Debug)]
+struct AnyIssuer {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    check_name: bool,
+}
+
+impl ServerCertVerifier for AnyIssuer {
     fn verify_server_cert(
         &self,
-        _end_entity: &CertificateDer<'_>,
+        end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
+        server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
+        if self.check_name {
+            verify_server_name(&ParsedCertificate::try_from(end_entity)?, server_name)?;
+        }
         Ok(ServerCertVerified::assertion())
     }
 
@@ -96,7 +128,7 @@ impl ServerCertVerifier for AcceptAll {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
+        self.provider.signature_verification_algorithms.supported_schemes()
     }
 }
 
@@ -254,14 +286,17 @@ pub fn tcp_connect(addr: &str, port: u16, timeout: Duration) -> io::Result<TcpSt
 
 /// TLS поверх готового TCP: рукопожатие сразу. server — имя для проверки сертификата (или IP).
 pub fn tls_wrap(sock: TcpStream, server: &str, send_sni: bool, alpn: &[&str], verify: bool) -> io::Result<TlsStream> {
+    handshake(sock, server, client_config(verify, alpn, send_sni))
+}
+
+fn handshake<S: Read + Write>(sock: S, server: &str, config: Arc<ClientConfig>) -> io::Result<rustls::StreamOwned<ClientConnection, S>> {
     let name = server.trim_start_matches('[').trim_end_matches(']');
     let server_name: ServerName<'static> = match name.parse::<IpAddr>() {
         Ok(ip) => ServerName::IpAddress(ip.into()),
         Err(_) => ServerName::try_from(name.to_owned())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("некорректное имя сервера: {name}")))?,
     };
-    let conn = ClientConnection::new(client_config(verify, alpn, send_sni), server_name)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let conn = ClientConnection::new(config, server_name).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let mut tls = rustls::StreamOwned::new(conn, sock);
     while tls.conn.is_handshaking() {
         tls.conn.complete_io(&mut tls.sock)?;
@@ -281,6 +316,97 @@ pub fn tls_connect(addr: &str, port: u16, sni: Option<&str>, alpn: &[&str], veri
     tls_connect_io(addr, port, sni, alpn, verify, timeout).map_err(|e| Error(format!("{}: {e}", err_name(&e))))
 }
 
+/// Соединение с общим сроком: сервер, который шлёт по байту, его не растянет.
+pub struct Timed {
+    sock: TcpStream,
+    pub until: Instant,
+}
+
+/// Сколько осталось до срока; вышел — ошибка TimedOut.
+fn left(until: Instant) -> io::Result<Duration> {
+    until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or_else(|| io::ErrorKind::TimedOut.into())
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.sock.set_read_timeout(Some(left(self.until)?))?;
+        self.sock.read(buf)
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.sock.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.sock.flush()
+    }
+}
+
+/// Подключение к сайту не позже until вместе с DNS: молчащий сервер имён Windows сама ждёт дольше.
+pub fn connect_until(host: &str, port: u16, until: Instant) -> io::Result<Timed> {
+    let (tx, rx) = mpsc::channel();
+    let host = host.to_owned();
+    std::thread::spawn(move || tx.send((host.as_str(), port).to_socket_addrs()));
+    let addrs = rx.recv_timeout(left(until)?).map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    let sock = first_of(addrs, until)?;
+    let _ = sock.set_nodelay(true);
+    Ok(Timed { sock, until })
+}
+
+/// TCP к первому ответившему адресу. Молчащего до конца не ждём: через 200 мс, как и curl, пробуем рядом следующий.
+fn first_of(addrs: impl Iterator<Item = SocketAddr>, until: Instant) -> io::Result<TcpStream> {
+    let (tx, rx) = mpsc::channel();
+    let mut why = io::Error::new(io::ErrorKind::NotFound, "нет адресов");
+    for addr in addrs {
+        let (tx, left) = (tx.clone(), left(until)?);
+        std::thread::spawn(move || tx.send(TcpStream::connect_timeout(&addr, left)));
+        match rx.recv_timeout(left.min(Duration::from_millis(200))) {
+            Ok(Ok(sock)) => return Ok(sock),
+            Ok(Err(e)) => why = e,
+            Err(_) => {}
+        }
+    }
+    drop(tx); // новых не будет — дожидаемся начатых
+    loop {
+        match rx.recv_timeout(left(until)?) {
+            Ok(Ok(sock)) => return Ok(sock),
+            Ok(Err(e)) => why = e,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(why),
+        }
+    }
+}
+
+/// Рукопожатие строго по TLS 1.3. Сервер сообщил, что не умеет его, — ошибка Unsupported.
+pub fn tls13_wrap(sock: Timed, host: &str) -> io::Result<rustls::StreamOwned<ClientConnection, Timed>> {
+    handshake(sock, host, tls13_config()).map_err(|e| match e.get_ref().and_then(|i| i.downcast_ref()) {
+        Some(rustls::Error::AlertReceived(AlertDescription::ProtocolVersion)) => {
+            io::Error::new(io::ErrorKind::Unsupported, "unsupported protocol version")
+        }
+        _ => e,
+    })
+}
+
+/// Отправить HTTP-запрос и прочитать первую строку ответа. Пустая — сервер закрыл соединение молча.
+pub fn first_line(tls: &mut (impl Read + Write), request: &str) -> io::Result<String> {
+    tls.write_all(request.as_bytes())?;
+    tls.flush()?;
+    let mut buf = [0u8; 256];
+    let n = match tls.read(&mut buf) {
+        Ok(n) => n,
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => 0,
+        Err(e) => return Err(e),
+    };
+    let text: String = buf[..n].iter().map(|&b| b as char).collect(); // latin-1, как в Python
+    Ok(text.split("\r\n").next().unwrap_or("").to_owned())
+}
+
+/// Вышло время: по описанию std, таймаут сокета бывает любого из этих двух видов.
+pub fn is_timeout(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+}
+
 /// Имя вида ошибки в духе Python (TimeoutError, SSLError…) — для подписи шага проверки.
 pub fn err_name(e: &io::Error) -> &'static str {
     use io::ErrorKind::*;
@@ -288,7 +414,7 @@ pub fn err_name(e: &io::Error) -> &'static str {
         return "SSLError";
     }
     match e.kind() {
-        TimedOut | WouldBlock => "TimeoutError",
+        _ if is_timeout(e) => "TimeoutError",
         ConnectionRefused => "ConnectionRefusedError",
         ConnectionReset => "ConnectionResetError",
         ConnectionAborted => "ConnectionAbortedError",
@@ -363,16 +489,7 @@ fn check_steps(value: &str, domain: bool, t0: Instant, steps: &mut Vec<Step>) ->
     tls.sock.set_write_timeout(Some(Duration::from_secs(6)))?;
     steps.push(step("tls", true, tls_version_name(tls.conn.protocol_version())));
     let head = format!("HEAD / HTTP/1.1\r\nHost: {value}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n");
-    tls.write_all(head.as_bytes())?;
-    tls.flush()?;
-    let mut buf = [0u8; 256];
-    let n = match tls.read(&mut buf) {
-        Ok(n) => n,
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => 0,
-        Err(e) => return Err(e),
-    };
-    let text: String = buf[..n].iter().map(|&b| b as char).collect(); // latin-1, как в Python
-    let first = text.split("\r\n").next().unwrap_or("").to_owned();
+    let first = first_line(&mut tls, &head)?;
     if first.is_empty() {
         steps.push(step("http", false, "пустой ответ"));
     } else {
@@ -393,9 +510,49 @@ mod tests {
     }
 
     #[test]
+    fn tls13_hello_starts_with_the_key_most_servers_take() {
+        // с другой первой группой почти каждый сайт просит повторить приветствие, и рукопожатие выходит дольше, чем у curl
+        assert_eq!(tls13_config().crypto_provider().kx_groups[0].name(), rustls::NamedGroup::X25519);
+    }
+
+    #[test]
     fn version_names() {
         assert_eq!(tls_version_name(Some(rustls::ProtocolVersion::TLSv1_3)), "TLSv1.3");
         assert_eq!(tls_version_name(Some(rustls::ProtocolVersion::TLSv1_2)), "TLSv1.2");
+    }
+
+    #[test]
+    fn silent_address_does_not_hold_the_next_one() {
+        // закрытый порт на своём компьютере Windows проверяет около двух секунд, всё это время он молчит
+        let bind = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (listening, gone) = (bind(), bind());
+        let (open, closed) = (listening.local_addr().unwrap(), gone.local_addr().unwrap());
+        drop(gone);
+        let t0 = Instant::now();
+        let sock = first_of([closed, open].into_iter(), t0 + Duration::from_secs(2)).unwrap();
+        assert_eq!(sock.peer_addr().unwrap(), open);
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        // не ответил никто — отказ не позже срока
+        let t0 = Instant::now();
+        assert!(is_timeout(&first_of([closed, closed].into_iter(), t0 + Duration::from_millis(400)).unwrap_err()));
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        assert_eq!(first_of(std::iter::empty(), t0 + Duration::from_secs(9)).unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn server_that_drips_bytes_cannot_stretch_the_deadline() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut sock, _) = l.accept().unwrap();
+            while sock.write_all(b".").is_ok() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let t0 = Instant::now();
+        let mut sock = connect_until("127.0.0.1", port, t0 + Duration::from_millis(400)).unwrap();
+        assert!(is_timeout(&sock.read_exact(&mut [0; 200]).unwrap_err()));
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
     }
 
     #[test]

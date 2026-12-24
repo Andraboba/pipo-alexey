@@ -2,9 +2,10 @@
 //! data\scan-last.json — сериализация ScanResult с теми же именами полей, что у Python-версии.
 //!
 //! Методика повторяет официальный тестер Flowseal (utils/test zapret.ps1):
-//!   * сайт — curl HEAD по HTTPS отдельно с TLS 1.2 и TLS 1.3; ошибка сертификата = подмена
-//!     (блокировка), а не «работает». Если сайт ответил — ещё POST 64 КБ на него же: ТСПУ часто
-//!     пропускает рукопожатие и короткий ответ, но замораживает соединение после 16–20 КБ;
+//!   * сайт — curl HEAD по HTTPS отдельно с TLS 1.2 и TLS 1.3 (curl из Windows 10 его не умеет, там
+//!     такой запрос делает сама программа); ошибка сертификата = подмена (блокировка), а не «работает».
+//!     Если сайт ответил — ещё POST 64 КБ на него же: ТСПУ часто пропускает рукопожатие и короткий
+//!     ответ, но замораживает соединение после 16–20 КБ;
 //!   * сверх тестера — рукопожатие размером как у браузера: у curl оно короче, и стратегия, быстрая
 //!     для curl, в браузере может зависать. Не прошло — сайт открыт наполовину;
 //!   * «16–20 КБ» — набор hyperion-cs/dpi-checkers: POST 64 КБ; отправили, а в ответ ничего
@@ -23,11 +24,13 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::jobs::{Job, Output};
-use super::{settings, split, suspend, winutil, zapret, Error, Res};
+use super::{net, settings, split, suspend, winutil, zapret, Error, Res};
 use crate::bail;
 
 pub const DPI_SUITE_URL: &str = "https://hyperion-cs.github.io/dpi-checkers/ru/tcp-16-20/suite.v2.json";
 pub const URL_TIMEOUT: u64 = 4;
+/// Из них на подключение вместе с рукопожатием.
+const CONNECT_TIMEOUT: u64 = 2;
 pub const DPI_TIMEOUT: u64 = 5;
 pub const DPI_BYTES: usize = 65536;
 pub const PARALLEL: usize = 12;
@@ -59,30 +62,34 @@ pub struct CheckRes {
     pub lat: Option<u64>,
 }
 
-/// Балл за одно только «curl не умеет TLS 1.3» (Windows 10): сам сайт при этом не открылся.
-const ONLY_UNSUPPORTED: f64 = 0.25;
+/// Так в detail записана версия TLS, которую не поддержал сервер. До 0.6.4 включительно на Windows 10 так
+/// записывали и отказ самой curl.
+const UNSUPPORTED: &str = "не поддерживается";
+/// Часть балла за такую версию: стратегия тут ни при чём. За версию, по которой сайт открылся, — вдвое больше.
+const UNSUPPORTED_SCORE: f64 = 0.25;
 
 impl CheckRes {
-    /// curl сайт открыл, а браузер бы не дождался.
-    pub fn stuck(&self) -> bool {
-        self.hung() && self.score > ONLY_UNSUPPORTED
+    /// Сайт открылся хоть по одной версии TLS, а не набрал балл одними неподдержанными.
+    fn opened(&self) -> bool {
+        self.score > UNSUPPORTED_SCORE * self.detail.matches(UNSUPPORTED).count() as f64
     }
 
-    /// Балл цели в «Подборе»: открывает только curl — половина, не открывает никто — ноль. Поле score
+    /// curl сайт открыл, а браузер бы не дождался: рукопожатие его размера не прошло или тянулось
+    /// HELLO_TIMEOUT_MS и дольше.
+    pub fn stuck(&self) -> bool {
+        self.opened() && self.lat.is_some_and(|ms| ms >= HELLO_TIMEOUT_MS)
+    }
+
+    /// Балл цели в «Подборе»: curl не открыла — ноль, открыла, а браузер бы не дождался — половина. Поле score
     /// остаётся сырым замером: по нему и lat считает «Эволюция», а за зависший сайт берёт latency_penalty.
     pub fn points(&self) -> f64 {
-        if self.stuck() {
-            self.score / 2.0
-        } else if self.hung() {
+        if !self.opened() {
             0.0
+        } else if self.stuck() {
+            self.score / 2.0
         } else {
             self.score
         }
-    }
-
-    /// Рукопожатие размером как у браузера не прошло или тянулось HELLO_TIMEOUT_MS и дольше.
-    fn hung(&self) -> bool {
-        self.lat.is_some_and(|ms| ms >= HELLO_TIMEOUT_MS)
     }
 }
 
@@ -336,17 +343,59 @@ fn parse_dpi_suite(text: &str) -> Res<Vec<Target>> {
 
 /// Набор hyperion-cs «16–20 КБ» (скачивается).
 pub fn dpi_suite() -> Res<Vec<Target>> {
-    let text = super::net::http_get_text(DPI_SUITE_URL, Duration::from_secs(10))?;
+    let text = net::http_get_text(DPI_SUITE_URL, Duration::from_secs(10))?;
     parse_dpi_suite(&text)
 }
 
 // ---------- проверки ----------
 
-/// curl.exe: (код, stdout, stderr). В тестах подменяется.
-type Curl<'a> = &'a dyn Fn(&[&str], Duration) -> (i32, String, String);
+/// Ответ curl.exe: (код, stdout, stderr).
+type CurlOut = (i32, String, String);
+/// Запуск curl.exe. В тестах подменяется.
+type Curl<'a> = &'a dyn Fn(&[&str], Duration) -> CurlOut;
 
-fn real_curl(args: &[&str], timeout: Duration) -> (i32, String, String) {
-    winutil::curl(args, timeout)
+fn real_curl(args: &[&str], timeout: Duration) -> CurlOut {
+    curl_or_own_tls13(&winutil::curl, &own_tls13, args, timeout)
+}
+
+/// curl из Windows 10 не умеет TLS 1.3 и отказывается, ничего не спросив у сайта. Тогда такой же запрос делает
+/// сама программа (own), и балл на Windows 10 выходит тем же, что на Windows 11.
+fn curl_or_own_tls13(curl: Curl, own: &dyn Fn(&str) -> CurlOut, args: &[&str], timeout: Duration) -> CurlOut {
+    let r = curl(args, timeout);
+    match args.last() {
+        Some(url) if r.0 == 35 && lacks_tls13(&r.2) => own(url),
+        _ => r,
+    }
+}
+
+/// HEAD по TLS 1.3 вместо curl: те же сроки и ответ в том же виде — код выхода, «HTTP секунды», причина.
+fn own_tls13(url: &str) -> CurlOut {
+    let ask = || {
+        let failed = |e: std::io::Error, code: i32| {
+            let code = match e.raw_os_error() {
+                Some(11001..=11004) => 6, // ошибки DNS в Windows
+                _ if net::is_timeout(&e) => 28,
+                _ => code,
+            };
+            (code, e.to_string())
+        };
+        let (host, port) = url_hostname(url).zip(url_port(url)).ok_or((3, "адрес не разобран".to_string()))?;
+        let t0 = Instant::now();
+        let sock = net::connect_until(&host, port, t0 + Duration::from_secs(CONNECT_TIMEOUT)).map_err(|e| failed(e, 7))?;
+        let mut tls = net::tls13_wrap(sock, &host).map_err(|e| failed(e, 35))?;
+        let shaken = t0.elapsed().as_secs_f64();
+        tls.sock.until = t0 + Duration::from_secs(URL_TIMEOUT);
+        let host = if port == 443 { host } else { format!("{host}:{port}") };
+        // заголовки дословно как у curl: на другие защита от ботов (Ozon, Wildberries) может промолчать
+        let head = format!("HEAD {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: curl/8.0.1\r\nAccept: */*\r\n\r\n", url_path(url));
+        let line = net::first_line(&mut tls, &head).map_err(|e| failed(e, 56))?;
+        let http = line.split(' ').nth(1).filter(|c| all_digits(c, 3, 3)).ok_or((52, "пустой ответ".to_string()))?;
+        Ok(format!("{http} {shaken:.6}"))
+    };
+    match ask() {
+        Ok(out) => (0, out, String::new()),
+        Err((code, why)) => (code, String::new(), why),
+    }
 }
 
 fn contains_ci(hay: &str, needles: &[&str]) -> bool {
@@ -359,9 +408,16 @@ fn is_cert_error(err: &str) -> bool {
     contains_ci(err, &["certificate", "self-signed", "self signed", "selfsigned", "unable to get local issuer"])
 }
 
-/// Клиент не умеет: not supported|unsupported|Unknown option|Unrecognized option.
+/// Сервер сообщил, что такой версии TLS не умеет, или curl не знает ключа: not supported|unsupported|Unknown
+/// option|Unrecognized option.
 fn is_unsupported(err: &str) -> bool {
     contains_ci(err, &["not supported", "unsupported", "unknown option", "unrecognized option"])
+}
+
+/// Сама curl не умеет TLS 1.3: до Windows 11 его нет в schannel. Слова в разных её версиях разные:
+/// is not yet supported, not supported on Windows prior to 11, not supported on Windows 10 or older.
+fn lacks_tls13(err: &str) -> bool {
+    contains_ci(err, &["tls 1.3 is not yet supported", "tls 1.3 not supported on windows"])
 }
 
 /// Замер рукопожатия браузерным ClientHello: host → мс до ответа сервера или причина неудачи.
@@ -400,6 +456,13 @@ fn url_port(url: &str) -> Option<u16> {
         Some(p) => p.parse().ok(),
         None => Some(if scheme.eq_ignore_ascii_case("http") { 80 } else { 443 }),
     }
+}
+
+/// Путь с запросом — то, что стоит в первой строке HTTP: https://x?a=1#b → /?a=1.
+fn url_path(url: &str) -> String {
+    let rest = url.split_once("://").map_or("", |(_, r)| r).split('#').next().unwrap_or("");
+    let path = &rest[rest.find(['/', '?']).unwrap_or(rest.len())..];
+    if path.starts_with('/') { path.into() } else { format!("/{path}") }
 }
 
 fn ext(out: &mut Vec<u8>, kind: u16, body: &[u8]) {
@@ -471,7 +534,7 @@ fn hello_probe(host: &str) -> Result<u64, String> {
     let addr = (host, 443).to_socket_addrs().ok().and_then(|mut a| a.next()).ok_or("DNS: адрес не найден")?;
     let t0 = Instant::now();
     let limit = Duration::from_millis(HELLO_TIMEOUT_MS);
-    let mut s = TcpStream::connect_timeout(&addr, limit).map_err(|e| format!("TCP {}", super::net::err_name(&e)))?;
+    let mut s = TcpStream::connect_timeout(&addr, limit).map_err(|e| format!("TCP {}", net::err_name(&e)))?;
     let _ = s.set_nodelay(true);
     let _ = s.set_write_timeout(Some(limit));
     let mut rnd = [0u8; 96];
@@ -481,7 +544,7 @@ fn hello_probe(host: &str) -> Result<u64, String> {
             chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
         }
     }
-    s.write_all(&browser_hello(host, &rnd)).map_err(|e| format!("отправка: {}", super::net::err_name(&e)))?;
+    s.write_all(&browser_hello(host, &rnd)).map_err(|e| format!("отправка: {}", net::err_name(&e)))?;
     let left = limit.saturating_sub(t0.elapsed()).max(Duration::from_millis(1));
     let _ = s.set_read_timeout(Some(left));
     let mut head = [0u8; 5];
@@ -489,27 +552,25 @@ fn hello_probe(host: &str) -> Result<u64, String> {
         Ok(()) if head[0] == 0x16 => Ok(ms_since(t0)),
         Ok(()) if head[0] == 0x15 => Err("сервер отказал (TLS alert)".into()),
         Ok(()) => Err("непонятный ответ".into()),
-        Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
-            Err(format!("нет ответа за {:.0} с", HELLO_TIMEOUT_MS as f64 / 1000.0))
-        }
-        Err(e) => Err(format!("обрыв: {}", super::net::err_name(&e))),
+        Err(e) if net::is_timeout(&e) => Err(format!("нет ответа за {:.0} с", HELLO_TIMEOUT_MS as f64 / 1000.0)),
+        Err(e) => Err(format!("обрыв: {}", net::err_name(&e))),
     }
 }
 
 fn check_url_with(t: &Target, payload: Option<&Path>, curl: Curl, hello: Hello) -> CheckRes {
     let url = t.url.as_deref().unwrap_or("");
     let mut parts: Vec<String> = Vec::new();
-    let mut oks = 0.0;
+    let mut score = 0.0;
     let mut lat: Option<u64> = None;
     let t0 = Instant::now();
-    let timeout = URL_TIMEOUT.to_string();
+    let (timeout, connect) = (URL_TIMEOUT.to_string(), CONNECT_TIMEOUT.to_string());
     for (label, extra) in [("TLS1.2", ["--tlsv1.2", "--tls-max", "1.2"]), ("TLS1.3", ["--tlsv1.3", "--tls-max", "1.3"])] {
-        let mut args = vec!["-I", "-s", "-S", "-m", &timeout, "--connect-timeout", "2", "-o", "NUL", "-w", "%{http_code} %{time_appconnect}"];
+        let mut args = vec!["-I", "-s", "-S", "-m", &timeout, "--connect-timeout", &connect, "-o", "NUL", "-w", "%{http_code} %{time_appconnect}"];
         args.extend_from_slice(&extra);
         args.push(url);
         let (code, out, err) = curl(&args, Duration::from_secs(URL_TIMEOUT + 3));
         if code == 0 {
-            oks += 1.0;
+            score += 0.5;
             let mut w = out.split_whitespace();
             let http = w.next().unwrap_or("");
             // лучшее из TLS1.2 и TLS1.3: столько ждёт браузер, прежде чем пойдут данные
@@ -521,13 +582,12 @@ fn check_url_with(t: &Target, payload: Option<&Path>, curl: Curl, hello: Hello) 
         } else if is_cert_error(&err) {
             parts.push(format!("{label} подмена сертификата"));
         } else if code == 35 && is_unsupported(&err) {
-            oks += 0.5; // клиент не умеет — не вина стратегии
-            parts.push(format!("{label} не поддерживается"));
+            score += UNSUPPORTED_SCORE;
+            parts.push(format!("{label} {UNSUPPORTED}"));
         } else {
             parts.push(format!("{label} ошибка {code}"));
         }
     }
-    let mut score = oks / 2.0;
     // curl открыл — проверим, как то же рукопожатие идёт у браузера: его ClientHello вдвое длиннее,
     // и стратегия может тянуть его секундами. Задержка цели — худшее из двух
     let host = url_hostname(url).filter(|_| url_port(url) == Some(443));
@@ -704,7 +764,7 @@ pub fn slow_ms(v: impl IntoIterator<Item = u64>) -> u64 {
 }
 
 /// Задержка соединения со стратегией в «Подборе» — slow_ms по сайтам, которые открылись. Lat бывает и у
-/// закрытого: на Windows 10 curl получает балл за то, что не умеет TLS 1.3, и рукопожатие меряется.
+/// закрытого: у замёрзшего и у того, кому балл достался за одну неподдержанную версию TLS.
 pub fn lat_of(results: &BTreeMap<String, CheckRes>) -> u64 {
     slow_ms(results.values().filter(|r| r.points() > 0.0).filter_map(|r| r.lat))
 }
@@ -1247,27 +1307,141 @@ mod tests {
         assert_eq!(res.best.as_deref(), Some("а"));
     }
 
-    #[test]
-    fn closed_site_on_windows_10_is_closed_and_has_no_latency() {
-        // curl там не умеет TLS 1.3: открытый сайт получает 0,75, закрытый — 0,25, и браузерное рукопожатие ему всё равно шлют
-        let win10 = |curl: &str, hello: &dyn Fn(&str) -> Result<u64, String>| {
-            let first = if curl.is_empty() { (28, "", "timeout") } else { (0, curl, "") };
-            let c = FakeCurl::new(&[first, (35, "", "schannel: TLS 1.3 not supported on Windows 10 or older")]);
-            check_url_with(&url_target(), None, &|a, d| c.call(a, d), hello)
-        };
-        let shut = || win10("", &|_| Err("нет ответа за 3 с".into()));
-        let open = |ms: u64| win10("200 0.050", &|_| Ok(ms));
-        assert_eq!((shut().score, shut().points(), shut().stuck()), (0.25, 0.0, false));
-        assert_eq!((open(200).score, open(200).points()), (0.75, 0.75));
-        // curl не открыл, а браузеру сервер ответил — наполовину закрытый, но не зависший
-        assert_eq!((win10("", &|_| Ok(200)).points(), win10("", &|_| Ok(200)).stuck()), (0.25, false));
+    /// Отказы curl, которая сама не умеет TLS 1.3: до 7.84, с 7.85 и самая новая.
+    const CURL_LACKS_TLS13: [&str; 3] = [
+        "Schannel: TLS 1.3 is not yet supported",
+        "curl: (35) schannel: TLS 1.3 not supported on Windows prior to 11",
+        "curl: (35) schannel: TLS 1.3 not supported on Windows 10 or older",
+    ];
+    /// А так она на Windows 11 говорит о сервере, который не поддержал версию TLS.
+    const SERVER_LACKS_TLS13: &str =
+        "curl: (35) schannel: next InitializeSecurityContext failed: SEC_E_UNSUPPORTED_FUNCTION (0x80090302) - The function requested is not supported";
 
-        let opens = |n: usize, ms: u64| (0..6).map(|i| if i < n { open(ms) } else { shut() }).collect::<Vec<_>>();
-        let res = graded(opens(0, 0), vec![("быстрая", opens(4, 250)), ("тянет", opens(5, 2600))]);
-        let fast = row(&res, "быстрая");
-        assert_eq!((fast.score, fast.of, fast.fixed, lat_of(&fast.results)), (4.0, Some(5), Some(4), 250));
-        assert_eq!((order(&res), res.best.as_deref()), (vec!["быстрая", "тянет"], Some("быстрая")));
-        assert_eq!(res.meta["t5"].status, "dead"); // закрыт со всеми — не «открыт и без запрета»
+    #[test]
+    fn site_scores_the_same_when_curl_lacks_tls13() {
+        // refusal — отказ curl, которая не умеет TLS 1.3 (None — умеет); tls12, tls13 — открылся ли сайт по этой
+        // версии; hello — что вышло у браузера
+        let check = |refusal: Option<&str>, tls12: bool, tls13: bool, hello: Result<u64, &str>| {
+            let out = |ok: bool| if ok { (0, "200 0.050".to_string(), String::new()) } else { (28, String::new(), "timeout".to_string()) };
+            let curl = |a: &[&str], _: Duration| match refusal {
+                Some(says) if a.contains(&"--tlsv1.3") => (35, String::new(), says.to_string()),
+                _ => out(if a.contains(&"--tlsv1.3") { tls13 } else { tls12 }),
+            };
+            let own = |url: &str| {
+                assert_eq!(url, "https://x");
+                out(tls13)
+            };
+            let r = check_url_with(&url_target(), None, &|a, d| curl_or_own_tls13(&curl, &own, a, d), &|_| hello.map_err(String::from));
+            (r.score, r.lat, r.detail)
+        };
+        let late = Err("нет ответа за 3 с");
+        for (tls12, tls13, hello) in [(true, true, Ok(180)), (true, true, late), (false, true, Ok(180)), (true, false, late), (false, false, late)] {
+            let win11 = check(None, tls12, tls13, hello);
+            for refusal in CURL_LACKS_TLS13 {
+                assert_eq!(check(Some(refusal), tls12, tls13, hello), win11, "{refusal}");
+            }
+        }
+        // закрытый сайт — ноль и без задержки, открытый — целый балл
+        assert_eq!(check(Some(CURL_LACKS_TLS13[1]), false, false, late), (0.0, None, "TLS1.2 ошибка 28; TLS1.3 ошибка 28".into()));
+        assert_eq!(check(Some(CURL_LACKS_TLS13[1]), true, true, Ok(180)), (1.0, Some(180), "TLS1.2 200; TLS1.3 200".into()));
+    }
+
+    #[test]
+    fn other_curl_answers_are_kept() {
+        for r in [(0, "200 0.050", ""), (28, "", "timeout"), (35, "", SERVER_LACKS_TLS13), (60, "", "SSL certificate problem: self-signed")] {
+            let r = (r.0, r.1.to_string(), r.2.to_string());
+            let got = curl_or_own_tls13(&|_, _| r.clone(), &|_| panic!("свой запрос не нужен: {r:?}"), &["https://x"], Duration::ZERO);
+            assert_eq!(got, r);
+        }
+    }
+
+    /// TLS-сервер на одно соединение: на верный запрос отвечает reply. → адрес страницы.
+    fn tls_server(ip: &str, version: &'static rustls::SupportedProtocolVersion, reply: &'static str) -> String {
+        use std::io::{Read, Write};
+        // самоподписанный сертификат на 127.0.0.1 и его ключ, нужны только здесь
+        const CERT: &str = "3082015030820102a00302010202146d7e4f757c209adf6dc2ee75c35976840895748f300506032b657030143112301006035504030c093132372e30\
+             2e302e313020170d3236313232333233303532345a180f32313236313132393233303532345a30143112301006035504030c093132372e302e302e31\
+             302a300506032b6570032100290caa2b3f1b6595998813e7dde648c2c4b3a81ef571606ba06f93b5b18508faa3643062301d0603551d0e04160414fe\
+             a20110e98fbf684043fc13f811666b03f11c8b301f0603551d23041830168014fea20110e98fbf684043fc13f811666b03f11c8b300f0603551d1301\
+             01ff040530030101ff300f0603551d110408300687047f000001300506032b6570034100eb0379e73ba546058af9a912ce723c204ed2c88a3718799a\
+             45662eb91bac6ce34888ee892b38d02b950f6c645a6956970ee9bb7e07743aa5517d69b5a620b00e";
+        const KEY: &str = "302e020100300506032b657004220420e92da622089f62dd92d5294c4696add221afacdc250ca1642ba7094544aa2c7e";
+        let der = |hex: &str| (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect::<Vec<u8>>();
+        let cfg = rustls::ServerConfig::builder_with_provider(crate::core::net::provider())
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![der(CERT).into()], rustls::pki_types::PrivatePkcs8KeyDer::from(der(KEY)).into())
+            .unwrap();
+        let l = std::net::TcpListener::bind((ip, 0)).unwrap();
+        let at = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (sock, _) = l.accept().unwrap();
+            let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(cfg.into()).unwrap(), sock);
+            let mut buf = [0; 512];
+            let n = tls.read(&mut buf).unwrap_or(0);
+            if String::from_utf8_lossy(&buf[..n]).starts_with(&format!("HEAD /a?b=1 HTTP/1.1\r\nHost: {at}\r\n")) {
+                let _ = tls.write_all(reply.as_bytes());
+            }
+        });
+        format!("https://{at}/a?b=1#c")
+    }
+
+    /// Старый сервер: о TLS 1.3 не слышал и отвечает по TLS 1.2.
+    fn old_tls_server() -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut sock, _) = l.accept().unwrap();
+            let _ = sock.read(&mut [0; 2048]);
+            let _ = sock.write_all(&[&[0x16, 3, 3, 0, 42, 2, 0, 0, 38, 3, 3][..], &[7; 32], &[0, 0xc0, 0x2f, 0]].concat()); // ServerHello
+        });
+        format!("https://{at}")
+    }
+
+    #[test]
+    fn own_tls13_answers_in_the_words_of_curl() {
+        use rustls::version::{TLS12, TLS13};
+        let (code, out, err) = own_tls13(&tls_server("127.0.0.1", &TLS13, "HTTP/1.1 204 No Content\r\n\r\n"));
+        assert_eq!((code, err.as_str()), (0, ""));
+        let (http, shaken) = out.split_once(' ').unwrap();
+        assert!(http == "204" && shaken.parse::<f64>().unwrap() > 0.0, "{out}");
+        assert_eq!(own_tls13(&tls_server("127.0.0.1", &TLS13, "")).0, 52); // закрыл, не ответив
+        // сервер не умеет TLS 1.3 — разбирается так же, как SERVER_LACKS_TLS13
+        let (code, _, err) = own_tls13(&tls_server("127.0.0.1", &TLS12, ""));
+        assert!(code == 35 && is_unsupported(&err), "{code} {err}");
+        // а ответ по TLS 1.2 для curl — просто ошибка
+        let (code, _, err) = own_tls13(&old_tls_server());
+        assert!(code == 35 && !is_unsupported(&err), "{code} {err}");
+        // сертификат на чужой адрес — заглушка
+        let (_, _, err) = own_tls13(&tls_server("127.0.0.2", &TLS13, ""));
+        assert!(is_cert_error(&err), "{err}");
+        // такого имени не бывает — Windows отвечает сразу, не спрашивая DNS
+        assert_eq!(own_tls13("https://a..b").0, 6);
+        // подключиться можно, на рукопожатие ответа нет
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let t0 = Instant::now();
+        assert_eq!(own_tls13(&format!("https://{}", silent.local_addr().unwrap())).0, 28);
+        assert!(t0.elapsed() < Duration::from_secs(CONNECT_TIMEOUT + 1));
+    }
+
+    #[test]
+    fn unsupported_tls_alone_does_not_open_a_site() {
+        let cell = |score: f64, detail: &str, lat: Option<u64>| CheckRes { score, detail: detail.into(), ms: 7000, lat };
+        // так по 0.6.4 записан закрытый сайт на Windows 10, до 0.6.2 — ещё и без lat
+        let win10 = "TLS1.2 ошибка 28; TLS1.3 не поддерживается";
+        // а так — сайт, которому стратегия испортила рукопожатие: сервер отвечает отказом на любое
+        let refused = "TLS1.2 не поддерживается; TLS1.3 не поддерживается; браузерное рукопожатие: сервер отказал (TLS alert)";
+        for closed in [cell(0.25, win10, Some(HELLO_TIMEOUT_MS)), cell(0.25, win10, None), cell(0.25, win10, Some(200)), cell(0.5, refused, Some(HELLO_TIMEOUT_MS))] {
+            assert_eq!((closed.points(), closed.stuck()), (0.0, false), "{closed:?}");
+            let res = graded(vec![closed.clone(), closed.clone(), closed.clone()], vec![("а", vec![open(250), closed.clone(), closed.clone()])]);
+            assert_eq!((lat_of(&res.rows[0].results), res.rows[0].of, res.rows[0].score), (250, Some(1), 1.0), "{closed:?}");
+        }
+        // открылся по одной версии — считается
+        for (score, detail) in [(0.75, "TLS1.2 200; TLS1.3 не поддерживается"), (0.5, "TLS1.2 ошибка 28; TLS1.3 200")] {
+            assert_eq!(cell(score, detail, Some(200)).points(), score, "{detail}");
+        }
     }
 
     #[test]
@@ -1367,6 +1541,30 @@ mod tests {
         assert_eq!(url_port("https://x.org:8443/a"), Some(8443));
         assert_eq!(url_port("https://[::1]/"), Some(443));
         assert_eq!(url_hostname("https://X.org:8443/a").as_deref(), Some("x.org"));
+        for (url, path) in [("https://x", "/"), ("https://x/a/b?c=/d#e", "/a/b?c=/d"), ("https://x?a=/b", "/?a=/b"), ("https://x#e/f", "/")] {
+            assert_eq!(url_path(url), path, "{url}");
+        }
+    }
+
+    /// Настоящая сеть, Windows 11: свой запрос по TLS 1.3 отвечает то же, что curl. cargo test -- --ignored live_own_tls13
+    #[test]
+    #[ignore]
+    fn live_own_tls13_is_like_curl() {
+        let args = ["-I", "-s", "-S", "-m", "4", "-o", "NUL", "-w", "%{http_code}", "--tlsv1.3"];
+        for url in ["https://ya.ru", "https://www.youtube.com", "https://discord.com/app", "https://s.activision.com"] {
+            // соединение может и потеряться — до трёх попыток
+            let ask = |f: &dyn Fn() -> CurlOut| {
+                let mut r = f();
+                for _ in 0..2 {
+                    r = if r.0 == 0 { r } else { f() };
+                }
+                let (code, out, err) = r;
+                let http = if code == 0 { out[..3].to_string() } else { String::new() };
+                (code, http, is_unsupported(&err))
+            };
+            let curl = ask(&|| winutil::curl(&[&args[..], &[url]].concat(), Duration::from_secs(7)));
+            assert_eq!(ask(&|| own_tls13(url)), curl, "{url}");
+        }
     }
 
     /// Настоящая сеть: сервера принимают браузерный ClientHello. cargo test -- --ignored live_browser_hello --nocapture
@@ -1420,10 +1618,14 @@ mod tests {
         let r = check_url_with(&url_target(), None, &|a, d| c.call(a, d), &fast_hello);
         assert_eq!(r.score, 0.0);
         assert!(r.detail.contains("подмена"));
-        let c = FakeCurl::new(&[(0, "200", ""), (35, "", "curl: (35) TLS 1.3 NOT SUPPORTED")]);
+        // Windows 11: TLS 1.3 curl умеет, но сервер ответил другой версией
+        let c = FakeCurl::new(&[(0, "200", ""), (35, "", SERVER_LACKS_TLS13)]);
         let r = check_url_with(&url_target(), None, &|a, d| c.call(a, d), &fast_hello);
         assert_eq!(r.score, 0.75);
         assert_eq!(r.detail, "TLS1.2 200; TLS1.3 не поддерживается");
+        let c = FakeCurl::new(&[(28, "", "timeout"), (35, "", SERVER_LACKS_TLS13)]);
+        let r = check_url_with(&url_target(), None, &|a, d| c.call(a, d), &|_| Err("нет ответа за 3 с".into()));
+        assert_eq!((r.score, r.lat), (0.25, Some(HELLO_TIMEOUT_MS)));
     }
 
     #[test]

@@ -641,6 +641,9 @@ pub struct State {
     /// как мерили задержку (LAT_VERSION); 0 — старый файл
     #[serde(default)]
     pub lat_v: u32,
+    /// как считали балл (SCORE_VERSION); 0 — старый файл
+    #[serde(default)]
+    pub score_v: u32,
     #[serde(default, deserialize_with = "lenient")]
     pub targets: Option<Vec<Target>>,
 }
@@ -661,6 +664,10 @@ struct StateHead {
 /// Версия замера ms в пуле: 1 — задержка curl, медиана по сайтам; 2 — худшее из curl и
 /// браузерного ClientHello, второй по медленности сайт. Замеры другой версии не сравнить — перемеряем.
 pub const LAT_VERSION: u32 = 2;
+
+/// Версия балла в пуле: 1 — TLS 1.3 проверен и на Windows 10. Прежние выпуски его там не проверяли, и такой
+/// поиск начинается заново с лучших вариантов (never_checked_tls13).
+pub const SCORE_VERSION: u32 = 1;
 
 /// (балл каждой цели, задержка соединения в мс — scan::slow_ms)
 pub type EvalResult = Option<(BTreeMap<String, f64>, u64)>;
@@ -763,15 +770,6 @@ impl Engine<'_, '_> {
         }
     }
 
-    fn remove(&mut self, k: &str) {
-        if let Some(i) = self.index.remove(k) {
-            self.pool.remove(i);
-            for (j, (kk, _)) in self.pool.iter().enumerate().skip(i) {
-                self.index.insert(kk.clone(), j);
-            }
-        }
-    }
-
     fn aligned(&self, res: &BTreeMap<String, f64>) -> Vec<f64> {
         self.ids.iter().map(|t| res.get(t).copied().unwrap_or(0.0)).collect()
     }
@@ -797,8 +795,7 @@ impl Engine<'_, '_> {
                     (self.p.sleep)(NET_WAIT);
                 }
                 if self.out_of_time() {
-                    self.remove(k); // не проверен — продолжение подберёт его заново
-                    return;
+                    return; // остаётся с прежними оценками, а без них продолжение начнёт с него
                 }
                 self.job.say("Интернет вернулся, продолжаю");
                 continue;
@@ -936,20 +933,23 @@ impl Engine<'_, '_> {
                 }
             }
             self.job.say(format!(
-                "Первое поколение: {} из готовых стратегий, {} случайных",
+                "Первое поколение: готовых вариантов {}, случайных {}",
                 seeds.len(),
                 self.pool.len() as i64 - seeds.len() as i64
             ));
-            let keys: Vec<String> = self.pool.iter().map(|(k, _)| k.clone()).collect();
-            for (i, k) in keys.iter().enumerate() {
-                if self.out_of_time() {
-                    break;
-                }
-                self.run_one(k);
-                if i % 4 == 3 {
-                    self.persist("first")?;
-                }
+        }
+        // ещё не проверенные: первое поколение, в том числе недоделанное в прошлый раз
+        let new: Vec<String> = self.pool.iter().filter(|(_, c)| c.evals.is_empty() && !c.invalid).map(|(k, _)| k.clone()).collect();
+        for (i, k) in new.iter().enumerate() {
+            if self.out_of_time() {
+                break;
             }
+            self.run_one(k);
+            if i % 4 == 3 {
+                self.persist("first")?;
+            }
+        }
+        if !new.is_empty() {
             self.persist("first")?;
         }
 
@@ -1060,10 +1060,11 @@ struct RowView<'c>(&'c [f64], &'c [String]);
 impl Serialize for StateView<'_, '_, '_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let e = self.e;
-        let mut st = s.serialize_struct("State", 9)?;
+        let mut st = s.serialize_struct("State", 10)?;
         st.serialize_field("pool", &PoolView(e))?;
         st.serialize_field("lat", &true)?;
         st.serialize_field("lat_v", &LAT_VERSION)?;
+        st.serialize_field("score_v", &SCORE_VERSION)?;
         st.serialize_field("generation", &e.gen)?;
         st.serialize_field("history", &e.history)?;
         st.serialize_field("elapsed", &self.elapsed)?;
@@ -1188,6 +1189,31 @@ fn load_state_from(path: &Path) -> Option<State> {
     serde_json::from_str(&settings::read_text(path).ok()?).ok()
 }
 
+/// Поиск прежнего выпуска на Windows 10: по TLS 1.3 он не проверил ничего, а закрытому сайту за это давал часть
+/// балла, и с нынешними его оценки не сравнить. Узнаём по контрольным сайтам: на Windows 11 они хоть раз да набрали
+/// целый балл, на Windows 10 не могли.
+fn never_checked_tls13(st: &State) -> bool {
+    let evals = st.pool.0.iter().flat_map(|(_, c)| &c.evals).flatten();
+    let all = st.baseline.0.iter().map(|(k, v)| (k, v)).chain(evals);
+    let top = all.filter(|(k, _)| CONTROLS.iter().any(|(id, _)| k.as_str() == *id)).map(|(_, v)| *v).fold(0.0, f64::max);
+    st.score_v < SCORE_VERSION && top > 0.0 && top < 1.0
+}
+
+/// Лучшие варианты поиска — первое поколение для нового.
+fn leaders(st: &State) -> Vec<(String, Genome)> {
+    let best = st.summary.iter().flat_map(|s| &s.best);
+    best.filter_map(|t| Some((t.origin.clone(), t.steps.iter().map(|s| parse_step(s)).collect::<Option<Genome>>()?))).collect()
+}
+
+/// Без запрета (base) открывается больше половины того, что чинил поиск: включён VPN, и такой замер затёр бы
+/// хороший поиск пустым.
+fn open_without_zapret(st: &State, base: &BTreeMap<String, CheckRes>) -> bool {
+    let evals = || st.pool.0.iter().flat_map(|(_, c)| &c.evals);
+    let fixed = st.baseline.0.iter().filter(|(k, v)| evals().any(|e| e.get(k).is_some_and(|x| x > v)));
+    let (open, shut): (Vec<_>, Vec<_>) = fixed.partition(|(k, _)| base.get(k).is_some_and(|r| r.points() > 0.0));
+    open.len() > shut.len()
+}
+
 fn load_head_from(path: &Path) -> Option<StateHead> {
     serde_json::from_str(&settings::read_text(path).ok()?).ok()
 }
@@ -1286,6 +1312,8 @@ pub fn run_evolve(job: &Job, zdir: &Path, targets: Vec<Target>, hours: f64, resu
     let names: BTreeMap<String, String> = targets.iter().map(|t| (t.id.clone(), t.name.clone())).collect();
     let deadline = super::now() + hours * 3600.0;
     let control_targets: Vec<Target> = targets.iter().filter(|t| t.group == "Контроль").cloned().collect();
+    // оценки из такого поиска не годятся: начинаем заново с его лучших вариантов
+    let old = state.take_if(|st| never_checked_tls13(st));
 
     let payload = scan::make_payload()?;
     let _awake = winutil::keep_awake();
@@ -1306,6 +1334,9 @@ pub fn run_evolve(job: &Job, zdir: &Path, targets: Vec<Target>, hours: f64, resu
                 if !control_targets.iter().any(|t| get(&t.id) > 0.0) {
                     bail!("без запрета не открываются даже ya.ru и vk.com — похоже, нет интернета");
                 }
+                if old.as_ref().is_some_and(|st| open_without_zapret(st, &base)) {
+                    bail!("без запрета открывается почти всё, что чинил прошлый поиск: похоже, включён VPN. Выключите его и продолжите поиск");
+                }
                 baseline
             }
         };
@@ -1315,8 +1346,13 @@ pub fn run_evolve(job: &Job, zdir: &Path, targets: Vec<Target>, hours: f64, resu
             bail!("без запрета все цели открываются — чинить нечего. Добавьте заблокированный сайт");
         }
         job.say(format!("Не открывается без запрета: {}", blocked.join(", ")));
-        let mut seeds: Vec<(String, Genome)> = Vec::new();
-        if state.is_none() {
+        let mut seeds = old.as_ref().map(leaders).unwrap_or_default();
+        if !seeds.is_empty() {
+            job.say(format!(
+                "Прошлый поиск не проверял TLS 1.3: на Windows 10 прежние выпуски этого не умели. Начинаю заново с его лучших вариантов: {}",
+                seeds.len()
+            ));
+        } else if state.is_none() {
             // чужие — первыми
             for s in load_imports() {
                 let g: Option<Genome> = s.steps.iter().map(|x| parse_step(x)).collect();
@@ -1900,6 +1936,7 @@ mod tests {
         let st: State = serde_json::from_str(&saved.borrow()).unwrap();
         let (n, gen) = (st.pool.0.len(), st.generation);
         assert!(st.summary.is_some());
+        assert_eq!((st.lat_v, st.score_v), (LAT_VERSION, SCORE_VERSION));
         assert_eq!(st.baseline.0, baseline());
         let j2 = job();
         let mut p = params(toy_dpi, 4, Some(100));
@@ -2211,6 +2248,74 @@ mod tests {
         assert!(logged(&j, "Продолжаю: поколение 3, проверено 1 вариантов"));
         assert_eq!(res.history.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_saved_on_windows_10_starts_over_from_its_leaders() {
+        // баллы ya.ru, vk.com, закрытого сайта и цели «16–20 КБ»: без запрета и с вариантом, который всё открыл
+        let saved = |base: [f64; 4], cand: [f64; 4], score_v: u32| -> State {
+            let row = |r: [f64; 4]| ["ctl-ya", "ctl-vk", "x", "dpi"].into_iter().zip(r).collect::<BTreeMap<_, _>>();
+            let step = "multisplit:pos=1";
+            let mut summary = serde_json::to_value(Summary::default()).unwrap();
+            summary["best"] = serde_json::json!([{"key": step, "steps": [step], "origin": "мутация", "fitness": 1.0, "fixed": 1, "broke": 0, "evals": 1}]);
+            let pool = serde_json::json!({step: {"steps": [step], "evals": [row(cand)], "ms": [900]}});
+            let st = serde_json::json!({"baseline": row(base), "pool": pool, "summary": summary, "score_v": score_v});
+            serde_json::from_value(st).unwrap()
+        };
+        // curl с 7.85: открытый сайт — 0,75, закрытый — 0,25; старше — 0,5 и 0
+        for (base, cand) in [([0.75, 0.75, 0.25, 0.0], [0.75, 0.75, 0.75, 1.0]), ([0.5, 0.5, 0.0, 0.0], [0.5, 0.5, 0.5, 1.0])] {
+            let st = saved(base, cand, 0);
+            assert!(never_checked_tls13(&st));
+            assert_eq!(leaders(&st), [("мутация".to_string(), vec![ps("multisplit:pos=1")])]);
+            // замер без запрета: сайт и «16–20 КБ» закрыты; открылось одно из двух; открылось всё — включён VPN
+            let now = |x: f64, dpi: f64| {
+                let res = |score| CheckRes { score, detail: String::new(), ms: 0, lat: None };
+                [("ctl-ya", res(1.0)), ("ctl-vk", res(1.0)), ("x", res(x)), ("dpi", res(dpi))].map(|(k, r)| (k.to_string(), r)).into()
+            };
+            assert_eq!([now(0.0, 0.0), now(1.0, 0.0), now(0.5, 1.0)].map(|base| open_without_zapret(&st, &base)), [false, false, true]);
+        }
+        for (base, cand, score_v) in [
+            ([0.5, 0.75, 0.25, 0.0], [1.0, 0.75, 0.5, 1.0], 0), // Windows 11: контрольный сайт хоть раз открылся по обеим версиям TLS
+            ([0.0, 0.0, 0.25, 0.0], [0.0, 0.0, 0.75, 1.0], 0), // контрольные не открылись ни разу — судить не по чему
+            ([0.5, 0.5, 0.0, 0.0], [0.5, 0.5, 0.5, 1.0], SCORE_VERSION), // запись нынешнего выпуска
+        ] {
+            assert!(!never_checked_tls13(&saved(base, cand, score_v)), "{base:?}");
+        }
+    }
+
+    /// Продолжить поиск из этих вариантов (шаг и его оценки) и прочитать, что он сохранил: оценки каждого варианта.
+    fn resumed(mut p: Params, pool: &[(&str, Vec<BTreeMap<String, f64>>)]) -> Vec<Vec<BTreeMap<String, f64>>> {
+        let entry = |(step, evals): &(&str, Vec<_>)| {
+            let ms = vec![1; evals.len()];
+            (step.to_string(), PoolEntry { steps: strs(&[step]), evals: evals.clone(), ms, invalid: false, origin: String::new(), born: 0 })
+        };
+        p.state = Some(State { pool: Ordered(pool.iter().map(entry).collect()), ..Default::default() });
+        let saved = Rc::new(RefCell::new(String::new()));
+        let to = saved.clone();
+        p.save = Some(Box::new(move |t: &str| {
+            *to.borrow_mut() = t.to_string();
+            Ok(())
+        }));
+        evolve(&job(), p).unwrap();
+        let st: State = serde_json::from_str(&saved.borrow()).unwrap();
+        st.pool.0.into_iter().map(|(_, c)| c.evals).collect()
+    }
+
+    #[test]
+    fn interrupted_first_generation_is_finished_on_resume() {
+        let pool = [("multisplit:pos=1", vec![]), ("multisplit:pos=2", vec![res_of(0.0, 1.0)]), ("multidisorder:pos=1", vec![])];
+        let evals = resumed(params(toy_dpi, 1, Some(2)), &pool);
+        assert_eq!(evals.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1, 1]);
+    }
+
+    #[test]
+    fn variant_is_not_lost_when_the_network_drops_until_the_end() {
+        for evals in [vec![], vec![res_of(1.0, 1.0)]] {
+            let mut p = params(|_: &[Step]| Some((res_of(0.0, 0.0), 100)), 1, None);
+            p.net_ok = Some(Box::new(|| false));
+            p.deadline = 1050.0; // часы params идут с 1000
+            assert_eq!(resumed(p, &[("multisplit:pos=1", evals.clone())]), [evals]);
+        }
     }
 
     #[test]

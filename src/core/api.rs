@@ -75,6 +75,7 @@ fn running() -> bool {
 
 pub fn zapret_install(strategy: &str, start: bool) -> Res<zapret::Status> {
     change()?;
+    split::ensure_user_lists(&zdir());
     zapret::install_service(&zdir(), strategy, start, None)?;
     Ok(zapret::status(&zdir()))
 }
@@ -91,6 +92,7 @@ pub enum ZAction {
 /// winws2 всё равно не стартует. Не вышло исправить имена фейков — запускаем, но говорим об этом: иначе игры
 /// молча остаются без обхода.
 fn start_repaired() -> Res<()> {
+    split::ensure_user_lists(&zdir());
     zapret::refresh_command(&zdir())?;
     let fix = zapret::repair_blob_names(&zdir());
     zapret::start_service()?;

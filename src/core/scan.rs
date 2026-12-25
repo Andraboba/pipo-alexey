@@ -1084,6 +1084,7 @@ pub fn run_scan(job: &Job, zdir: &Path, strategies: &[String], targets: Vec<Targ
 
     let payload = make_payload()?;
     let log = job.logger();
+    split::ensure_user_lists(zdir);
     let out = suspend::suspended(zdir, &log, Some("any"), false, |was| {
         job.say(format!(
             "Служба: {}, IPSet: {} → временно «Все», чтобы стратегия трогала все цели",

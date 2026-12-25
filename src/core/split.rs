@@ -33,6 +33,7 @@ use crate::bail;
 pub const ROUTES_RULE: [&str; 2] = ["direct", "zapret"];
 pub const ROUTES_PROFILE: [&str; 3] = ["off", "direct", "zapret"];
 const HEADER: &str = "# Managed by Pipo Alexey. Edit rules in the UI, manual edits will be overwritten.\n";
+const USER_LISTS: [&str; 3] = ["list-general-user.txt", "list-exclude-user.txt", "ipset-exclude-user.txt"];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Rule {
@@ -1598,10 +1599,22 @@ fn sha(path: &Path) -> Option<String> {
     Some(Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect())
 }
 
+/// Перед запуском winws2: без любого из *-user.txt он не стартует, а в выпуске их нет (service.bat набора заводит их
+/// так же). Не вышло — не ошибка: какого файла не хватает, winws2 скажет сам.
+pub fn ensure_user_lists(zdir: &Path) {
+    let _g = locked();
+    ensure_user_lists_at(&d(), zdir)
+}
+
+fn ensure_user_lists_at(d: &Path, zdir: &Path) {
+    if USER_LISTS.iter().any(|name| !lists_dir(zdir).join(name).is_file()) {
+        let _ = apply_at(d, zdir, None, None, true);
+    }
+}
+
 /// В папке есть *-user.txt, и писала их не программа.
 fn has_own_lists(zdir: &Path) -> bool {
-    let user = ["list-general-user.txt", "list-exclude-user.txt", "ipset-exclude-user.txt"];
-    !written_by_us(zdir) && user.iter().any(|name| lists_dir(zdir).join(name).is_file())
+    !written_by_us(zdir) && USER_LISTS.iter().any(|name| lists_dir(zdir).join(name).is_file())
 }
 
 /// Первая же запись «Сплита» заменит свои списки этой папки: правила уже есть, поэтому импорта не будет.
@@ -2458,6 +2471,46 @@ mod tests {
         f.z = first;
         f.add("fourth.com", "zapret");
         assert_eq!(copies(&f), made);
+    }
+
+    #[test]
+    fn unpacked_flowseal_gets_user_lists_before_start() {
+        let f = first_run(false);
+        ensure_user_lists_at(&f.d, &f.z);
+        assert!(!f.z.exists()); // запрета нет — создавать нечего
+        put_flowseal(&f.z);
+        ensure_user_lists_at(&f.d, &f.z);
+        assert_eq!(f.lines("list-general-user.txt"), s(&[PLACEHOLDER_DOMAIN]));
+        assert_eq!(f.lines("list-exclude-user.txt"), s(&[PLACEHOLDER_DOMAIN]));
+        assert_eq!(f.lines("ipset-exclude-user.txt"), s(&[PLACEHOLDER_IP]));
+        assert_eq!(zapret::ipset_mode(&f.z), "none"); // как в выпуске
+        // правила уже есть, а в папке только часть своих списков: действуют правила, свои — в копии
+        f.add("example.com", "zapret");
+        std::fs::remove_file(lists_dir(&f.z).join("list-exclude-user.txt")).unwrap();
+        write_text_atomic(&lists_dir(&f.z).join("list-general-user.txt"), "my-site.org\n").unwrap();
+        ensure_user_lists_at(&f.d, &f.z);
+        assert_eq!(f.lines("list-general-user.txt"), s(&["example.com"]));
+        assert!(lists_dir(&f.z).join("list-exclude-user.txt").is_file());
+        assert_eq!(std::fs::read_dir(f.d.join("backups")).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn user_lists_are_made_even_without_full_ipset() {
+        let f = first_run(false);
+        put_flowseal(&f.z);
+        std::fs::remove_file(lists_dir(&f.z).join("ipset-all.txt.backup")).unwrap();
+        ensure_user_lists_at(&f.d, &f.z);
+        for name in USER_LISTS {
+            assert!(lists_dir(&f.z).join(name).is_file(), "{name}");
+        }
+    }
+
+    #[test]
+    fn complete_lists_are_left_alone_before_start() {
+        let f = fx();
+        ensure_user_lists_at(&f.d, &f.z);
+        assert!(f.lines("list-general-user.txt").contains(&"my-blocked.org".to_owned()));
+        assert!(!f.d.exists());
     }
 
     #[test]

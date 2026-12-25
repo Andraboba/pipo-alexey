@@ -1318,6 +1318,7 @@ pub fn run_evolve(job: &Job, zdir: &Path, targets: Vec<Target>, hours: f64, resu
     let payload = scan::make_payload()?;
     let _awake = winutil::keep_awake();
     let log = job.logger();
+    split::ensure_user_lists(zdir);
     let out = suspend::suspended(zdir, &log, None, false, |was| {
         job.say(format!(
             "Служба: {} — на время эволюции остановлена, потом вернётся",

@@ -60,9 +60,13 @@ fn paths(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     y = field(ui, "s-tg", x, y, w, &mut st.tg, "Если пусто, ищу рядом с запретом") + ui.px(16.0);
     let (zd, z2, tg) = (st.zdir.trim().to_string(), st.z2dir.trim().to_string(), st.tg.trim().to_string());
     if ui.button(id("s-save"), x, y, "Сохранить", Btn::Solid, !busy, false).1 {
-        app.run("settings", move || api::settings_save(&zd, &z2, &tg), |app, s| {
+        app.run("settings", move || api::settings_save(&zd, &z2, &tg), |app, (s, replaces)| {
             app.settings = s;
-            app.toast("Сохранено");
+            app.toast(if replaces {
+                "Сохранено. Правила «Сплита» заменят списки этой папки, копия будет в data\\backups"
+            } else {
+                "Сохранено"
+            });
             app.refresh_status();
             app.load_split();
         });

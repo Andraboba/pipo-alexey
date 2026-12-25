@@ -540,7 +540,8 @@ pub fn dns_run(domains: &str) -> Res<dnscheck::Report> {
 // ---------- настройки ----------
 
 /// Папки и путь к TG WS Proxy (поля «Настроек»). Пустой tg_exe — искать самому.
-pub fn settings_save(zapret_dir: &str, zapret2_dir: &str, tg_exe: &str) -> Res<settings::Settings> {
+/// → (настройки, заменит ли «Сплит» свои списки указанной папки).
+pub fn settings_save(zapret_dir: &str, zapret2_dir: &str, tg_exe: &str) -> Res<(settings::Settings, bool)> {
     guard()?;
     let (zd, kd, tg) = (zapret_dir.trim(), zapret2_dir.trim(), tg_exe.trim());
     if zd.is_empty() {
@@ -562,11 +563,12 @@ pub fn settings_save(zapret_dir: &str, zapret2_dir: &str, tg_exe: &str) -> Res<s
     if same {
         bail!("у Flowseal и kinlay0 должны быть разные папки: у наборов свои winws2.exe и lua");
     }
-    settings::update(|s| {
+    let saved = settings::update(|s| {
         s.zapret_dir = zd.into();
         s.zapret2_dir = kd.into();
         s.tg_exe = (!tg.is_empty()).then(|| tg.to_string());
-    })
+    })?;
+    Ok((saved, split::will_replace_lists(Path::new(zd))))
 }
 
 // ---------- запуск ----------

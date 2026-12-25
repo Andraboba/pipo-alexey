@@ -1598,11 +1598,32 @@ fn sha(path: &Path) -> Option<String> {
     Some(Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect())
 }
 
-/// Перед первой записью сохраняем исходные пользовательские файлы.
+/// В папке есть *-user.txt, и писала их не программа.
+fn has_own_lists(zdir: &Path) -> bool {
+    let user = ["list-general-user.txt", "list-exclude-user.txt", "ipset-exclude-user.txt"];
+    !written_by_us(zdir) && user.iter().any(|name| lists_dir(zdir).join(name).is_file())
+}
+
+/// Первая же запись «Сплита» заменит свои списки этой папки: правила уже есть, поэтому импорта не будет.
+pub fn will_replace_lists(zdir: &Path) -> bool {
+    let _g = locked();
+    will_replace_lists_at(&d(), zdir)
+}
+
+fn will_replace_lists_at(d: &Path, zdir: &Path) -> bool {
+    let saved = read_text(&state_file(d)).ok().and_then(|t| serde_json::from_str::<State>(&t).ok()).unwrap_or_default();
+    !(saved.rules.is_empty() && saved.profiles.is_empty()) && has_own_lists(zdir)
+}
+
+/// Перед записью сохраняем списки, которые писали не мы: самые первые — в lists-original, а списки папки, указанной
+/// позже, — в папку с датой.
 fn backup_originals(d: &Path, zdir: &Path) -> Res<()> {
-    let dest = d.join("backups").join("lists-original");
+    let mut dest = d.join("backups").join("lists-original");
     if dest.exists() {
-        return Ok(());
+        if !has_own_lists(zdir) {
+            return Ok(());
+        }
+        dest.set_file_name(format!("lists-{}", super::stamp()));
     }
     std::fs::create_dir_all(&dest)?;
     for name in ["list-general-user.txt", "list-exclude-user.txt", "ipset-exclude-user.txt", "ipset-all.txt", "ipset-all.txt.backup"] {
@@ -2000,6 +2021,7 @@ mod tests {
             put_flowseal(&f.z);
             write_text_atomic(&lists_dir(&f.z).join("list-general-user.txt"), "my-site.org\n").unwrap();
             write_text_atomic(&lists_dir(&f.z).join("list-exclude-user.txt"), "my-bank.ru\n").unwrap();
+            assert!(!will_replace_lists_at(&f.d, &f.z)); // не заменит, а импортирует
             assert_eq!(f.snap(), f.snap()); // правило ищут по id — от загрузки к загрузке он не меняется
             f.add("example.com", "zapret");
             assert_eq!(f.lines("list-general-user.txt"), s(&["my-site.org", "example.com"]));
@@ -2407,6 +2429,45 @@ mod tests {
         apply_at(&f.d, &f.z, None, None, true).unwrap();
         let b = f.d.join("backups").join("lists-original").join("list-general-user.txt");
         assert!(std::fs::read_to_string(b).unwrap().contains("my-blocked.org"));
+    }
+
+    #[test]
+    fn own_lists_of_another_folder_are_backed_up() {
+        let mut f = fx();
+        f.add("example.com", "zapret");
+        let copies = |f: &Fx| -> Vec<PathBuf> {
+            let all = std::fs::read_dir(f.d.join("backups")).unwrap().flatten().map(|e| e.path());
+            all.filter(|p| !p.ends_with("lists-original")).collect()
+        };
+        assert!(copies(&f).is_empty());
+        let first = std::mem::replace(&mut f.z, f.tmp.join("Свой запрет")); // указали в «Настройках»
+        put_flowseal(&f.z);
+        assert!(!will_replace_lists_at(&f.d, &f.z)); // только набор, своих списков нет
+        write_text_atomic(&lists_dir(&f.z).join("list-general-user.txt"), "my-site.org\n").unwrap();
+        write_text_atomic(&lists_dir(&f.z).join("list-exclude-user.txt"), "my-bank.ru\n").unwrap();
+        assert!(will_replace_lists_at(&f.d, &f.z));
+        f.add("second.com", "zapret");
+        assert!(!f.lines("list-general-user.txt").contains(&"my-site.org".to_owned()));
+        let made = copies(&f);
+        assert_eq!(made.len(), 1, "{made:?}");
+        assert_eq!(read_list(&made[0].join("list-general-user.txt")), s(&["my-site.org"]));
+        assert_eq!(read_list(&made[0].join("list-exclude-user.txt")), s(&["my-bank.ru"]));
+        // дальше списки уже наши, в прежней папке тоже
+        assert!(!will_replace_lists_at(&f.d, &f.z));
+        f.add("third.com", "zapret");
+        f.z = first;
+        f.add("fourth.com", "zapret");
+        assert_eq!(copies(&f), made);
+    }
+
+    #[test]
+    fn fresh_flowseal_has_nothing_to_back_up() {
+        let mut f = fx();
+        f.add("example.com", "zapret");
+        f.z = f.tmp.join("Новый запрет");
+        put_flowseal(&f.z);
+        f.add("second.com", "zapret");
+        assert_eq!(std::fs::read_dir(f.d.join("backups")).unwrap().count(), 1);
     }
 
     #[test]

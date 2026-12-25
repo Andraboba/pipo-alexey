@@ -148,6 +148,9 @@ pub struct Ui<'a> {
     tip_hover: Option<(Id, Rect, String)>,
     edit_claimed: bool,
     wheel_used: bool,
+    /// что можно нажать в этом кадре: тесты проверяют, что кнопки не налезают друг на друга
+    #[cfg(test)]
+    pub zones: Vec<Rect>,
 }
 
 pub struct Frame {
@@ -177,6 +180,8 @@ impl<'a> Ui<'a> {
             under: th.bg,
             width,
             height,
+            #[cfg(test)]
+            zones: Vec::new(),
             tip_hover: None,
             edit_claimed: false,
             wheel_used: false,
@@ -227,6 +232,8 @@ impl<'a> Ui<'a> {
 
     /// Общая логика нажатия: true — нажали и отпустили на этом же виджете.
     pub fn click(&mut self, id: Id, r: Rect) -> bool {
+        #[cfg(test)]
+        self.zones.push(r);
         let hot = self.hover(r);
         if hot {
             self.st.cursor = Cursor::Hand;

@@ -106,13 +106,15 @@ fn engine(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let inst_label = if installed { "Сменить стратегию" } else { "Установить службу" };
     let b1 = ui.btn_w(inst_label, false);
     let b2 = ui.btn_w("Подбор", false);
-    let sel_w = (c1 - b1 - b2 - ui.px(16.0)).max(ui.px(220.0));
+    // тесно — кнопки под списком: в одной строке «Подбор» налезал на автозапуск
+    let rest = c1 - b1 - b2 - ui.px(16.0);
+    let (sel_w, bx, by) = if rest < ui.px(220.0) { (c1, x, ly + ui.px(44.0)) } else { (rest, x + rest + ui.px(8.0), ly) };
     let sr = Rect::new(x, ly, sel_w, ui.px(36.0));
     if let Some(v) = ui.select(id("strategy"), sr, &items, &strategy, !z.strategies.is_empty()) {
         app.pages.panel.strategy = v;
     }
-    let (r1, inst) = ui.button(id("install"), sr.r() + ui.px(8.0), ly, inst_label, if installed { Btn::Normal } else { Btn::Solid }, !strategy.is_empty() && !busy, false);
-    if ui.button(id("to-scan"), r1.r() + ui.px(8.0), ly, "Подбор", Btn::Normal, true, false).1 {
+    let (r1, inst) = ui.button(id("install"), bx, by, inst_label, if installed { Btn::Normal } else { Btn::Solid }, !strategy.is_empty() && !busy, false);
+    if ui.button(id("to-scan"), r1.r() + ui.px(8.0), by, "Подбор", Btn::Normal, true, false).1 {
         app.go(Tab::Scan);
     }
     if inst {
@@ -133,7 +135,7 @@ fn engine(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
             });
         });
     }
-    let left_b = hint(ui, x, ly + ui.px(36.0) + ui.px(4.0), c1, "Не знаете, какую выбрать, или сайт не открывается? «Подбор» проверит все стратегии на нужных сайтах");
+    let left_b = hint(ui, x, by + ui.px(36.0) + ui.px(4.0), c1, "Не знаете, какую выбрать, или сайт не открывается? «Подбор» проверит все стратегии на нужных сайтах");
     let (ax, ay) = if two { (x + c1 + ui.px(GAP), y) } else { (x, left_b) };
     let ay2 = label(ui, ax, ay, "Автозапуск запрета");
     let sw_label = if !installed { "Служба не установлена" } else if z.autostart { "Включён" } else { "Выключен" };
@@ -381,4 +383,35 @@ fn tg_mini(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         app.go(Tab::Telegram);
     }
     y + h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::zapret;
+    use crate::ui::gfx::Fonts;
+    use crate::ui::theme;
+    use crate::ui::ui::{Input, Persist};
+
+    /// На экране 1920×1080 с масштабом 150 % окно открывается шириной 1240: «Подбор» там налезал на автозапуск.
+    #[test]
+    fn buttons_do_not_overlap() {
+        let (fonts, inp) = (Fonts::new(), Input::default());
+        let mut app = App::new();
+        let general = "general".to_string();
+        let z = zapret::Status { exists: true, service: Some("stopped".into()), strategy: Some(general.clone()), strategies: vec![general], ..Default::default() };
+        app.status = Some(api::Status { zapret: z, ..Default::default() });
+        for scale in [1.0, 1.1, 1.25] {
+            for w in (960..=1400).step_by(20) {
+                let mut st = Persist::default();
+                let mut ui = Ui::new(&fonts, theme::DARK, scale, &inp, &mut st, w, 900);
+                crate::app::draw(&mut app, &mut ui);
+                for (i, a) in ui.zones.iter().enumerate() {
+                    for b in &ui.zones[i + 1..] {
+                        assert!(a.intersect(b).is_empty(), "окно {w}, масштаб {scale}: {a:?} и {b:?}");
+                    }
+                }
+            }
+        }
+    }
 }

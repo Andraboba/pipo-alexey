@@ -722,6 +722,15 @@ fn lists_dir(zdir: &Path) -> PathBuf {
     zdir.join("lists")
 }
 
+/// Пока запрета в папке нет, списки не меняем: папка вышла бы полупустой. Узнаём запрет по list-general.txt: его кладёт
+/// только набор, а остальные списки могла завести и сама программа.
+pub fn need_lists(zdir: &Path) -> Res<()> {
+    if !lists_dir(zdir).join("list-general.txt").is_file() {
+        bail!("запрет в папке {} не найден — установите его во вкладке «Обновления» или укажите другую папку в «Настройках»", zdir.display());
+    }
+    Ok(())
+}
+
 fn profile_file(zdir: &Path, p: &Profile) -> PathBuf {
     lists_dir(zdir).join(format!("ipset-{}.txt", p.slug))
 }
@@ -749,6 +758,12 @@ fn is_reserved_slug(slug: &str) -> bool {
     slug.starts_with("all") || slug.starts_with("exclude")
 }
 
+/// Списки папки записала программа. Если при этом в «Сплите» пусто, их не импортируем: 0.6.4 могла записать правило,
+/// которое сама же отклонила.
+fn written_by_us(zdir: &Path) -> bool {
+    read_text(&lists_dir(zdir).join("list-general-user.txt")).is_ok_and(|t| t.contains(HEADER.trim_end()))
+}
+
 pub fn load(zdir: &Path) -> Res<State> {
     let _g = locked();
     load_at(&d(), zdir)
@@ -762,6 +777,10 @@ pub(crate) fn load_at(d: &Path, zdir: &Path) -> Res<State> {
                 .ok()
                 .and_then(|t| serde_json::from_str::<State>(t.trim_start_matches('\u{feff}')).ok());
             if let Some(mut st) = parsed {
+                // в «Сплите» пусто, а списки писали не мы: запрет поставили или указали позже — импортируем
+                if st.rules.is_empty() && st.profiles.is_empty() && !written_by_us(zdir) {
+                    return bootstrap(d, zdir, st);
+                }
                 // прошлые версии импортировали тысячи подсетей отдельными правилами — собрать в набор
                 if bundle_imported_ips(&mut st, zdir)? {
                     save_state(d, &st)?;
@@ -778,9 +797,7 @@ pub(crate) fn load_at(d: &Path, zdir: &Path) -> Res<State> {
         // прочие ошибки (файл занят антивирусом, нет доступа) — это не порча: файл цел
         Err(e) => bail!("не удалось прочитать {}: {e}", sf.display()),
     }
-    let st = bootstrap(d, zdir)?;
-    save_state(d, &st)?;
-    Ok(st)
+    bootstrap(d, zdir, State::default())
 }
 
 fn pretty(slug: &str) -> String {
@@ -805,8 +822,6 @@ fn pretty(slug: &str) -> String {
     }
     out
 }
-
-/// Первый запуск: импортируем то, что уже есть в пользовательских списках запрета.
 
 /// Тысячи импортированных IP-правил — это не ручные правила, а развёрнутые страны или игры
 /// прошлой установки: строки-правила бесполезны и тяжелы. Кладём их одним набором со своим
@@ -833,9 +848,11 @@ fn bundle_imported_ips(st: &mut State, zdir: &Path) -> Res<bool> {
 /// Больше стольких IP при первом запуске — это не ручные правила, а сгенерированный список.
 const IMPORT_AS_RULES_MAX: usize = 50;
 
-fn bootstrap(d: &Path, zdir: &Path) -> Res<State> {
+/// В «Сплите» пусто: импортируем то, что уже есть в пользовательских списках запрета, и запоминаем. known — пустое
+/// состояние с диска: по его ipset_all_sha запись узнает, что в папке не наш ipset-all.txt.
+fn bootstrap(d: &Path, zdir: &Path, known: State) -> Res<State> {
     let l = lists_dir(zdir);
-    let mut st = State::default();
+    let mut st = known.clone();
     for (fname, route) in [("list-general-user.txt", "zapret"), ("list-exclude-user.txt", "direct")] {
         for line in read_list(&l.join(fname)) {
             if line == PLACEHOLDER_DOMAIN {
@@ -897,13 +914,19 @@ fn bootstrap(d: &Path, zdir: &Path) -> Res<State> {
             }
         }
     }
-    ensure_base(d, zdir, Some(&profile_sets))?;
+    ensure_base(d, zdir, Some(&profile_sets), false)?;
+    // пустое не запоминаем: запрет ещё могут поставить
+    if st != known {
+        save_state(d, &st)?;
+    }
     Ok(st)
 }
 
-fn ensure_base(d: &Path, zdir: &Path, profile_sets: Option<&HashMap<String, HashSet<String>>>) -> Res<()> {
+fn ensure_base(d: &Path, zdir: &Path, profile_sets: Option<&HashMap<String, HashSet<String>>>, applied: bool) -> Res<()> {
     let bf = base_file_at(d);
-    if bf.exists() {
+    // пустой файл — не база: списков ещё не было, и стоит посмотреть снова. Но если правила уже применяли, в папке наш
+    // сборный список, а не база: её вернёт «Обновить списки»
+    if bf.exists() && (applied || !read_list(&bf).is_empty()) {
         return Ok(());
     }
     let l = lists_dir(zdir);
@@ -939,11 +962,7 @@ fn ensure_base(d: &Path, zdir: &Path, profile_sets: Option<&HashMap<String, Hash
             break;
         }
     }
-    let mut text = lines.join("\n");
-    if !lines.is_empty() {
-        text.push('\n');
-    }
-    write_text_atomic(&bf, &text)
+    set_base_at(d, &lines)
 }
 
 fn set_base_at(d: &Path, lines: &[String]) -> Res<()> {
@@ -1367,6 +1386,7 @@ pub(crate) fn add_profile_at(
     if !ROUTES_PROFILE.contains(&route) {
         bail!("route: off, direct или zapret");
     }
+    need_lists(zdir)?;
     let mut st = load_at(d, zdir)?;
     let mut taken: HashSet<String> = st.profiles.iter().map(|p| p.slug.clone()).collect();
     taken.extend(ipset_files(zdir).into_iter().map(|(s, _)| s));
@@ -1407,6 +1427,7 @@ pub fn update_profile(zdir: &Path, profile_id: &str, patch: &ProfilePatch) -> Re
 }
 
 pub(crate) fn update_profile_at(d: &Path, zdir: &Path, profile_id: &str, patch: &ProfilePatch, fetch: Fetch) -> Res<Profile> {
+    need_lists(zdir)?;
     let mut st = load_at(d, zdir)?;
     let p = find_profile(&mut st, profile_id)?;
     if let Some(route) = &patch.route {
@@ -1608,7 +1629,7 @@ fn write_ipset_all(d: &Path, zdir: &Path, st: &mut State, mode: &str, adopt: boo
     }
     let merged = merged_ipset(d, zdir, st);
     if merged.is_empty() {
-        bail!("базовый IPSet пуст — нажмите «Обновить IPSet»");
+        bail!("базовый IPSet пуст — нажмите «Обновить списки» во вкладке «Обновления»");
     }
     let text = merged.join("\n") + "\n";
     write_text_atomic(&lists_dir(zdir).join("ipset-all.txt.backup"), &text)?;
@@ -1629,7 +1650,8 @@ fn same_text(path: &Path, text: &str) -> bool {
 }
 
 fn apply_state(d: &Path, zdir: &Path, st: &mut State, ipset_mode: Option<&str>, adopt: bool) -> Res<Vec<String>> {
-    ensure_base(d, zdir, None)?;
+    need_lists(zdir)?;
+    ensure_base(d, zdir, None, st.applied_at.is_some())?;
     backup_originals(d, zdir)?;
     let mut written = Vec::new();
     for (name, text) in render(d, zdir, st) {
@@ -1780,6 +1802,13 @@ mod tests {
         fn upd_profile(&self, id: &str, patch: ProfilePatch) -> Res<Profile> {
             update_profile_at(&self.d, &self.z, id, &patch, &no_net)
         }
+
+        /// Запрета нет: правку отклонили и ipset-all.txt сами не завели.
+        fn refused<T: std::fmt::Debug>(&self, r: Res<T>) {
+            let e = r.unwrap_err().0;
+            assert!(e.contains(&self.z.display().to_string()) && e.contains("установите его во вкладке «Обновления»"), "{e}");
+            assert!(!zapret::ipset_all(&self.z).exists());
+        }
     }
 
     fn no_net(url: &str) -> Res<String> {
@@ -1791,6 +1820,35 @@ mod tests {
         let z = make_zapret(&tmp);
         let d = tmp.join("data");
         Fx { tmp, z, d }
+    }
+
+    /// Первый запуск, когда запрета ещё нет. after_064 — перед ним в 0.6.4 пробовали добавить правило: она отказала, но
+    /// завела папку с этим правилом в списках, а у себя запомнила пустые правила и базу.
+    fn first_run(after_064: bool) -> Fx {
+        let tmp = temp_dir("first-run");
+        let f = Fx { z: tmp.join("Zapret"), d: tmp.join("data"), tmp };
+        if after_064 {
+            save_state(&f.d, &State::default()).unwrap();
+            write_text_atomic(&base_file_at(&f.d), "").unwrap();
+            let refused = State { rules: vec![new_rule("refused.com".into(), "domain", "zapret", "")], ..Default::default() };
+            for (name, text) in render(&f.d, &f.z, &refused) {
+                write_text_atomic(&lists_dir(&f.z).join(name), &text).unwrap();
+            }
+        }
+        assert_eq!(f.snap(), Snapshot::default());
+        assert!(after_064 || !state_file(&f.d).exists()); // запоминать ещё нечего
+        f
+    }
+
+    /// Списки, как их кладёт выпуск Flowseal: ipset-all — заглушка, полный список в .backup, *-user.txt нет.
+    fn put_flowseal(z: &Path) {
+        for (name, text) in [
+            ("ipset-all.txt", format!("{PLACEHOLDER_IP}\n")),
+            ("ipset-all.txt.backup", "1.0.0.0/24\n2.0.0.0/24\n".to_owned()),
+            ("list-general.txt", "discord.com\n".to_owned()),
+        ] {
+            write_text_atomic(&lists_dir(z).join(name), &text).unwrap();
+        }
     }
 
     fn s(v: &[&str]) -> Vec<String> {
@@ -1915,6 +1973,116 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn flowseal_installed_after_first_run_works_at_once() {
+        for after_064 in [false, true] {
+            let f = first_run(after_064);
+            put_flowseal(&f.z);
+            f.add("example.com", "zapret");
+            assert_eq!(f.lines("list-general-user.txt"), s(&["example.com"]));
+            assert_eq!(f.snap().base_size, 2);
+            // режим IPSet и полный список — как в выпуске
+            assert_eq!(zapret::ipset_mode(&f.z), "none");
+            assert_eq!(f.lines("ipset-all.txt.backup"), s(&["1.0.0.0/24", "2.0.0.0/24"]));
+        }
+    }
+
+    #[test]
+    fn own_flowseal_chosen_after_first_run_keeps_its_domains() {
+        for after_064 in [false, true] {
+            let mut f = first_run(after_064);
+            f.z = f.tmp.join("Свой запрет"); // указали в «Настройках»
+            put_flowseal(&f.z);
+            write_text_atomic(&lists_dir(&f.z).join("list-general-user.txt"), "my-site.org\n").unwrap();
+            write_text_atomic(&lists_dir(&f.z).join("list-exclude-user.txt"), "my-bank.ru\n").unwrap();
+            assert_eq!(f.snap(), f.snap()); // правило ищут по id — от загрузки к загрузке он не меняется
+            f.add("example.com", "zapret");
+            assert_eq!(f.lines("list-general-user.txt"), s(&["my-site.org", "example.com"]));
+            assert_eq!(f.lines("list-exclude-user.txt"), s(&["my-bank.ru"]));
+        }
+    }
+
+    #[test]
+    fn nothing_is_written_while_there_is_no_zapret() {
+        for after_064 in [false, true] {
+            let f = first_run(after_064);
+            f.refused(add_rule_at(&f.d, &f.z, "example.com", "zapret", "", None, &no_net, false));
+            f.refused(add_profile_at(&f.d, &f.z, "Игра", "1.2.3.0/24", "zapret", &[], &[32590], None, &no_net));
+            f.refused(set_ipset_mode_at(&f.d, &f.z, "loaded"));
+            assert!(after_064 || !f.z.exists());
+        }
+    }
+
+    #[test]
+    fn empty_split_imports_lists_of_another_folder() {
+        // поставили один kinlay0: «Сплит» уже записан, но правил в нём нет. Потом указали свой Flowseal
+        let mut f = first_run(false);
+        put_flowseal(&f.z);
+        apply_at(&f.d, &f.z, None, None, true).unwrap();
+        f.z = f.tmp.join("Свой запрет");
+        put_flowseal(&f.z);
+        write_text_atomic(&lists_dir(&f.z).join("list-general-user.txt"), "my-site.org\n").unwrap();
+        f.add("example.com", "zapret");
+        assert_eq!(f.lines("list-general-user.txt"), s(&["my-site.org", "example.com"]));
+    }
+
+    #[test]
+    fn own_ipset_of_another_folder_becomes_base() {
+        // «Сплит» применён, но пуст. Указали папку, где в ipset-all.txt свои адреса и режим «По списку»
+        let mut f = first_run(false);
+        put_flowseal(&f.z);
+        apply_at(&f.d, &f.z, None, None, true).unwrap();
+        f.z = f.tmp.join("Свой запрет");
+        put_flowseal(&f.z);
+        write_text_atomic(&zapret::ipset_all(&f.z), "3.0.0.0/24\n").unwrap();
+        f.add("example.com", "zapret");
+        assert_eq!(f.lines("ipset-all.txt"), s(&["3.0.0.0/24"]));
+    }
+
+    #[test]
+    fn networks_of_game_do_not_become_base() {
+        // полного списка в папке нет: в ipset-all.txt.backup попадают только подсети игры
+        let f = first_run(false);
+        put_flowseal(&f.z);
+        std::fs::remove_file(lists_dir(&f.z).join("ipset-all.txt.backup")).unwrap();
+        add_profile_at(&f.d, &f.z, "Игра", "5.6.7.0/24", "zapret", &[], &[], None, &no_net).unwrap();
+        f.add("example.com", "zapret");
+        assert_eq!(f.snap().base_size, 0);
+    }
+
+    #[test]
+    fn missing_ipset_all_is_written_again() {
+        let f = fx();
+        std::fs::remove_file(zapret::ipset_all(&f.z)).unwrap();
+        set_ipset_mode_at(&f.d, &f.z, "loaded").unwrap();
+        assert_eq!(zapret::ipset_mode(&f.z), "loaded");
+    }
+
+    #[test]
+    fn own_merged_list_is_not_taken_for_base() {
+        let f = first_run(true);
+        put_flowseal(&f.z);
+        // 0.6.4 при пустой базе записала подсеть правила вместо полного списка
+        let rule = new_rule("5.6.7.0/24".into(), "ip", "zapret", "");
+        save_state(&f.d, &State { rules: vec![rule.clone()], applied_at: Some(1.0), ..Default::default() }).unwrap();
+        write_text_atomic(&lists_dir(&f.z).join("ipset-all.txt.backup"), "5.6.7.0/24\n").unwrap();
+        let e = delete_rule_at(&f.d, &f.z, &rule.id).unwrap_err().0;
+        assert!(e.contains("нажмите «Обновить списки»"), "{e}");
+    }
+
+    #[test]
+    fn rules_wait_for_zapret_if_its_folder_is_deleted() {
+        let f = fx();
+        f.add("example.com", "zapret");
+        let before = f.snap();
+        std::fs::remove_dir_all(&f.z).unwrap();
+        f.refused(delete_rule_at(&f.d, &f.z, &before.rules[0].rule.id));
+        let nets = ProfilePatch { networks: Some("1.2.3.0/24".into()), ..Default::default() };
+        f.refused(f.upd_profile(&before.profiles[0].profile.id, nets));
+        assert!(!f.z.exists());
+        assert_eq!(f.snap().rules, before.rules);
+    }
 
     #[test]
     fn old_state_with_thousands_of_imported_ips_is_bundled_on_load() {

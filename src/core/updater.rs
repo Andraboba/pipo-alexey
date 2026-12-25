@@ -484,27 +484,41 @@ fn drop_legacy(zdir: &Path, new_root: &Path, backup_zip: &Path, job: &Job) -> Re
     Ok(())
 }
 
-fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
+/// Файлы, которые в dst уже есть, не трогает.
+fn copy_missing(src: &Path, dst: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for e in std::fs::read_dir(src)? {
         let e = e?;
         let to = dst.join(e.file_name());
         if e.file_type()?.is_dir() {
-            copy_tree(&e.path(), &to)?;
-        } else {
+            copy_missing(&e.path(), &to)?;
+        } else if !to.exists() {
             std::fs::copy(e.path(), &to)?;
         }
     }
     Ok(())
 }
 
-/// Набор kinlay0 берёт списки из основной папки: если основной ещё нет — кладём туда стартовые.
-fn seed_lists(src: &Path, zdir: &Path, job: &Job) -> Res<()> {
-    if zdir.join("lists").is_dir() || !src.join("lists").is_dir() {
-        return Ok(());
+/// Набор kinlay0 берёт списки из основной папки: если основной ещё нет — кладём туда стартовые. true — положили.
+fn seed_lists(src: &Path, zdir: &Path, job: &Job) -> Res<bool> {
+    if split::need_lists(zdir).is_ok() || !src.join("lists").is_dir() {
+        return Ok(false);
     }
-    copy_tree(&src.join("lists"), &zdir.join("lists"))?;
+    copy_missing(&src.join("lists"), &zdir.join("lists"))?;
     job.say(format!("Основной папки запрета ещё нет — положил стартовые списки в {}", zdir.join("lists").display()));
+    Ok(true)
+}
+
+/// Набор поставлен: наложить «Сплит» на новые списки основной папки. Он же заводит *-user.txt: в релизах их нет, а
+/// winws2 без них не запустится.
+fn apply_split(job: &Job, pack: &str, new_root: &Path, main: &Path, apply: &dyn Fn(&Path) -> Res<()>) -> Res<()> {
+    if pack != "zapret" && !seed_lists(new_root, main, job)? {
+        return Ok(()); // новых списков не появилось
+    }
+    match apply(main) {
+        Ok(()) => job.say("Сплит-правила и игровые профили применены"),
+        Err(e) => job.warn(format!("Не удалось применить сплит-правила: {e}")),
+    }
     Ok(())
 }
 
@@ -573,8 +587,6 @@ fn install_pack(
         settings::write_text_atomic(&zdir.join("version.txt"), ver)?;
         if pack == "zapret" {
             drop_legacy(zdir, new_root, backup, job)?;
-        } else {
-            seed_lists(new_root, main, job)?;
         }
         job.say(format!(
             "Файлы {} в {}{}",
@@ -582,12 +594,7 @@ fn install_pack(
             zdir.display(),
             if old.is_some() { format!(", бэкап прежних: {}", backup.display()) } else { String::new() }
         ));
-        if pack == "zapret" {
-            match split::apply(zdir, None, None, true) {
-                Ok(_) => job.say("Сплит-правила и игровые профили применены заново"),
-                Err(e) => job.warn(format!("Не удалось применить сплит-правила: {e}")),
-            }
-        }
+        apply_split(job, pack, new_root, main, &|z| split::apply(z, None, None, true).map(|_| ()))?;
         if let (Some(_), Some(strategy)) = (&was.service, &strategy) {
             if zapret::installed_strategy_exists(main) {
                 zapret::reconfigure_service(main)?;
@@ -607,6 +614,7 @@ fn install_pack(
 
 /// Число подсетей нового базового IPSet.
 pub fn update_ipset(job: &Job, zdir: &Path) -> Res<usize> {
+    split::need_lists(zdir)?;
     job.say("Скачиваю актуальный IPSet из репозитория Flowseal");
     let text = net::http_get_text(IPSET_URL, Duration::from_secs(20))?;
     let (nets, bad) = split::parse_networks(&text);
@@ -979,8 +987,37 @@ mod tests {
         seed_lists(&rel, &main, &job).unwrap();
         assert_eq!(read(&main.join("lists").join("list-general.txt")), "new.example\n");
         write(&rel.join("lists").join("list-general.txt"), "changed\n");
+        std::fs::remove_file(zapret::ipset_all(&main)).unwrap(); // без него запрет остаётся запретом
         seed_lists(&rel, &main, &job).unwrap(); // основная уже есть — не трогаем
         assert_eq!(read(&main.join("lists").join("list-general.txt")), "new.example\n");
+    }
+
+    #[test]
+    fn first_kinlay0_install_makes_user_lists() {
+        let t = tmp();
+        let (rel, main) = (make_release(&t.0, "r"), t.0.join("Main"));
+        write(&main.join("lists").join("list-general-user.txt"), "refused.com\n"); // 0.6.4 заводила полупустую папку
+        write(&main.join("lists").join("ipset-all.txt.backup"), "9.0.0.0/24\n"); // а «Обновить списки» — и эти файлы
+        write(&zapret::ipset_all(&main), &format!("{}\n", zapret::PLACEHOLDER_IP));
+        let job = Job::detached(Kind::Kinlay0);
+        let apply = |z: &Path| split::apply_at(&t.0.join("data"), z, None, None, true).map(|_| ());
+        apply_split(&job, "kinlay0", &rel, &main, &apply).unwrap();
+        for name in ["list-general-user.txt", "list-exclude-user.txt", "ipset-exclude-user.txt"] {
+            assert!(main.join("lists").join(name).is_file(), "{name}"); // без любого из них winws2 не запустится
+        }
+        assert!(main.join("lists").join("list-general.txt").is_file());
+        assert_eq!(zapret::ipset_mode(&main), "none"); // как в релизе
+        assert_eq!(split::read_list(&main.join("lists").join("ipset-all.txt.backup")), ["9.0.0.0/24"]); // уже была
+        // дальше kinlay0 эти списки не меняет, а Flowseal обновляет всегда
+        let applied = std::cell::Cell::new(0);
+        let count = |_: &Path| -> Res<()> {
+            applied.set(applied.get() + 1);
+            Ok(())
+        };
+        apply_split(&job, "kinlay0", &rel, &main, &count).unwrap();
+        assert_eq!(applied.get(), 0);
+        apply_split(&job, "zapret", &rel, &main, &count).unwrap();
+        assert_eq!(applied.get(), 1);
     }
 
     #[test]

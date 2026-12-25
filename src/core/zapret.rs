@@ -1373,6 +1373,7 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp=80,443,%GameFilterTCP% --wf
         write(&l.join("list-general-user.txt"), "# Never leave this file empty\ndomain.example.abc\nmy-blocked.org\n");
         write(&l.join("list-exclude-user.txt"), "domain.example.abc\n");
         write(&l.join("ipset-exclude.txt"), "10.0.0.0/8\n");
+        write(&l.join("list-general.txt"), "discord.com\n");
         write(&z.join("utils").join("game_filter.enabled"), "all\n");
         z
     }
@@ -1883,7 +1884,9 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% 
         };
         // менять стратегию рано, пока в основной папке нет списков Flowseal или *-user.txt: winws2 не запустится
         let (base, user) = (f.z.join("lists").join("list-general.txt"), f.z.join("lists").join("list-general-user.txt"));
-        assert!(!base.exists() && user.is_file());
+        assert!(base.is_file() && user.is_file());
+        assert_eq!(advice(), (false, true));
+        std::fs::remove_file(&base).unwrap();
         assert_eq!(advice(), (true, false));
         write(&base, "discord.com\n");
         assert_eq!(advice(), (false, true));

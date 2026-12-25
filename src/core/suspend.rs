@@ -87,7 +87,9 @@ fn take(ops: &dyn Ops, zdir: &Path) -> Snapshot {
 fn restore(ops: &dyn Ops, snap: &Snapshot, log: Log) -> bool {
     let zdir = Path::new(&snap.zdir);
     let mut ok = true;
-    if zapret::ipset_mode(zdir) != snap.ipset {
+    // было «Все» — возвращать нечего: задачи переключают только в него. До первой установки набора списка нет, и в снимке
+    // тоже «Все»: возврат подменил бы режим из выпуска
+    if snap.ipset != "any" && zapret::ipset_mode(zdir) != snap.ipset {
         match ops.set_ipset_mode(zdir, &snap.ipset) {
             Ok(()) => log("Режим IPSet возвращён", Level::Info),
             Err(e) => {
@@ -149,7 +151,7 @@ fn suspended_with<T>(
     }
 }
 
-/// Снимок → остановить службу и winws (stop_driver — и WinDivert) → IPSet в `ipset`, если задан →
+/// Снимок → остановить службу и winws (stop_driver — и WinDivert) → IPSet в `ipset`, если задан (только «any») →
 /// f(&снимок) → вернуть как было (даже если f вернул ошибку или паниковал). Возвращает результат f.
 pub fn suspended<T>(
     zdir: &Path,
@@ -373,6 +375,26 @@ mod tests {
         .unwrap();
         assert_eq!(zapret::ipset_mode(&f.z), "loaded");
         assert!(!recover_with(&ops, &say));
+    }
+
+    #[test]
+    fn first_install_keeps_ipset_mode_of_the_release() {
+        let tmp = temp_dir("suspend");
+        let f = Fx { z: tmp.join("Zapret"), data: tmp.join("data"), tmp }; // папки запрета ещё нет
+        let ops = Fake::new(&f.data, None);
+        let say = ops.say();
+        suspended_with(&ops, &f.z, &say, None, true, |_| {
+            make_zapret(&f.tmp);
+            split::apply_at(&f.data, &f.z, None, None, true)
+        })
+        .unwrap();
+        assert_eq!(zapret::ipset_mode(&f.z), "loaded");
+        assert!(ops.log.borrow().is_empty(), "{:?}", ops.log.borrow());
+        // у 0.6.4 возврат не удавался, и журнал оставался до следующего запуска — уже новой версии
+        let old = Snapshot { zdir: f.z.display().to_string(), service: None, bat_winws: false, ipset: "any".into() };
+        write_text_atomic(&ops.journal(), &serde_json::to_string(&old).unwrap()).unwrap();
+        assert!(recover_with(&ops, &say));
+        assert_eq!(zapret::ipset_mode(&f.z), "loaded");
     }
 
     #[test]

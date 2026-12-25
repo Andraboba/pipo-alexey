@@ -3,7 +3,7 @@
 
 use std::ffi::OsStr;
 use std::io;
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -16,10 +16,11 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Globalization::{GetOEMCP, MultiByteToWideChar};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    Icmp6CreateFile, Icmp6SendEcho2, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho, ICMPV6_ECHO_REPLY_LH,
-    ICMP_ECHO_REPLY,
+    FreeMibTable, GetBestInterface, GetBestRoute2, GetIfEntry2, GetIpInterfaceTable, Icmp6CreateFile, Icmp6SendEcho2, IcmpCloseHandle,
+    IcmpCreateFile, IcmpSendEcho, ICMPV6_ECHO_REPLY_LH, ICMP_ECHO_REPLY, MIB_IF_ROW2, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
 };
-use windows_sys::Win32::Networking::WinSock::{AF_INET6, SOCKADDR_IN6};
+use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET};
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
 };
@@ -500,6 +501,64 @@ pub fn ping(host: &str, timeout: Duration) -> Option<u32> {
             (r.Status == 0).then_some(r.RoundTripTime)
         },
     }
+}
+
+/// Сетевая карта, через которую Windows знает дорогу до адреса.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetCard {
+    pub index: u32,
+    /// с этого адреса пакет уйдёт именно через неё
+    pub ip: Ipv4Addr,
+    /// тип по IANA: 6 — Ethernet, 71 — Wi-Fi, 23 — PPP, 53 и 131 — туннели
+    pub kind: u32,
+    /// железная, а не нарисованная программой
+    pub real: bool,
+    /// меньше — Windows предпочитает её
+    pub metric: u32,
+}
+
+/// Все включённые карты, через которые можно дойти до адреса.
+pub fn cards_to(ip: Ipv4Addr) -> Vec<NetCard> {
+    let mut table = std::ptr::null_mut();
+    if unsafe { GetIpInterfaceTable(AF_INET, &mut table) } != ERROR_SUCCESS {
+        return Vec::new();
+    }
+    let to = SOCKADDR_INET { Ipv4: SOCKADDR_IN { sin_family: AF_INET, sin_addr: IN_ADDR { S_un: IN_ADDR_0 { S_addr: in_addr(ip) } }, ..Default::default() } };
+    let rows = unsafe { std::ptr::addr_of!((*table).Table).cast::<MIB_IPINTERFACE_ROW>() };
+    let card = |i: u32| unsafe {
+        let own = rows.add(i as usize);
+        let (index, metric) = ((*own).InterfaceIndex, (*own).Metric);
+        let (mut route, mut from) = (MIB_IPFORWARD_ROW2::default(), SOCKADDR_INET::default());
+        // нет дороги через эту карту — здесь ошибка
+        if GetBestRoute2(std::ptr::null(), index, std::ptr::null(), &to, 0, &mut route, &mut from) != ERROR_SUCCESS {
+            return None;
+        }
+        let mut row = MIB_IF_ROW2 { InterfaceIndex: index, ..Default::default() };
+        if GetIfEntry2(&mut row) != ERROR_SUCCESS || row.OperStatus != IfOperStatusUp {
+            return None;
+        }
+        Some(NetCard {
+            index,
+            ip: Ipv4Addr::from(from.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes()),
+            kind: row.Type,
+            real: row.InterfaceAndOperStatusFlags._bitfield & 1 != 0, // HardwareInterface — младший бит
+            metric: route.Metric.saturating_add(metric),
+        })
+    };
+    let cards = (0..unsafe { (*table).NumEntries }).filter_map(card).collect();
+    unsafe { FreeMibTable(table.cast()) };
+    cards
+}
+
+/// Номер карты, через которую Windows сама отправит пакет к адресу.
+pub fn card_for(ip: Ipv4Addr) -> Option<u32> {
+    let mut index = 0;
+    (unsafe { GetBestInterface(in_addr(ip), &mut index) } == ERROR_SUCCESS).then_some(index)
+}
+
+/// IPv4 так, как его ждёт Windows: байты в сетевом порядке.
+fn in_addr(ip: Ipv4Addr) -> u32 {
+    u32::from_ne_bytes(ip.octets())
 }
 
 /// Открыт ли TCP-порт (connect с таймаутом). "0.0.0.0", "::" и "" считаются 127.0.0.1.

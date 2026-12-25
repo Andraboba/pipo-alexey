@@ -125,20 +125,20 @@ fn candidates(game: &str, programs: &[Program]) -> (Vec<Candidate>, bool) {
 }
 
 /// Списки запрета, по которым видно, что будет с адресом.
-struct Lists {
+pub(super) struct Lists {
     zapret: Vec<String>,
     direct: Vec<String>,
 }
 
 impl Lists {
-    fn load(zdir: &Path) -> Lists {
+    pub(super) fn load(zdir: &Path) -> Lists {
         let l = zdir.join("lists");
         let mut direct = split::read_list(&l.join("ipset-exclude.txt"));
         direct.extend(split::read_list(&l.join("ipset-exclude-user.txt")));
         Lists { zapret: split::read_list(&l.join("ipset-all.txt")), direct }
     }
 
-    fn way(&self, ip: &IpAddr) -> Way {
+    pub(super) fn way(&self, ip: &IpAddr) -> Way {
         if split::covers(&self.direct, ip) {
             Way::Direct
         } else if self.zapret.is_empty() || split::covers(&self.zapret, ip) {

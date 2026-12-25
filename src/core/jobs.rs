@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::{evolve, gamecheck, scan, updater, Error, Res};
+use super::{evolve, gamecheck, gamelink, scan, updater, Error, Res};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -19,6 +19,8 @@ pub enum Kind {
     Asn,
     /// к каким серверам подключается игра
     GameCheck,
+    /// доходит ли игровой трафик до серверов
+    GameLink,
     Recover,
     Migrate,
 }
@@ -35,6 +37,7 @@ impl Kind {
             Kind::Ipset => "обновление IPSet",
             Kind::Asn => "обновление подсетей по ASN",
             Kind::GameCheck => "проверка подсетей игры",
+            Kind::GameLink => "проверка связи",
             Kind::Recover => "возврат запрета после прошлого запуска",
             Kind::Migrate => "перенос настроек на общий список стратегий",
         }
@@ -51,6 +54,7 @@ impl Kind {
             Kind::Ipset => "Обновление списков",
             Kind::Asn => "Обновление подсетей игр",
             Kind::GameCheck => "Проверка подсетей",
+            Kind::GameLink => "Проверка связи",
             Kind::Recover => "Возврат запрета",
             Kind::Migrate => "Перенос настроек",
         }
@@ -88,6 +92,7 @@ pub enum Output {
     /// число подсетей/префиксов (IPSet, ASN)
     Count(usize),
     GameCheck(Arc<gamecheck::Report>),
+    GameLink(Arc<gamelink::Report>),
     Nothing,
 }
 

@@ -2,6 +2,7 @@
 
 use crate::app::App;
 use crate::core::api::{self, UpdateTarget};
+use crate::core::jobs::Kind;
 use crate::core::updater::Check;
 use crate::ui::ui::{id, Btn, Ui};
 
@@ -224,7 +225,8 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         }
         y + ui.btn_h(false)
     }) + gap;
-    if let Some(j) = app.job.clone() {
+    // проверка связи журнала не пишет: вместо него был бы пустой чёрный прямоугольник
+    if let Some(j) = app.job.clone().filter(|j| j.kind() != Kind::GameLink) {
         y = job_console(app, ui, x, y, w, &j);
     }
     y

@@ -8,14 +8,15 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::{RwLock, TryLockError};
 
 use super::jobs::{self, Job, Kind, Output};
-use super::{dnscheck, evolve, gamecheck, hosts, net, netwatch, presets, scan, settings, split, suspend, tgproxy, updater, winutil, zapret, Error, Res};
+use super::{dnscheck, evolve, gamecheck, gamelink, hosts, net, netwatch, presets, scan, settings, split, suspend, tgproxy, updater, winutil, zapret, Error, Res};
 use crate::bail;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Status {
     pub admin: bool,
     pub zapret: zapret::Status,
@@ -32,8 +33,14 @@ fn zdir() -> PathBuf {
     settings::zapret_dir()
 }
 
+/// Карточка связи запускает запрет заново: чужая правка или остановка в эти секунды ей помешала бы.
+static COVERING: RwLock<()> = RwLock::new(());
+
 /// Сейчас идёт задача — изменения отклоняются.
 fn guard() -> Res<()> {
+    if matches!(COVERING.try_read(), Err(TryLockError::WouldBlock)) {
+        bail!("Сейчас запускается запрет. Подождите несколько секунд");
+    }
     if let Some(j) = jobs::current() {
         bail!("Сейчас идёт {} — дождитесь окончания или остановите", j.kind().busy_name());
     }
@@ -213,6 +220,46 @@ pub fn game_check(profile_id: &str) -> Res<Job> {
 /// То же для программы, которую выбрали вручную.
 pub fn game_findings(profile_id: &str, peers: &[netwatch::Peer]) -> Res<gamecheck::Findings> {
     gamecheck::findings(&zdir(), profile_id, peers)
+}
+
+/// Доходит ли игровой трафик до серверов. Ничего не меняет, поэтому прав администратора не нужно.
+pub fn game_link() -> Res<Job> {
+    guard()?;
+    let z = zdir();
+    jobs::start(Kind::GameLink, move |j| {
+        std::thread::sleep(zapret::still_loading());
+        gamelink::run(&z, j)
+    })
+}
+
+/// Прикрыть игры запретом: включить, чего не хватает, — UDP в игровом фильтре, список IPSet — и запустить службу заново.
+/// Второе значение — что пришлось включить: об этом надо сказать.
+pub fn cover_games() -> Res<(zapret::Status, Vec<&'static str>)> {
+    change()?;
+    let _covering = COVERING.write().unwrap_or_else(|e| e.into_inner());
+    let z = zdir();
+    let was = zapret::status(&z);
+    if was.service.is_none() {
+        bail!("служба запрета не установлена. Установите её на «Пульте»"); // остановили бы запрет из .bat, а запустить нечего
+    }
+    let mut on = Vec::new();
+    let mut gf = was.game_filter;
+    let udp = matches!(gf.mode.as_str(), "all" | "udp");
+    if !udp {
+        gf.mode = "all".into();
+    }
+    if !udp || !zapret::service_has_filter(&gf) {
+        zapret::set_game_filter(&z, &gf)?;
+        on.push(if udp { "игровой фильтр" } else { "игровой фильтр TCP + UDP" });
+    }
+    if was.ipset_mode == "none" && was.lists_problem.is_none() {
+        split::set_ipset_mode(&z, "loaded")?;
+        on.push("режим IPSet «По списку»");
+    }
+    zapret::stop_all(false)?;
+    start_repaired()?;
+    zapret::settle()?;
+    Ok((zapret::status(&z), on))
 }
 
 /// Каталог пресетов: (пресет, уже добавлен).
@@ -548,4 +595,19 @@ pub fn recover_after_crash() {
         }
         Ok(Output::Nothing)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Пока карточка связи запускает запрет, остальные кнопки ждут, где бы они ни были.
+    #[test]
+    fn others_wait_while_zapret_is_starting() {
+        let waits = || guard().is_err_and(|e| e.0.contains("запускается запрет"));
+        let covering = COVERING.write().unwrap();
+        assert!(waits());
+        drop(covering);
+        assert!(!waits());
+    }
 }

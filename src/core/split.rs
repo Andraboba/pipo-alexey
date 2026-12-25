@@ -1663,13 +1663,17 @@ fn apply_state(d: &Path, zdir: &Path, st: &mut State, ipset_mode: Option<&str>, 
         written.push(name.to_owned());
     }
     let all = zapret::ipset_all(zdir);
-    let before = sha(&all);
+    let copy = lists_dir(zdir).join("ipset-all.txt.backup");
+    let (before, known) = (sha(&all), sha(&copy));
     let mode = ipset_mode.map(str::to_owned).unwrap_or_else(|| zapret::ipset_mode(zdir));
     write_ipset_all(d, zdir, st, &mode, adopt)?;
+    // важны сами списки (в копии адреса есть при любом режиме): режим «Подбор» меняет на время, а потом возвращает
+    if st.applied_at.is_none() || !written.is_empty() || sha(&copy) != known {
+        st.applied_at = Some(super::now());
+    }
     if sha(&all) != before {
         written.push("ipset-all.txt".into());
     }
-    st.applied_at = Some(super::now());
     save_state(d, st)?;
     Ok(written)
 }
@@ -2333,6 +2337,23 @@ mod tests {
         set_ipset_mode_at(&f.d, &f.z, "loaded").unwrap();
         assert!(f.lines("ipset-all.txt").contains(&"198.51.100.0/24".to_owned()));
         assert!(set_ipset_mode_at(&f.d, &f.z, "all").is_err());
+    }
+
+    /// «Подбор» меняет режим и возвращает, «Обновить списки» может не найти нового: правила прежние, и время тоже.
+    #[test]
+    fn applied_at_follows_the_lists() {
+        let f = fx();
+        f.add("203.0.113.0/24", "zapret");
+        let at = f.snap().applied_at;
+        set_ipset_mode_at(&f.d, &f.z, "any").unwrap();
+        set_ipset_mode_at(&f.d, &f.z, "loaded").unwrap();
+        apply_at(&f.d, &f.z, None, None, true).unwrap();
+        assert_eq!(f.snap().applied_at, at);
+        // адрес добавили в режиме «Все» и вернули «По списку»
+        set_ipset_mode_at(&f.d, &f.z, "any").unwrap();
+        f.add("198.51.100.0/24", "zapret");
+        set_ipset_mode_at(&f.d, &f.z, "loaded").unwrap();
+        assert!(f.snap().applied_at > at);
     }
 
     #[test]

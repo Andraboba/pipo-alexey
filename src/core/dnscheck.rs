@@ -487,6 +487,16 @@ pub fn system(name: &str) -> Answer {
     }
 }
 
+/// Настоящий адрес домена. VPN в режиме FakeIP отдаёт вместо него свой 198.18.x.x — тогда спрашиваем по DoH.
+pub fn real_ipv4(name: &str) -> Option<Ipv4Addr> {
+    real_ipv4_with(name, &Net)
+}
+
+fn real_ipv4_with(name: &str, t: &dyn Transport) -> Option<Ipv4Addr> {
+    let pick = |a: Answer| a.ips.iter().filter(|ip| real(ip)).find_map(|ip| ip.parse().ok());
+    pick(t.system(name)).or_else(|| DOH_SERVERS.iter().filter(|s| s.truth).find_map(|s| pick(t.doh(s.addr, name))))
+}
+
 // ---------- анализ ----------
 
 /// адреса, которые никогда не «правда»: FakeIP VPN-клиентов, частные сети, 0.0.0.0
@@ -976,6 +986,18 @@ mod tests {
 
     fn run(f: Fake) -> Report {
         run_with(&[], &f)
+    }
+
+    /// VPN с FakeIP подставляет свой адрес, первый DoH-сервер не открывается — настоящий адрес всё равно находим.
+    #[test]
+    fn real_address_behind_fakeip() {
+        let f = Fake {
+            system: Some(Box::new(|_| Some(ans(&["198.18.0.7"], Some(0))))),
+            doh: Some(Box::new(|url, _| Some(if url.contains("1.1.1.1") { Answer::err("нет ответа") } else { ans(&["203.0.113.9"], Some(0)) }))),
+            ..Default::default()
+        };
+        assert_eq!(real_ipv4_with("beacon.example", &f), Some(Ipv4Addr::new(203, 0, 113, 9)));
+        assert_eq!(real_ipv4_with("beacon.example", &Fake { dead: true, ..Default::default() }), None);
     }
 
     #[test]

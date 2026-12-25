@@ -6,6 +6,7 @@ pub mod api;
 pub mod dnscheck;
 pub mod evolve;
 pub mod gamecheck;
+pub mod gamelink;
 pub mod hosts;
 pub mod jobs;
 pub mod migrate;

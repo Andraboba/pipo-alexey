@@ -9,7 +9,7 @@ pub mod pages;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::core::jobs::{self, Job, Output, State};
+use crate::core::jobs::{self, Job, Kind, Output, State};
 use crate::core::{api, settings, split, updater, Res};
 use crate::ui::gfx::{Color, Icon, Rect};
 use crate::ui::ui::{id, id2, Btn, Ui};
@@ -105,6 +105,8 @@ pub struct App {
     pub updates: Option<updater::Updates>,
     /// задача, за которой следим (уведомление по окончании)
     pub job: Option<Job>,
+    /// каким был запрет перед задачей: «Подбор», «Эволюция» и обновления меняют его на время
+    pub before_job: Option<crate::core::zapret::Status>,
     job_reported: Option<u64>,
     pub restart_needed: bool,
     pub tab: Tab,
@@ -113,6 +115,8 @@ pub struct App {
     busy: Vec<&'static str>,
     pub lamp_menu: Option<(Lamp, Rect)>,
     pub pages: pages::Pages,
+    /// итог проверки связи: закрытое окно и другие задачи его не стирают
+    pub link: pages::link::State,
     pub tour: Option<usize>,
     status_inflight: bool,
     /// окно открыто: заполняются кеши вкладок
@@ -130,6 +134,7 @@ impl App {
             split: None,
             updates: None,
             job: jobs::current(),
+            before_job: None,
             job_reported: None,
             restart_needed: false,
             tab: Tab::Panel,
@@ -138,6 +143,7 @@ impl App {
             busy: Vec::new(),
             lamp_menu: None,
             pages: Default::default(),
+            link: Default::default(),
             tour: None,
             status_inflight: false,
             window_open: false,
@@ -254,13 +260,15 @@ impl App {
     }
 
     pub fn watch(&mut self, job: Job) {
+        self.before_job = self.status.as_ref().map(|s| s.zapret.clone());
         self.job = Some(job);
-        self.dirty = true;
+        self.on_job_event(); // задача могла кончиться раньше, чем мы начали следить
     }
 
-    /// Идёт ли фоновая задача — изменения всё равно отклонятся, кнопки гасим заранее.
+    /// Идёт ли фоновая задача — изменения всё равно отклонятся, кнопки гасим заранее. Пока карточка связи
+    /// перезапускает запрет, тоже: правка в эти секунды не дошла бы до него, а просьба перезапустить стёрлась бы.
     pub fn job_running(&self) -> bool {
-        self.job.as_ref().is_some_and(|j| j.state() == State::Running)
+        self.is_busy("cover-games") || self.job.as_ref().is_some_and(|j| j.state() == State::Running)
     }
 
     /// Задача изменилась (журнал, прогресс или конец).
@@ -276,8 +284,12 @@ impl App {
         }
         self.job_reported = Some(job.id());
         let kind = job.kind();
+        // итог проверки связи и так перед глазами
+        let seen = kind == Kind::GameLink && (job.cancelled() || self.window_open && self.tab == Tab::Games);
         if state == State::Done {
-            self.toast(format!("{}: готово", kind.title()));
+            if !seen {
+                self.toast(format!("{}: готово", kind.title()));
+            }
             if matches!(job.lock().result, Some(Output::Update(_)) | Some(Output::Count(_))) {
                 self.check_updates(true);
             }

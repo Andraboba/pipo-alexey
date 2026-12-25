@@ -12,6 +12,7 @@
 //! не выберут в программе.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::Services::{
@@ -239,6 +240,14 @@ impl GameFilter {
     fn udp_value(&self) -> &str {
         if matches!(self.mode.as_str(), "all" | "udp") { &self.udp } else { GAME_FILTER_OFF_PORT }
     }
+
+    /// Берёт ли фильтр этот порт UDP.
+    pub fn takes_udp(&self, port: u16) -> bool {
+        self.udp_value().split(',').any(|r| {
+            let (a, b) = r.split_once('-').unwrap_or((r, r));
+            a.parse().is_ok_and(|a: u16| a <= port) && b.parse().is_ok_and(|b: u16| port <= b)
+        })
+    }
 }
 
 /// `^[1-9]\d{0,4}$`
@@ -340,6 +349,15 @@ pub fn set_game_filter(zdir: &Path, gf: &GameFilter) -> Res<bool> {
     reconfigure_service(zdir)
 }
 
+/// Стоят ли в команде службы порты UDP из игрового фильтра. service.bat меняет фильтр только в файле, команда остаётся прежней.
+pub fn service_has_filter(gf: &GameFilter) -> bool {
+    service_config().is_some_and(|(_, cmd)| command_has_filter(&cmd, gf))
+}
+
+fn command_has_filter(cmd: &str, gf: &GameFilter) -> bool {
+    plain_args(cmd).iter().any(|a| a.starts_with("--wf-udp") && a.contains(&gf.udp))
+}
+
 /// Игровой фильтр, с которым работает служба; службы нет — из основной папки.
 fn game_filter_in(zdir: &Path, service: Option<&Installed>) -> GameFilter {
     read_game_filter(service.map_or(zdir, |s| &s.zdir))
@@ -347,6 +365,10 @@ fn game_filter_in(zdir: &Path, service: Option<&Installed>) -> GameFilter {
 
 /// Служба может жить по настройкам своей папки, а стратегия, выбранная в программе, берёт их из основной — пишем в обе.
 fn set_game_filter_in(zdir: &Path, service: Option<&Installed>, gf: &GameFilter) -> Res<()> {
+    // стратегии службы может уже не быть в наборе: узнаём об этом, пока ничего не поменяли
+    if let Some(s) = service.filter(|s| !s.name.is_empty()) {
+        build_bin_path_in(&s.zdir, s.kdir.as_deref(), &s.name, gf).map_err(|e| Error(format!("{e}. Выберите стратегию на «Пульте»")))?;
+    }
     write_game_filter(zdir, gf)?;
     match service {
         Some(s) if s.zdir != zdir => write_game_filter(&s.zdir, gf),
@@ -874,6 +896,11 @@ fn installed(zdir: &Path) -> Option<Installed> {
     Some(installed_in(zdir, kinlay0_dir(zdir).as_deref(), registered_strategy()?, cmd))
 }
 
+/// Папка, по спискам и настройкам которой живёт служба: у службы из service.bat kinlay0 она своя.
+pub fn live_dir(zdir: &Path) -> PathBuf {
+    installed(zdir).map_or_else(|| zdir.into(), |s| s.zdir)
+}
+
 /// Стратегия установленной службы — так, как она называется в общем списке.
 pub fn installed_strategy(zdir: &Path) -> Option<String> {
     installed(zdir).map(|s| s.strategy)
@@ -1136,6 +1163,26 @@ pub fn start_service() -> Res<()> {
     if !wait_state("running", Duration::from_secs(10)) {
         bail!("служба не запустилась. {}", why_not_started());
     }
+    *STARTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    Ok(())
+}
+
+/// Когда программа в последний раз запустила службу.
+static STARTED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Сколько ещё ждать, пока winws2 загрузит драйвер и списки: сразу после запуска он ничего не прикрывает.
+pub fn still_loading() -> Duration {
+    let since = STARTED.lock().unwrap_or_else(|e| e.into_inner()).map(|t| t.elapsed());
+    since.and_then(|t| Duration::from_secs(3).checked_sub(t)).unwrap_or_default()
+}
+
+/// Подождать, пока winws2 загрузит драйвер и списки. Службу он называет запущенной раньше, а споткнувшись на них, гаснет:
+/// тогда говорим почему.
+pub fn settle() -> Res<()> {
+    std::thread::sleep(still_loading());
+    if state().as_deref() != Some("running") {
+        bail!("служба запустилась и сразу остановилась. {}", why_not_started());
+    }
     Ok(())
 }
 
@@ -1161,7 +1208,7 @@ fn why_not_started() -> String {
                 parts.push(format!("winws завершился с кодом {}:\n{tail}", out.code));
             }
         }
-        Ok(None) => parts.push("Сам winws с этими параметрами работает — служба просто не успела ответить. Нажмите «Запустить» ещё раз.".into()),
+        Ok(None) => parts.push("Сам winws с этими параметрами работает. Попробуйте ещё раз.".into()),
         Err(e) => parts.push(e.to_string()),
     }
     parts.join("\n")
@@ -1269,7 +1316,7 @@ fn packs_in(zdir: &Path, kdir: Option<&Path>) -> Vec<Pack> {
 }
 
 /// Всё о запрете для окна (как zapret.status() в Python).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Status {
     pub dir: String,
     /// есть хотя бы один рабочий набор стратегий
@@ -1438,6 +1485,35 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% 
 
     fn tag(s: &str) -> String {
         s.to_owned() + KINLAY_TAG
+    }
+
+    #[test]
+    fn game_filter_takes_ports() {
+        for (mode, udp, want) in [
+            ("all", DEFAULT_GAME_RANGE, true),
+            ("udp", DEFAULT_GAME_RANGE, true),
+            ("tcp", DEFAULT_GAME_RANGE, false),
+            ("disabled", DEFAULT_GAME_RANGE, false),
+            ("all", "1024-7769,7771-65535", false),
+            ("all", "443,7770", true),
+            ("all", "30000-65535", false),
+        ] {
+            assert_eq!(gf(mode, DEFAULT_GAME_RANGE, udp).takes_udp(7770), want, "{mode} {udp}");
+        }
+    }
+
+    /// service.bat меняет фильтр только в файле: служба, поставленная раньше, помнит команду с прежними портами.
+    #[test]
+    fn stale_filter_in_service_command() {
+        let f = fx();
+        let of = |mode: &str| build_bin_path_in(&f.z, None, "general", &gf(mode, DEFAULT_GAME_RANGE, DEFAULT_GAME_RANGE)).unwrap();
+        let on = gf("all", DEFAULT_GAME_RANGE, DEFAULT_GAME_RANGE);
+        assert!(!command_has_filter(&of("disabled"), &on));
+        assert!(!command_has_filter(&of("tcp"), &on));
+        assert!(command_has_filter(&of("all"), &on));
+        assert!(command_has_filter(&of("udp"), &on));
+        // при запуске такую команду никто не пересобирает
+        assert_eq!(command_state(&f.z, None, "general", &of("disabled")), CommandState::Fine);
     }
 
     #[test]
@@ -1898,6 +1974,18 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% 
         // списков в команде нет — сказать нечего
         assert_eq!(problem(""), None);
         assert_eq!(problem(r#""C:\Other\bin\winws2.exe" --chdir --filter-tcp=443"#), None);
+    }
+
+    /// Стратегии службы в наборе больше нет: фильтр не переключаем и говорим, что делать.
+    #[test]
+    fn filter_waits_for_the_strategy() {
+        let f = fx();
+        let (was, new) = (read_game_filter(&f.z), gf("udp", DEFAULT_GAME_RANGE, "40000-41000"));
+        let set = |name: &str| set_game_filter_in(&f.z, Some(&service(&f, name, &bat_command(&f.z))), &new).map_err(|e| e.0);
+        assert_eq!(set("general (GONE)"), Err("нет стратегии «general (GONE)». Выберите стратегию на «Пульте»".into()));
+        assert_eq!(read_game_filter(&f.z), was);
+        assert_eq!(set("general"), Ok(()));
+        assert_eq!(read_game_filter(&f.z), new);
     }
 
     /// Режим YouTube WS такой службы — тоже из папки kinlay0: выключен там — не жалуемся и не включаем заново.

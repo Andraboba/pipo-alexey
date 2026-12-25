@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::app::App;
 use crate::core::gamecheck::{Findings, Missing, Way};
-use crate::core::jobs::{Kind, Output, State as JState};
+use crate::core::jobs::{Job, Kind, Output, State as JState};
 use crate::core::{api, presets};
 use crate::core::split::{self, ProfilePatch, ProfileView};
 use crate::ui::gfx::{Icon, Rect};
@@ -23,6 +23,8 @@ pub struct Form {
 /// Разбор проверки подсетей: что выбрали в карточке. Сам отчёт лежит в задаче.
 #[derive(Default)]
 struct Check {
+    /// последняя проверка: другая задача её не стирает
+    last: Option<Job>,
     job: u64,
     closed: bool,
     /// программа, выбранная вручную, и её разбор
@@ -90,6 +92,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
             y = inline_banner(ui, x, y, w, &msgs.join("\n"), ui.th.red_soft) + gap;
         }
     }
+    y = card(app, ui, x, y, w, super::link::draw) + gap;
 
     // профили
     let profiles = app.split.as_ref().map(|s| s.profiles.clone()).unwrap_or_default();
@@ -398,21 +401,24 @@ fn profile(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) 
 
 fn start_check(app: &mut App, pid: &str) {
     let pid = pid.to_owned();
-    app.run("game-check", move || api::game_check(&pid), |app, j| app.watch(j));
+    app.run("game-check", move || api::game_check(&pid), |app, j| {
+        app.pages.games.check.last = Some(j.clone());
+        app.watch(j);
+    });
 }
 
 /// Проверка подсетей в карточке игры: ожидание, пока слушаем сеть, потом что нашлось.
 fn check(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) -> i32 {
     let th = ui.th;
     let pr = &p.profile;
-    let Some(job) = app.job.clone().filter(|j| j.kind() == Kind::GameCheck) else { return y };
+    let Some(job) = app.pages.games.check.last.clone().or_else(|| app.job.clone()).filter(|j| j.kind() == Kind::GameCheck) else { return y };
     let (state, report, last) = {
         let g = job.lock();
         let Some(Output::GameCheck(r)) = &g.result else { return y };
         (g.state, r.clone(), g.log.last().map(|l| l.text.clone()).unwrap_or_default())
     };
     if app.pages.games.check.job != job.id() {
-        app.pages.games.check = Check { job: job.id(), ..Default::default() };
+        app.pages.games.check = Check { last: Some(job.clone()), job: job.id(), ..Default::default() };
     }
     if report.profile_id != pr.id || app.pages.games.check.closed || state == JState::Error {
         return y;

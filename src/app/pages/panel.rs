@@ -6,7 +6,7 @@ use crate::core::zapret::KINLAY_TAG;
 use crate::ui::gfx::{Icon, Rect};
 use crate::ui::ui::{id, Btn, Item, Ui};
 
-use super::{card, card_pair, cols2, domains, fmt, hint, inline_banner, kv, label, nets, title, two_cols, GAP};
+use super::{card, card_pair, cols2, domains, fmt, hint, inline_banner, kv, label, lights, nets, title, two_cols, GAP};
 
 #[derive(Default)]
 pub struct State {
@@ -17,25 +17,27 @@ pub struct State {
 pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let gap = ui.px(GAP);
     let mut y = card(app, ui, x, y, w, engine) + gap;
+    y = card(app, ui, x, y, w, lights::draw) + gap;
     y = card(app, ui, x, y, w, routes) + gap;
     y = card_pair(app, ui, x, y, w, games, ipset) + gap;
     card(app, ui, x, y, w, tg_mini)
 }
 
-/// Большая лампа 44 px.
+/// Большая лампа 44 px, small — 32. half — «частично»: бледно-зелёная, как в «Подборе».
 pub fn big_lamp(ui: &mut Ui, x: i32, y: i32, state: &str, small: bool) {
     let th = ui.th;
     let c = match state {
-        "green" => th.green,
+        "green" | "half" => th.green,
         "amber" => th.amber,
         "red" => th.red,
         _ => th.faint,
     };
+    let dot = if state == "half" { c.with_alpha(0.4) } else { c };
     let d = ui.px(if small { 32.0 } else { 44.0 });
     let r = d / 2;
     ui.circle(x + r, y + r, r, c.with_alpha(0.32).over(th.line.over(th.panel)));
-    ui.circle(x + r, y + r, r - ui.px(1.0).max(1), c.with_alpha(0.12).over(th.raised));
-    ui.circle(x + r, y + r, ui.px(if small { 6.0 } else { 8.0 }), c);
+    ui.circle(x + r, y + r, r - ui.px(1.0).max(1), dot.with_alpha(0.12).over(th.raised));
+    ui.circle(x + r, y + r, ui.px(if small { 6.0 } else { 8.0 }), dot);
 }
 
 fn engine(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {

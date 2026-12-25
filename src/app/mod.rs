@@ -117,6 +117,8 @@ pub struct App {
     pub pages: pages::Pages,
     /// итог проверки связи: закрытое окно и другие задачи его не стирают
     pub link: pages::link::State,
+    /// что сейчас работает: прежний итог виден и после того, как окно закрыли и открыли
+    pub lights: pages::lights::State,
     pub tour: Option<usize>,
     status_inflight: bool,
     /// окно открыто: заполняются кеши вкладок
@@ -144,6 +146,7 @@ impl App {
             lamp_menu: None,
             pages: Default::default(),
             link: Default::default(),
+            lights: Default::default(),
             tour: None,
             status_inflight: false,
             window_open: false,
@@ -225,6 +228,7 @@ impl App {
                     app.dirty = true;
                 }
                 app.status = Some(s);
+                pages::lights::on_status(app);
             }));
         });
     }
@@ -271,6 +275,11 @@ impl App {
         self.is_busy("cover-games") || self.job.as_ref().is_some_and(|j| j.state() == State::Running)
     }
 
+    /// Запрет сейчас запускают или останавливают: с «Пульта», из полосы вверху, из меню лампы или карточки связи.
+    pub fn zapret_busy(&self) -> bool {
+        ["zapret", "restart", "lamp", "cover-games"].iter().any(|key| self.is_busy(key))
+    }
+
     /// Задача изменилась (журнал, прогресс или конец).
     pub fn on_job_event(&mut self) {
         self.dirty = true;
@@ -308,6 +317,7 @@ impl App {
     pub fn on_open(&mut self) {
         self.window_open = true;
         self.settings = settings::load();
+        self.lights.ask();
         self.refresh_status();
         self.load_split();
         if self.updates.is_none() {
@@ -358,7 +368,7 @@ impl App {
 }
 
 fn same_status(a: &api::Status, b: &api::Status) -> bool {
-    a.admin == b.admin && a.zapret == b.zapret && a.tg == b.tg
+    a.admin == b.admin && a.zapret == b.zapret && a.tg == b.tg && a.scene == b.scene
 }
 
 // ---------- человеческое состояние ----------

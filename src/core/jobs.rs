@@ -43,6 +43,14 @@ impl Kind {
         }
     }
 
+    /// Останавливает ли задача запрет, чтобы потом вернуть: что работает в это время, ни о чём не говорит.
+    pub fn stops_zapret(self) -> bool {
+        match self {
+            Kind::Scan | Kind::Evolve | Kind::Zapret | Kind::Kinlay0 | Kind::Recover | Kind::Migrate => true,
+            Kind::Tg | Kind::Ipset | Kind::Asn | Kind::GameCheck | Kind::GameLink => false,
+        }
+    }
+
     /// Заголовок для уведомлений и консоли.
     pub fn title(self) -> &'static str {
         match self {

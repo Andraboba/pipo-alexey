@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{RwLock, TryLockError};
 
 use super::jobs::{self, Job, Kind, Output};
-use super::{dnscheck, evolve, gamecheck, gamelink, hosts, net, netwatch, presets, scan, settings, split, suspend, tgproxy, updater, winutil, zapret, Error, Res};
+use super::{dnscheck, evolve, gamecheck, gamelink, hosts, lights, net, netwatch, presets, scan, settings, split, suspend, tgproxy, updater, winutil, zapret, Error, Res};
 use crate::bail;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -21,12 +21,19 @@ pub struct Status {
     pub admin: bool,
     pub zapret: zapret::Status,
     pub tg: tgproxy::Status,
+    /// от чего зависит светофор «Пульта»
+    pub scene: lights::Scene,
 }
 
 /// Состояние запрета и прокси. Обращается к службам и диску — не из потока окна.
 pub fn status() -> Status {
     let z = settings::zapret_dir();
-    Status { admin: winutil::is_admin(), zapret: zapret::status(&z), tg: tgproxy::status() }
+    Status { admin: winutil::is_admin(), zapret: zapret::status(&z), tg: tgproxy::status(), scene: lights::Scene::now() }
+}
+
+/// Что на самом деле работает сейчас. Только проверяет: ни прав, ни отсутствия задач не нужно.
+pub fn light(what: lights::What, with: lights::Scene) -> Option<lights::Fact> {
+    lights::check(&zdir(), what, with)
 }
 
 fn zdir() -> PathBuf {

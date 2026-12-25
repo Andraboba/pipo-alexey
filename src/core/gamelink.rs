@@ -59,7 +59,7 @@ pub struct Report {
     pub cover: Cover,
     /// новый разговор сразу после проверки идёт; нет — пропала сама связь
     pub online: bool,
-    /// программы сейчас ходят через VPN, а проверка — мимо него
+    /// программы сейчас ходят через VPN; проверка по кнопке — мимо него
     pub vpn: bool,
     pub at: f64,
 }
@@ -219,25 +219,39 @@ impl Report {
     }
 }
 
-/// Проверить связь: около 15 секунд, а если замолчали все разом — вдвое дольше. Отчёт в задаче пополняется с каждым пакетом.
+/// Проверить связь мимо VPN: около 15 секунд, а если замолчали все разом — вдвое дольше. Отчёт в задаче пополняется
+/// с каждым пакетом.
 pub fn run(zdir: &Path, job: &Job) -> Res<Output> {
-    let found = beacons(job);
-    if job.cancelled() {
-        return Ok(Output::Nothing);
+    let r = check(zdir, true, &|| !job.cancelled(), &|r| job.set_result(Output::GameLink(Arc::new(r))))?;
+    Ok(r.map_or(Output::Nothing, |r| Output::GameLink(Arc::new(r))))
+}
+
+/// То же той дорогой, какой игры идут сейчас: включён VPN — через него, и vpn в отчёте говорит об этом.
+/// go_on — проверять ли дальше; None — остановили, не начав.
+pub fn run_as_is(zdir: &Path, go_on: &dyn Fn() -> bool) -> Res<Option<Report>> {
+    check(zdir, false, go_on, &|_| ())
+}
+
+fn check(zdir: &Path, past_vpn: bool, go_on: &dyn Fn() -> bool, show: &dyn Fn(Report)) -> Res<Option<Report>> {
+    let found = beacons(go_on);
+    if !go_on() {
+        return Ok(None);
     }
     let Some(&(_, first)) = found.first() else { bail!("не удалось узнать адреса серверов Amazon. Проверьте интернет") };
     // к каждому серверу два обычных разговора и один с подделкой
     let talks: Vec<Talk> = found.iter().flat_map(|&(_, ip)| [false, false, true].map(|faked| Talk { to: SocketAddrV4::new(ip, PORT), faked })).collect();
     // Ответит ли хоть кто-нибудь. Первые ответы может съесть всплеск подделок запрета, поэтому спрашиваем, пока не ответят.
     let answers = |from| {
-        let quiet = |f: &[&Flow]| !job.cancelled() && f[0].len() < 2 * WARMUP && f.iter().all(|f| f.iter().all(Option::is_none));
+        let quiet = |f: &[&Flow]| go_on() && f[0].len() < 2 * WARMUP && f.iter().all(|f| f.iter().all(Option::is_none));
         converse(from, &talks, &[], GAP, quiet).is_ok_and(|f| f.iter().flatten().any(Option::is_some))
     };
-    let (from, vpn) = match exit(&winutil::cards_to(first), winutil::card_for(first)) {
-        None => bail!("не нашлось сетевой карты с выходом в интернет. Если включён VPN, выключите его и повторите"),
-        Some(Exit::Past(ip)) => (ip, true),
-        Some(Exit::Dialup(ip)) if answers(ip) => (ip, true),
-        Some(Exit::Dialup(_) | Exit::Usual) => (Ipv4Addr::UNSPECIFIED, false),
+    let road = past_vpn.then(|| exit(&winutil::cards_to(first), winutil::card_for(first)));
+    let (from, vpn) = match road {
+        None => (Ipv4Addr::UNSPECIFIED, through_vpn(first)), // какой ходят игры, такой и проверяем
+        Some(None) => bail!("не нашлось сетевой карты с выходом в интернет. Если включён VPN, выключите его и повторите"),
+        Some(Some(Exit::Past(ip))) => (ip, true),
+        Some(Some(Exit::Dialup(ip))) if answers(ip) => (ip, true),
+        Some(Some(Exit::Dialup(_) | Exit::Usual)) => (Ipv4Addr::UNSPECIFIED, false),
     };
     let setup = Setup::of(&zapret::status(zdir));
     let lists = Lists::load(&zapret::live_dir(zdir));
@@ -251,12 +265,12 @@ pub fn run(zdir: &Path, job: &Job) -> Res<Output> {
     let fake = game_fake(&zapret::strategy_pack(zdir, setup.strategy.as_deref().unwrap_or_default()));
     let attempt = || {
         let flows = converse(from, &talks, &fake, GAP, |f| {
-            job.set_result(Output::GameLink(Arc::new(report(f))));
-            !job.cancelled()
+            show(report(f));
+            go_on()
         });
         flows.map(|f| report(&f.iter().collect::<Vec<_>>()))
     };
-    Ok(Output::GameLink(Arc::new(confirmed(attempt, || !job.cancelled() && answers(from))?)))
+    confirmed(attempt, || go_on() && answers(from)).map(Some)
 }
 
 /// Замолчали все, даже с подделкой: рвёт провайдер или подвела сама связь? Новый разговор не идёт — она пропала.
@@ -277,7 +291,7 @@ fn confirmed(mut attempt: impl FnMut() -> Res<Report>, mut online: impl FnMut() 
 }
 
 /// Адреса маяков; каких не нашлось — тех нет. Если DNS мёртв, поиск тянется почти минуту — столько не ждём.
-fn beacons(job: &Job) -> Vec<(&'static str, Ipv4Addr)> {
+fn beacons(go_on: &dyn Fn() -> bool) -> Vec<(&'static str, Ipv4Addr)> {
     let (tx, rx) = mpsc::channel();
     for (i, (_, host)) in BEACONS.into_iter().enumerate() {
         let tx = tx.clone();
@@ -286,7 +300,7 @@ fn beacons(job: &Job) -> Vec<(&'static str, Ipv4Addr)> {
     drop(tx);
     let mut found = [None; BEACONS.len()];
     let until = Instant::now() + Duration::from_secs(8);
-    while !job.cancelled() && Instant::now() < until {
+    while go_on() && Instant::now() < until {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok((i, ip)) => found[i] = ip,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -323,6 +337,16 @@ fn exit(cards: &[NetCard], best: Option<u32>) -> Option<Exit> {
         (Some(c), Some(o)) if c.kind == PPP || !o.real => Some(Exit::Dialup(o.ip)),
         (_, o) => o.map(|o| Exit::Past(o.ip)),
     }
+}
+
+/// Идёт ли к этому адресу через VPN всё, что Windows шлёт сейчас.
+pub fn through_vpn(ip: Ipv4Addr) -> bool {
+    behind_vpn(&winutil::cards_to(ip), winutil::card_for(ip))
+}
+
+/// VPN или так подключает провайдер, не понять — считаем, что VPN: зря похвалить запрет хуже.
+fn behind_vpn(cards: &[NetCard], best: Option<u32>) -> bool {
+    best.is_some() && exit(cards, best) != Some(Exit::Usual)
 }
 
 /// Подделка, которой этот набор стратегий прикрывает игры. Нет её (набор не установлен) — запрос STUN: разговор,
@@ -555,6 +579,23 @@ mod tests {
             ("сети нет", vec![], 0, None),
         ] {
             assert_eq!(exit(&cards, Some(best)), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn vpn_on_the_way_of_games() {
+        let (ethernet, ppp, tun) = (6, 23, 53);
+        let cable = card(20, ethernet, true, 25);
+        for (name, cards, best, want) in [
+            ("VPN нет", vec![cable.clone()], Some(20), false),
+            ("TUN", vec![card(34, tun, false, 0), cable.clone()], Some(34), true),
+            ("TUN включён, но до Amazon не через него", vec![card(34, tun, false, 90), cable.clone()], Some(20), false),
+            ("PPP: VPN или провайдер, не понять — запрет зря не хвалим", vec![card(40, ppp, false, 1), cable.clone()], Some(40), true),
+            ("PPPoE", vec![card(40, ppp, false, 30)], Some(40), false),
+            ("VPN забрал все маршруты", vec![card(34, tun, false, 0)], Some(34), true),
+            ("сети нет", vec![], None, false),
+        ] {
+            assert_eq!(behind_vpn(&cards, best), want, "{name}");
         }
     }
 

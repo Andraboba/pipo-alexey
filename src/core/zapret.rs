@@ -54,12 +54,15 @@ pub fn winws_exe(root: &Path) -> PathBuf {
     root.join("bin").join(WINWS_EXE)
 }
 
+/// Процессы запрета: нынешний и от zapret 1.
+pub const PROCESSES: [&str; 2] = [WINWS_EXE, LEGACY_EXE];
+
 pub fn winws_running() -> bool {
-    [WINWS_EXE, LEGACY_EXE].iter().any(|e| winutil::process_running(e))
+    PROCESSES.iter().any(|e| winutil::process_running(e))
 }
 
 pub fn kill_winws() {
-    for exe in [WINWS_EXE, LEGACY_EXE] {
+    for exe in PROCESSES {
         if winutil::process_running(exe) {
             winutil::kill_process(exe);
         }

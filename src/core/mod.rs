@@ -9,6 +9,7 @@ pub mod gamecheck;
 pub mod gamelink;
 pub mod hosts;
 pub mod jobs;
+pub mod lights;
 pub mod migrate;
 pub mod net;
 pub mod netwatch;

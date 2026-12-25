@@ -74,6 +74,11 @@ impl CheckRes {
         self.score > UNSUPPORTED_SCORE * self.detail.matches(UNSUPPORTED).count() as f64
     }
 
+    /// Сайт открылся и curl по всем версиям TLS, какие умеет сам, и браузеру.
+    pub fn whole(&self) -> bool {
+        self.points() >= 1.0 - UNSUPPORTED_SCORE
+    }
+
     /// curl сайт открыл, а браузер бы не дождался: рукопожатие его размера не прошло или тянулось
     /// HELLO_TIMEOUT_MS и дольше.
     pub fn stuck(&self) -> bool {

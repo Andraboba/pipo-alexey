@@ -12,7 +12,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Globalization::{GetOEMCP, MultiByteToWideChar};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -34,7 +34,7 @@ use windows_sys::Win32::System::Registry::{
     RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
 
@@ -304,6 +304,23 @@ pub(crate) fn process_path(pid: u32) -> Option<String> {
         let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n);
         CloseHandle(h);
         (ok != 0).then(|| String::from_utf16_lossy(&buf[..n as usize]))
+    }
+}
+
+/// Когда запущен процесс, мс с 1970 года; None — процесса уже нет или он защищён.
+pub(crate) fn process_started(pid: u32) -> Option<u64> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let (mut started, mut rest) = (FILETIME::default(), [FILETIME::default(); 3]);
+        let [exited, kernel, user] = &mut rest;
+        let ok = GetProcessTimes(h, &mut started, exited, kernel, user);
+        CloseHandle(h);
+        // Windows считает сотни наносекунд с 1601 года
+        let ms = (u64::from(started.dwHighDateTime) << 32 | u64::from(started.dwLowDateTime)) / 10_000;
+        (ok != 0).then(|| ms.saturating_sub(11_644_473_600_000))
     }
 }
 
@@ -731,6 +748,15 @@ mod tests {
         unsafe {
             windows_sys::Win32::System::Registry::RegDeleteKeyW(HKEY_CURRENT_USER, wide(&key).as_ptr());
         }
+    }
+
+    #[test]
+    fn own_process_started_recently() {
+        let now = (crate::core::now() * 1000.0) as u64;
+        let at = process_started(std::process::id()).unwrap();
+        assert!(at <= now && now - at < 3_600_000, "{at} {now}");
+        assert_eq!(process_started(std::process::id()), Some(at));
+        assert_eq!(process_started(u32::MAX), None);
     }
 
     #[test]

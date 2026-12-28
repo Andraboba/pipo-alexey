@@ -571,8 +571,17 @@ fn scan_targets(z: &Path, ids: &[String], custom: &str, dpi: bool) -> Res<Vec<sc
     Ok(out)
 }
 
+/// Через VPN открыто всё, и стратегии при нём не отличить одну от другой.
+pub fn without_vpn() -> Res<()> {
+    if lights::opened_by_vpn() {
+        bail!("Сейчас включён VPN, через него открыто всё, и стратегии не отличить одну от другой. Выключите его и попробуйте снова");
+    }
+    Ok(())
+}
+
 pub fn scan_run(strategies: Vec<String>, target_ids: &[String], custom: &str, dpi: bool) -> Res<Job> {
     change()?;
+    without_vpn()?;
     let z = zdir();
     let targets = scan_targets(&z, target_ids, custom, dpi)?;
     if targets.is_empty() {
@@ -611,6 +620,7 @@ pub fn evolve_info() -> EvolveInfo {
 
 pub fn evolve_run(target_ids: &[String], custom: &str, dpi: bool, hours: f64, resume: bool) -> Res<Job> {
     change()?;
+    without_vpn()?;
     if !(0.05..=12.0).contains(&hours) {
         bail!("время поиска: от 3 минут до 12 часов");
     }

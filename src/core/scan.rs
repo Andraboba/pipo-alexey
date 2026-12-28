@@ -983,6 +983,8 @@ struct Deps<'a> {
     tricks: &'a dyn Fn(&str) -> Tricks,
     start: &'a dyn Fn(&str) -> Res<Option<Child>>,
     stop: &'a dyn Fn(Option<Child>),
+    /// включён VPN, через который открыто всё
+    vpn: &'a dyn Fn() -> bool,
     save: &'a dyn Fn(&ScanResult) -> Res<()>,
     last: &'a dyn Fn() -> Option<ScanResult>,
 }
@@ -1060,6 +1062,10 @@ fn scan_body(job: &Job, res: &mut ScanResult, d: &Deps) -> Res<()> {
             Ok(proc) => {
                 let results = check_with(d, &res.targets, &strategy);
                 (d.stop)(proc);
+                if (d.vpn)() {
+                    job.error("Включился VPN, через него открыто всё, и остальные стратегии проверить не вышло. Выключите его и начните подбор снова");
+                    break;
+                }
                 let row = &mut res.rows[i];
                 row.score = py_round(results.values().map(CheckRes::points).sum(), 2);
                 row.ms = Some(results.values().map(|r| r.ms).sum());
@@ -1079,7 +1085,7 @@ fn scan_body(job: &Job, res: &mut ScanResult, d: &Deps) -> Res<()> {
     }
 
     let mut stopped = false;
-    for row in res.rows.iter_mut().filter(|r| r.state == "pending") {
+    for row in res.rows.iter_mut().filter(|r| ["pending", "running"].contains(&r.state.as_str())) {
         row.state = "skipped".into(); // остановили раньше — в сохранённом результате не «в очереди»
         stopped = true;
     }
@@ -1156,6 +1162,7 @@ pub fn run_scan(job: &Job, zdir: &Path, strategies: &[String], targets: Vec<Targ
             tricks: &|s| zapret::build_args(zdir, s, &zapret::read_game_filter(zdir)).map_or(Tricks::ONE, |a| zapret::tricks(&a)),
             start: &|s| start_winws(zdir, s).map(Some),
             stop: &stop_winws,
+            vpn: &super::lights::opened_by_vpn,
             save: &save_last,
             last: &load_last,
         };
@@ -1736,6 +1743,8 @@ mod tests {
         tricks: Option<Tricks>,
         /// после которой проверки нажали «Остановить»
         stop_after: Option<usize>,
+        /// во время которой проверки включили VPN
+        vpn_at: Option<usize>,
         last: Option<ScanResult>,
     }
 
@@ -1769,6 +1778,7 @@ mod tests {
             tricks: &|s| w.tricks.filter(|_| s == "general (ALT)").unwrap_or(Tricks::ONE),
             start: &|s| if w.start_fail.contains(&s) { Err(Error("winws завершился с кодом 1".into())) } else { Ok(None) },
             stop: &|_| {},
+            vpn: &|| w.vpn_at.is_some_and(|n| asked.borrow().len() >= n),
             save: &|r| {
                 *saved.borrow_mut() = Some(r.clone());
                 Ok(())
@@ -1801,6 +1811,18 @@ mod tests {
         // доведённый до конца заменяет прошлый, даже если проверил меньше: столько стратегий и выбрали
         let r = run_in(World { checks: vec![ab(0.0, 1.0), ab(1.0, 1.0)], start_fail: &["general"], last: Some(full), ..Default::default() });
         assert!(r.saved.is_some());
+    }
+
+    #[test]
+    fn strategies_measured_through_vpn_do_not_count() {
+        let (full, ..) = run_with(vec![ab(0.0, 1.0), ab(1.0, 0.0), ab(1.0, 1.0)], &[]);
+        // VPN включили на второй стратегии: через него открылось всё, но лучшей она не станет
+        let half = || World { checks: vec![ab(0.0, 1.0), ab(1.0, 0.0), ab(1.0, 1.0)], vpn_at: Some(3), ..Default::default() };
+        let r = run_in(half());
+        assert_eq!(r.res.rows.iter().map(|r| r.state.as_str()).collect::<Vec<_>>(), ["done", "skipped"]);
+        assert!(r.job.lock().log.iter().any(|l| l.level == super::super::jobs::Level::Error && l.text.contains("VPN")));
+        // и прошлый, доведённый до конца, на диске не сотрёт
+        assert!(run_in(World { last: Some(full), ..half() }).saved.is_none());
     }
 
     #[test]

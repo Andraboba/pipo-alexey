@@ -302,6 +302,9 @@ fn bar(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, job: Option<&Job>, ru
 }
 
 fn start(app: &mut App, n_t: usize, n_s: usize, minutes: usize) {
+    if let Err(why) = api::without_vpn() {
+        return app.toast_err(why.0);
+    }
     let z = app.status.as_ref().map(|s| s.zapret.clone());
     let running = z.as_ref().is_some_and(|z| z.service.as_deref() == Some("running"));
     let bat = z.as_ref().is_some_and(|z| !running && z.winws_running);

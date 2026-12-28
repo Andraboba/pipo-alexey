@@ -28,6 +28,7 @@ use serde::ser::{SerializeMap, SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::jobs::{Job, Output};
+use super::lights::opened_by_vpn;
 use super::lineage::Tree;
 use super::scan::{self, latency_penalty, py_round, py_round_int, CheckRes, Target};
 use super::{settings, split, suspend, winutil, zapret, Error, Res, Rng};
@@ -490,6 +491,7 @@ pub const ELITE: usize = 4;
 /// Сколько раз перепроверить лучшего, прежде чем верить ему.
 pub const RETESTS: usize = 3;
 pub const NET_WAIT: f64 = 60.0;
+const VPN_WAIT: f64 = 3.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cand {
@@ -766,6 +768,8 @@ pub struct Params<'a> {
     /// JSON состояния (data\evolve-state.json) после каждого поколения
     pub save: Option<Box<dyn FnMut(&str) -> Res<()> + 'a>>,
     pub net_ok: Option<Box<dyn FnMut() -> bool + 'a>>,
+    /// включён VPN, через который открыто всё: любой вариант показался бы идеальным
+    pub vpn: Box<dyn FnMut() -> bool + 'a>,
     pub rng: Rng,
     pub now: Box<dyn FnMut() -> f64 + 'a>,
     pub sleep: Box<dyn FnMut(f64) + 'a>,
@@ -791,6 +795,7 @@ impl<'a> Params<'a> {
             state: None,
             save: None,
             net_ok: None,
+            vpn: Box::new(|| false),
             rng: Rng::new(),
             now: Box::new(super::now),
             sleep: Box::new(|s| std::thread::sleep(Duration::from_secs_f64(s.max(0.0)))),
@@ -799,6 +804,31 @@ impl<'a> Params<'a> {
             domains: Vec::new(),
             blobs: None,
             targets: Vec::new(),
+        }
+    }
+}
+
+/// Из-за чего поиск ждёт.
+#[derive(Clone, Copy)]
+enum Hindrance {
+    Vpn,
+    Offline,
+}
+
+impl Hindrance {
+    /// Что сказать, когда поиск встал и когда пошёл дальше.
+    fn about(self) -> (&'static str, &'static str) {
+        match self {
+            Hindrance::Vpn => ("Включён VPN, через него открыто всё. Поиск ждёт, пока вы его выключите", "VPN выключен, продолжаю"),
+            Hindrance::Offline => ("Похоже, пропал интернет — жду и проверю этот вариант заново", "Интернет вернулся, продолжаю"),
+        }
+    }
+
+    /// Через сколько секунд посмотреть снова: VPN видно сразу, а интернет проверяют запросами.
+    fn pause(self) -> f64 {
+        match self {
+            Hindrance::Vpn => VPN_WAIT,
+            Hindrance::Offline => NET_WAIT,
         }
     }
 }
@@ -843,6 +873,15 @@ impl Engine<'_, '_> {
         }
     }
 
+    /// Почему замеру нельзя верить. doubt — он похож на пропавший интернет: проверить и его.
+    fn hindrance(&mut self, doubt: bool) -> Option<Hindrance> {
+        if (self.p.vpn)() {
+            return Some(Hindrance::Vpn);
+        }
+        let offline = doubt && self.p.net_ok.as_mut().is_some_and(|ok| !ok());
+        offline.then_some(Hindrance::Offline)
+    }
+
     fn run_one(&mut self, k: &str) {
         let Some(&i) = self.index.get(k) else { return };
         self.show(i);
@@ -859,15 +898,18 @@ impl Engine<'_, '_> {
             let ctl = self.grader.controls();
             let vals = aligned(&self.ids, &res);
             let suspicious = !res.values().any(|v| *v != 0.0) || ctl.iter().any(|&t| vals[t] == 0.0);
-            if self.p.net_ok.is_some() && !ctl.is_empty() && suspicious && !(self.p.net_ok.as_mut().unwrap())() {
-                self.job.warn("Похоже, пропал интернет — жду и проверю этот вариант заново");
-                while !self.out_of_time() && !(self.p.net_ok.as_mut().unwrap())() {
-                    (self.p.sleep)(NET_WAIT);
+            let doubt = suspicious && !ctl.is_empty();
+            if let Some(first) = self.hindrance(doubt) {
+                let (wait, go_on) = first.about();
+                self.job.warn(wait);
+                while !self.out_of_time() {
+                    let Some(now) = self.hindrance(!ctl.is_empty()) else { break };
+                    (self.p.sleep)(now.pause());
                 }
                 if self.out_of_time() {
                     return; // остаётся с прежними оценками, а без них продолжение начнёт с него
                 }
-                self.job.say("Интернет вернулся, продолжаю");
+                self.job.say(go_on);
                 continue;
             }
             let c = &mut self.pool[i].1;
@@ -1459,22 +1501,17 @@ pub fn run_evolve(job: &Job, zdir: &Path, targets: Vec<Target>, hours: f64, resu
             "Служба: {} — на время эволюции остановлена, потом вернётся",
             was.service.as_deref().unwrap_or("не установлена")
         ));
+        job.say("Прогон без запрета — что заблокировано");
+        let base = scan::check_all(&targets, &payload);
+        if !control_targets.iter().any(|t| base.get(&t.id).is_some_and(|r| r.score > 0.0)) {
+            bail!("без запрета не открываются даже ya.ru и vk.com — похоже, нет интернета");
+        }
+        if state.as_ref().or(old.as_ref()).is_some_and(|st| open_without_zapret(st, &base)) {
+            bail!("без запрета открывается почти всё, что чинил прошлый поиск: похоже, включён VPN. Выключите его и продолжите поиск");
+        }
         let baseline: Vec<(String, f64)> = match &state {
-            Some(st) => st.baseline.0.clone(),
-            None => {
-                job.say("Прогон без запрета — что заблокировано");
-                let base = scan::check_all(&targets, &payload);
-                let baseline: Vec<(String, f64)> =
-                    targets.iter().filter_map(|t| base.get(&t.id).map(|r| (t.id.clone(), r.score))).collect();
-                let get = |id: &str| baseline.iter().find(|(k, _)| k == id).map(|(_, v)| *v).unwrap_or(0.0);
-                if !control_targets.iter().any(|t| get(&t.id) > 0.0) {
-                    bail!("без запрета не открываются даже ya.ru и vk.com — похоже, нет интернета");
-                }
-                if old.as_ref().is_some_and(|st| open_without_zapret(st, &base)) {
-                    bail!("без запрета открывается почти всё, что чинил прошлый поиск: похоже, включён VPN. Выключите его и продолжите поиск");
-                }
-                baseline
-            }
+            Some(st) => st.baseline.0.clone(), // с новой меркой прежние оценки были бы несравнимы
+            None => targets.iter().filter_map(|t| base.get(&t.id).map(|r| (t.id.clone(), r.score))).collect(),
         };
         let blocked: Vec<String> =
             baseline.iter().filter(|(_, s)| *s < 1.0).map(|(t, _)| names.get(t).cloned().unwrap_or_else(|| t.clone())).collect();
@@ -1547,6 +1584,7 @@ pub fn run_evolve(job: &Job, zdir: &Path, targets: Vec<Target>, hours: f64, resu
         p.state = state.take();
         // winws2 уже остановлен — проверяем голый интернет
         p.net_ok = Some(Box::new(move || scan::check_all(c_ref, p_ref).values().any(|r| r.score > 0.0)));
+        p.vpn = Box::new(opened_by_vpn);
         p.save = Some(Box::new(move |text: &str| settings::write_text_atomic(&file, text)));
         p.domains = custom_domains(&targets);
         p.blobs = Some(available_blobs(&kdir));
@@ -2110,6 +2148,38 @@ mod tests {
         assert!(waits.get() >= 3);
         assert!(logged(&j, "пропал интернет"));
         assert_eq!(res.best[0].broke, 0);
+    }
+
+    #[test]
+    fn vpn_does_not_make_every_variant_ideal() {
+        // на пятой проверке включили VPN, и открылось всё; поиск посмотрел на него трижды, и его выключили
+        let (runs, looks, saved) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)), Rc::new(RefCell::new(String::new())));
+        let (r1, r2, l1, to) = (runs.clone(), runs.clone(), looks.clone(), saved.clone());
+        let by_vpn = move |g: &[Step]| -> EvalResult {
+            r1.set(r1.get() + 1);
+            if r1.get() == 5 { Some((res_of(1.0, 1.0), 100)) } else { toy_dpi(g) }
+        };
+        let mut p = params(by_vpn, 7, Some(60));
+        p.vpn = Box::new(move || {
+            let on = r2.get() == 5 && l1.get() < 3;
+            l1.set(l1.get() + u32::from(on));
+            on
+        });
+        p.save = Some(Box::new(move |t: &str| {
+            *to.borrow_mut() = t.to_string();
+            Ok(())
+        }));
+        let j = job();
+        evolve(&j, p).unwrap();
+        assert_eq!(looks.get(), 3);
+        assert!(logged(&j, "Включён VPN") && logged(&j, "VPN выключен"));
+        // в сохранённом поиске — только то, что намерили без VPN
+        let st: State = serde_json::from_str(&saved.borrow()).unwrap();
+        assert!(st.pool.0.iter().any(|(_, c)| !c.evals.is_empty()));
+        for (key, c) in &st.pool.0 {
+            let genome: Genome = c.steps.iter().map(|s| ps(s)).collect();
+            assert!(c.evals.iter().all(|e| *e == toy_dpi(&genome).unwrap().0), "{key}");
+        }
     }
 
     #[test]
@@ -2747,9 +2817,10 @@ mod tests {
 
     #[test]
     fn variant_is_not_lost_when_the_network_drops_until_the_end() {
-        for evals in [vec![], vec![res_of(1.0, 1.0)]] {
+        for (evals, vpn) in [(vec![], false), (vec![res_of(1.0, 1.0)], false), (vec![], true)] {
             let mut p = params(|_: &[Step]| Some((res_of(0.0, 0.0), 100)), 1, None);
-            p.net_ok = Some(Box::new(|| false));
+            p.vpn = Box::new(move || vpn);
+            p.net_ok = Some(Box::new(move || vpn)); // не VPN — значит, пропал интернет
             p.deadline = 1050.0; // часы params идут с 1000
             assert_eq!(resumed(p, &[("multisplit:pos=1", evals.clone())]), [evals]);
         }

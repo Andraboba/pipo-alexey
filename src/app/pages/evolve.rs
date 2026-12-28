@@ -236,11 +236,14 @@ fn bar(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
 }
 
 fn start(app: &mut App, resume: bool) {
+    if let Err(why) = api::without_vpn() {
+        return app.toast_err(why.0);
+    }
     let hours = app.pages.evolve.hours.unwrap_or(6);
     let until = crate::core::now() + hours as f64 * 3600.0;
     let (_, _, _, h, mi) = crate::core::local_from_unix(until);
     let title = if resume { format!("Продолжить поиск ещё {hours} ч?") } else { format!("Искать стратегию {hours} ч, до {h:02}:{mi:02}?") };
-    let mut body = "• Запрет остановится; всё это время winws2 запускается с разными вариантами по нескольку секунд, интернет будет то работать, то нет. Можно ложиться спать.\n• Компьютер не уснёт, пока идёт поиск. Не закрывайте Пипо Алексея.\n• Пропадёт интернет, поиск подождёт, а не испортит результаты.\n• В конце служба вернётся как была. Найденное ничего не меняет само: утром выберите стратегию и нажмите «Применить».".to_string();
+    let mut body = "• Запрет остановится; всё это время winws2 запускается с разными вариантами по нескольку секунд, интернет будет то работать, то нет. Можно ложиться спать.\n• Компьютер не уснёт, пока идёт поиск. Не закрывайте Пипо Алексея.\n• Пропадёт интернет или включится VPN, поиск подождёт, а не испортит результаты.\n• В конце служба вернётся как была. Найденное ничего не меняет само: утром выберите стратегию и нажмите «Применить».".to_string();
     if resume {
         body += "\n• Продолжу на тех же целях, что и в прошлый раз.";
     }
@@ -401,6 +404,9 @@ fn progress(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summary, j
         ui.text(x, y + ui.lh(fb), fs, th.faint, l);
     }
     y = row.bottom() + ui.px(8.0);
+    if job.is_some() && app.opened_by_vpn() {
+        y += ui.px(4.0) + ui.para(x, y + ui.px(4.0), w, ui.font(14.0, false), th.text, "Включён VPN, через него открыто всё. Поиск ждёт, пока вы его выключите") + ui.px(8.0);
+    }
     if !res.blocked.is_empty() || !res.dead.is_empty() {
         y = target_names(app, ui, x, y + ui.px(4.0), w, res);
     }

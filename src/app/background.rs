@@ -80,7 +80,12 @@ impl App {
 
     /// Включён VPN, при котором запрет просили не выключать.
     pub fn beside_work_vpn(&self) -> bool {
-        self.vpn_id().is_some_and(|id| self.settings.work_vpns.contains(&id))
+        self.status.as_ref().is_some_and(|s| s.scene.work_vpn(&self.settings.work_vpns))
+    }
+
+    /// Включён VPN, через который открыто всё.
+    pub fn opened_by_vpn(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| s.scene.opened_by_vpn(&self.settings.work_vpns))
     }
 
     fn vpn_id(&self) -> Option<String> {

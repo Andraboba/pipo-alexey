@@ -14,7 +14,7 @@ use super::evolve::CONTROLS;
 use super::gamelink::{self, Cover};
 use super::lists::{Lists, Way};
 use super::scan::{self, CheckRes, Target};
-use super::{net, winutil, zapret};
+use super::{net, settings, winutil, zapret};
 
 /// Больше своих сайтов не держим: каждый проверяется при всяком переключении запрета и VPN.
 pub const SITES_MAX: usize = 6;
@@ -111,6 +111,16 @@ impl Scene {
         Some(format!("{:032x}", winutil::card_id(self.cards[0].filter(|_| self.vpn)?)?))
     }
 
+    /// Включён рабочий VPN (work — их список): закрытое провайдером при нём так и закрыто, и запрет нужен.
+    pub fn work_vpn(&self, work: &[String]) -> bool {
+        self.vpn_id().is_some_and(|id| work.contains(&id))
+    }
+
+    /// VPN открывает и то, что закрыл провайдер: замеры при нём ничего не скажут о стратегиях.
+    pub fn opened_by_vpn(&self, work: &[String]) -> bool {
+        self.vpn && !self.work_vpn(work)
+    }
+
     /// Работающий запрет запустили не раньше этого времени.
     pub fn started_since(&self, t: f64) -> bool {
         self.winws.is_some_and(|(_, since)| since as f64 / 1000.0 >= t)
@@ -121,6 +131,11 @@ impl Scene {
         let age = |since: u64| now - since as f64 / 1000.0;
         self.winws.is_some_and(|(_, since)| (0.0..3.0).contains(&age(since)))
     }
+}
+
+/// Включён ли сейчас VPN, при котором подбирать стратегию не по чему.
+pub fn opened_by_vpn() -> bool {
+    Scene::now().opened_by_vpn(&settings::load().work_vpns)
 }
 
 /// Адреса YouTube, Discord и Amazon: ничего туда не шлём, только смотрим дорогу.
@@ -387,6 +402,17 @@ mod tests {
             ("часы перевели назад", at(Some((7, 160_000))), 100.0, false),
         ] {
             assert_eq!(scene.warming_up(now), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn work_vpn_opens_nothing() {
+        let off = Scene { cards: Scene::now().cards, ..Default::default() };
+        let on = Scene { vpn: true, ..off };
+        assert!(!off.opened_by_vpn(&[]) && on.opened_by_vpn(&[]) && on.opened_by_vpn(&["другой".into()]));
+        if let Some(id) = on.vpn_id() {
+            let marked = [id];
+            assert!(on.work_vpn(&marked) && !on.opened_by_vpn(&marked));
         }
     }
 

@@ -9,6 +9,7 @@ mod panel;
 mod scan;
 mod services;
 mod settings;
+mod site;
 mod split;
 mod telegram;
 mod updates;
@@ -29,6 +30,7 @@ pub struct Pages {
     pub games: games::State,
     pub split: split::State,
     pub diag: diag::State,
+    pub site: site::State,
     pub evolve: evolve::State,
     pub updates: updates::State,
     pub settings: settings::State,
@@ -107,7 +109,7 @@ pub const TOUR: &[Step] = &[
     Step { tab: Some(Tab::Services), title: "Сервисы", text: "ChatGPT, Gemini и другие сами закрыли доступ из России, тут запрет не поможет. Эта вкладка направляет их через обратные прокси с помощью файла hosts." },
     Step { tab: Some(Tab::Games), title: "Игры", text: "Заблокированную игру пустите через запрет, незаблокированную напрямую, чтобы обход не трогал её пинг. Игра всё равно не подключается? Нажмите «Проверить связь», потом в карточке игры «Проверить подсети»." },
     Step { tab: Some(Tab::Split), title: "Сплит", text: "Свои правила для сайтов и стран: что пускать через запрет, а что напрямую. Домен охватывает все поддомены." },
-    Step { tab: Some(Tab::Diag), title: "Диагностика", text: "Проверяет, не подменяет ли провайдер DNS, и находит шифрованный DNS, который у вас работает. В системе ничего не меняет." },
+    Step { tab: Some(Tab::Diag), title: "Диагностика", text: "Сайт не открывается? Впишите его адрес: программа найдёт, что мешает, и предложит кнопку, которая это чинит. Здесь же включается шифрованный DNS и проверяется, не подменяет ли провайдер обычный." },
     Step { tab: Some(Tab::Evolve), title: "Эволюция", text: "Сам ищет новую стратегию под вашего провайдера: скрещивает и мутирует лучшие. Это долго, удобно запустить на ночь." },
     Step { tab: Some(Tab::Updates), title: "Обновления", text: "Новые версии запрета (Flowseal и стратегий kinlay0), прокси Telegram и списков блокировок. Когда что-то вышло, на пункте меню появится точка." },
     Step { tab: None, title: "Значок в трее", text: "Крестик не закрывает Пипо Алексея, а прячет его в трей, к часам. Правая кнопка по значку включает и выключает запрет и прокси Telegram, «Выход» там же закрывает программу совсем." },
@@ -363,9 +365,4 @@ pub fn job_console(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, job: &Job
         ui.set_scroll(mkey, (content - view.h).max(0));
         view.b()
     })
-}
-
-/// Тег-пилюля для шагов и меток.
-pub fn chip(ui: &mut Ui, x: i32, y: i32, text: &str) -> Rect {
-    ui.tag(x, y, text, None, None)
 }

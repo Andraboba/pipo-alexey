@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use super::gamecheck::{Lists, Way};
+use super::lists::{Lists, Way};
 use super::jobs::{Job, Output};
 use super::settings::read_text;
 use super::winutil::{self, NetCard};
@@ -101,7 +101,7 @@ pub enum Cover {
 }
 
 fn cover(setup: &Setup, lists: &Lists, ip: Ipv4Addr) -> Cover {
-    match lists.way(&ip.into()) {
+    match lists.address(&ip.into()) {
         _ if !setup.running => Cover::Stopped,
         _ if !setup.filter => Cover::NoFilter,
         Way::Zapret => Cover::On,

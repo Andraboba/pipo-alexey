@@ -679,8 +679,9 @@ pub fn normalize(raw: &str) -> Res<(String, String)> {
     if v.is_empty() {
         bail!("пустое значение");
     }
-    if let Some(n) = parse_net(v.trim_matches(['[', ']'])) {
-        return Ok(("ip".into(), if n.is_host() { fmt_addr(n.v6, n.addr) } else { n.to_string() }));
+    let ip = |v: &str| parse_net(v.trim_matches(['[', ']'])).map(|n| ("ip".into(), if n.is_host() { fmt_addr(n.v6, n.addr) } else { n.to_string() }));
+    if let Some(found) = ip(v) {
+        return Ok(found);
     }
     let host = v.rsplit('@').next().unwrap_or(v);
     // `:\d+$` — порт
@@ -688,12 +689,37 @@ pub fn normalize(raw: &str) -> Res<(String, String)> {
         Some(i) if i + 1 < host.len() && host[i + 1..].chars().all(|c| c.is_ascii_digit()) => &host[..i],
         _ => host,
     };
+    if let Some(found) = ip(host) {
+        return Ok(found);
+    }
     let host = host.trim_start_matches(['*', '.']).trim_end_matches('.').to_lowercase();
     let Some(host) = idna_encode(&host) else { bail!("некорректный домен: {raw}") };
     if !domain_ok(&host) {
         bail!("это не похоже ни на домен, ни на IP/подсеть: {raw}");
     }
     Ok(("domain".into(), host))
+}
+
+/// Сайты и подсети из вставленного списка: (вид, значение), без повторов. Разделители — пробел, запятая, точка с запятой
+/// и новая строка. Понимает и списки для VPN и блокировщиков: «domain:site.com», «||site.com^». Слова без точки —
+/// подписи и комментарии. Второе значение — что похоже на адрес, но не он.
+pub fn parse_values(text: &str) -> (Vec<(String, String)>, Vec<String>) {
+    let (mut good, mut bad) = (Vec::new(), Vec::new());
+    let (mut seen, mut odd) = (HashSet::new(), HashSet::new());
+    for word in text.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        let word = word.trim_matches(['"', '\'', '«', '»']);
+        if !word.contains(['.', ':']) || word.starts_with('#') || word.starts_with("//") {
+            continue;
+        }
+        let bare = ["domain:", "full:", "||", "+."].iter().fold(word, |w, p| w.strip_prefix(p).unwrap_or(w)).trim_end_matches('^');
+        match normalize(bare) {
+            Ok(v) if seen.insert(v.clone()) => good.push(v),
+            Ok(_) => {}
+            Err(_) if odd.insert(word) => bad.push(word.to_owned()),
+            Err(_) => {}
+        }
+    }
+    (good, bad)
 }
 
 pub fn read_list(path: &Path) -> Vec<String> {
@@ -1159,20 +1185,44 @@ pub(crate) fn add_rule_at(
     };
     let _g = lock.then(locked);
     let mut st = load_at(d, zdir)?;
-    if let Some(r) = st.rules.iter_mut().find(|r| r.value == val && r.kind == kind) {
-        r.route = route.into();
-        r.enabled = true;
-        if !note.is_empty() {
-            r.note = note.into();
-        }
-        let r = r.clone();
-        apply_state(d, zdir, &mut st, None, true)?;
-        return Ok(r);
-    }
-    let rule = new_rule(val, &kind, route, &clip(note, 200));
-    st.rules.push(rule.clone());
+    let rule = put_rule(&mut st, &kind, val, route, note).clone();
     apply_state(d, zdir, &mut st, None, true)?;
     Ok(rule)
+}
+
+/// Добавить правило; такое уже есть — поменять ему маршрут и включить.
+fn put_rule<'a>(st: &'a mut State, kind: &str, value: String, route: &str, note: &str) -> &'a mut Rule {
+    let i = st.rules.iter().position(|r| r.value == value && r.kind == kind).unwrap_or_else(|| {
+        st.rules.push(new_rule(value, kind, route, ""));
+        st.rules.len() - 1
+    });
+    let r = &mut st.rules[i];
+    r.route = route.into();
+    r.enabled = true;
+    if !note.trim().is_empty() {
+        r.note = clip(note, 200);
+    }
+    r
+}
+
+/// Добавить сразу много сайтов и подсетей: (вид, значение) из parse_values. → сколько правил было новых.
+pub fn add_rules(zdir: &Path, values: &[(String, String)], route: &str, note: &str) -> Res<usize> {
+    let _g = locked();
+    add_rules_at(&d(), zdir, values, route, note)
+}
+
+fn add_rules_at(d: &Path, zdir: &Path, values: &[(String, String)], route: &str, note: &str) -> Res<usize> {
+    if !ROUTES_RULE.contains(&route) {
+        bail!("route: direct или zapret");
+    }
+    let mut st = load_at(d, zdir)?;
+    let before = st.rules.len();
+    for (kind, value) in values {
+        put_rule(&mut st, kind, value.clone(), route, note);
+    }
+    let new = st.rules.len() - before;
+    apply_state(d, zdir, &mut st, None, true)?;
+    Ok(new)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2317,6 +2367,40 @@ mod tests {
         assert_eq!((again.route.as_str(), again.note.as_str()), ("zapret", "заметка"));
         assert_eq!(load_at(&f.d, &f.z).unwrap().rules.iter().filter(|r| r.value == "5.6.7.8").count(), 1);
         assert!(add_rule_at(&f.d, &f.z, "x.com", "proxy", "", None, &no_net, false).is_err());
+    }
+
+    #[test]
+    fn pasted_list_is_understood() {
+        let all = |text: &str| {
+            let (good, bad) = parse_values(text);
+            (good.into_iter().map(|(k, v)| if k == "ip" { format!("ip {v}") } else { v }).collect::<Vec<_>>(), bad)
+        };
+        let (good, bad) = all("discord.com, https://www.twitch.tv/directory  *.x.com;1.2.3.0/24\n5.6.7.8:443 Discord.com");
+        assert_eq!(good, ["discord.com", "www.twitch.tv", "x.com", "ip 1.2.3.0/24", "ip 5.6.7.8"]);
+        assert!(bad.is_empty(), "{bad:?}");
+        // подписи: в однострочном поле переносы строк уже стали пробелами
+        assert_eq!(all("#мой список\n//тоже\n# Игры a.com - b.com"), (vec!["a.com".into(), "b.com".into()], vec![]));
+        // чужие списки
+        assert_eq!(all("domain:a.com\nfull:b.com\n||c.com^\n+.d.com\n\"e.com\"").0, ["a.com", "b.com", "c.com", "d.com", "e.com"]);
+        assert_eq!(all("  \n "), (vec![], vec![]));
+        assert_eq!(all("слово 1.2.3 1.2.3").1, ["1.2.3"]);
+    }
+
+    #[test]
+    fn many_rules_at_once() {
+        let f = fx();
+        f.add("a.com", "direct");
+        let before = load_at(&f.d, &f.z).unwrap().rules.len();
+        let (values, _) = parse_values("a.com b.com 9.9.9.0/24 b.com");
+        assert_eq!(add_rules_at(&f.d, &f.z, &values, "zapret", " список ").unwrap(), 2, "a.com уже был");
+        let st = load_at(&f.d, &f.z).unwrap();
+        assert_eq!(st.rules.len(), before + 2);
+        assert!(st.rules.iter().filter(|r| ["a.com", "b.com", "9.9.9.0/24"].contains(&r.value.as_str())).all(|r| r.route == "zapret" && r.note == "список"));
+        let general = f.lines("list-general-user.txt");
+        assert!(["a.com", "b.com"].iter().all(|d| general.contains(&d.to_string())));
+        assert!(!f.lines("list-exclude-user.txt").contains(&"a.com".to_owned()));
+        assert!(f.lines("ipset-all.txt").contains(&"9.9.9.0/24".to_owned()));
+        assert!(add_rules_at(&f.d, &f.z, &values, "proxy", "").is_err());
     }
 
     #[test]

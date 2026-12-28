@@ -11,7 +11,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{RwLock, TryLockError};
 
 use super::jobs::{self, Job, Kind, Output};
-use super::{autorun, dnscheck, evolve, gamecheck, gamelink, hosts, lights, logfile, net, netwatch, presets, scan, selfupdate, settings, split, suspend, tgproxy, updater, winutil, zapret, Error, Res};
+use super::lists::{Lists, Way};
+use super::{
+    autorun, dnscheck, dnsset, doctor, evolve, gamecheck, gamelink, hosts, lights, logfile, netwatch, presets, scan, selfupdate, settings, split,
+    suspend, tgproxy, updater, winutil, zapret, Error, Res,
+};
 use crate::bail;
 
 pub const VERSION: &str = selfupdate::VERSION;
@@ -279,11 +283,35 @@ pub fn presets_list(snap: Option<&split::Snapshot>) -> Vec<(&'static presets::Pr
     presets::PRESETS.iter().map(|p| (p, added.iter().any(|a| a == p.id))).collect()
 }
 
-/// Открывается ли сайт прямо сейчас. Второе значение — работает ли запрет.
-pub fn check_host(host: &str) -> Res<(net::HostCheck, bool)> {
-    let (kind, value) = split::normalize(host)?;
-    let r = net::check_host(&value, kind == "domain");
-    Ok((r, running() || zapret::winws_running()))
+/// Разобраться, почему сайт не открывается. Ничего не меняет.
+pub fn site_check(site: &str) -> Res<doctor::Report> {
+    guard()?; // «Подбор» и «Эволюция» сами то включают запрет, то выключают
+    std::thread::sleep(zapret::still_loading());
+    doctor::check(&zdir(), site)
+}
+
+/// Пустить сайты через запрет или мимо него и запустить запрет заново: пусть начнёт с новыми списками.
+pub fn site_route(hosts: &[String], through: bool) -> Res<(split::Snapshot, zapret::Status)> {
+    change()?;
+    let _covering = COVERING.write().unwrap_or_else(|e| e.into_inner());
+    let z = zdir();
+    let was = zapret::status(&z);
+    if was.service.is_none() {
+        bail!("служба запрета не установлена. Выберите стратегию на «Пульте»");
+    }
+    if let Some(why) = was.lists_problem {
+        return Err(why.into());
+    }
+    let lists = Lists::load(&zapret::live_dir(&z));
+    let (route, want) = if through { ("zapret", Way::Zapret) } else { ("direct", Way::Direct) };
+    let new: Vec<_> = hosts.iter().filter(|h| lists.site(h, None) != want).map(|h| ("domain".to_owned(), h.clone())).collect();
+    if !new.is_empty() {
+        split::add_rules(&z, &new, route, "не открывался")?;
+    }
+    zapret::stop_all(false)?;
+    start_repaired()?;
+    zapret::settle()?;
+    Ok((split::snapshot(&z)?, zapret::status(&z)))
 }
 
 // ---------- TG WS Proxy ----------
@@ -517,13 +545,32 @@ pub fn evolve_save(key: &str, spares: Vec<Vec<String>>) -> Res<Saved> {
 fn route_through_zapret(z: &Path, domains: &[String]) -> Res<Vec<String>> {
     let have: Vec<String> = split::load(z)?.rules.into_iter().map(|r| r.value).collect();
     let added: Vec<String> = domains.iter().filter(|d| !have.contains(d)).cloned().collect();
-    for d in &added {
-        split::add_rule(z, d, "zapret", "эволюция", None)?;
+    if !added.is_empty() {
+        split::add_rules(z, &split::parse_values(&added.join("\n")).0, "zapret", "эволюция")?;
     }
     Ok(added)
 }
 
 // ---------- диагностика ----------
+
+pub fn dns_state() -> dnsset::State {
+    dnsset::state()
+}
+
+/// Включить шифрованный DNS или вернуть тот, что был до него.
+pub fn dns_secure(on: bool) -> Res<dnsset::State> {
+    change()?;
+    if on {
+        if lights::Scene::now().vpn {
+            bail!("сейчас включён VPN, и не узнать, какие серверы работают у вашего провайдера. Выключите его и повторите");
+        }
+        logfile::info(&format!("Шифрованный DNS включён: {}", dnsset::enable()?.join(", ")));
+    } else {
+        dnsset::restore()?;
+        logfile::info("DNS снова такой, как был");
+    }
+    Ok(dnsset::state())
+}
 
 pub fn dns_last() -> Option<dnscheck::Report> {
     dnscheck::load_last()

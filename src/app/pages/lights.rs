@@ -1,6 +1,6 @@
 //! «Что сейчас работает» на «Пульте»: YouTube, Discord, игры. Когда проверять и что написать.
 
-use crate::app::{post, spawn, App};
+use crate::app::{post, spawn, App, Tab};
 use crate::core::gamelink::{Report, Verdict};
 use crate::core::jobs::{Kind, State as JState};
 use crate::core::lights::{Fact, Got, Part, Scene, Site, Via, What};
@@ -144,7 +144,17 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         };
         y = line(ui, x, y + ui.px(12.0), w, name, &s, &when) + ui.px(12.0);
     }
-    y - ui.px(8.0)
+    // остальные сайты
+    ui.hline(x, y, w, ui.th.line);
+    let (f, l) = (ui.font(13.0, false), "Найти причину");
+    let (bw, bh) = (ui.btn_w(l, true), ui.btn_h(true));
+    y += ui.px(12.0);
+    ui.text(x + ui.px(48.0), y + (bh - ui.lh(f)) / 2, f, ui.th.muted, "Не открывается другой сайт?");
+    if ui.button(id("lights-site"), x + w - bw, y, l, Btn::Normal, true, true).1 {
+        app.go(Tab::Diag);
+        ui.st.focus = Some(id("site"));
+    }
+    y + bh
 }
 
 /// Строка: лампа и имя слева, пояснение, справа дорога и время. В тесном окне пояснение ниже, во всю ширину.
@@ -173,17 +183,26 @@ fn line(ui: &mut Ui, x: i32, y: i32, w: i32, name: &str, s: &Say, when: &str) ->
     ui.text(nx, head_y + ui.lh(fb), f, color, s.state);
     ui.para(tx, text_y, tw, f, th.muted, &s.text);
     if let Some(via) = s.via {
-        let (road, mark) = match via {
-            Via::Vpn => ("через VPN", th.faint),
-            Via::Zapret => ("через запрет", th.amber),
-            Via::Past | Via::Direct => ("напрямую", th.teal),
-        };
-        let d = ui.px(8.0);
-        ui.rrect(Rect::new(x + w - ui.tw(f, road) - 2 * d, head_y + (ui.lh(f) - d) / 2 + ui.px(1.0), d, d), 2.0, mark, None);
-        ui.text_right(x + w, head_y, f, th.muted, road);
+        road(ui, x + w, head_y, via);
     }
     ui.text_right(x + w, head_y + ui.lh(fb) + ui.px(1.0), fs, th.faint, when);
     y + h
+}
+
+/// Какой дорогой идёт трафик: цветная метка и подпись, прижатые к правому краю. Возвращает левый край.
+pub fn road(ui: &mut Ui, right: i32, y: i32, via: Via) -> i32 {
+    let th = ui.th;
+    let f = ui.font(13.0, false);
+    let (road, mark) = match via {
+        Via::Vpn => ("через VPN", th.faint),
+        Via::Zapret => ("через запрет", th.amber),
+        Via::Past | Via::Direct => ("напрямую", th.teal),
+    };
+    let d = ui.px(8.0);
+    let left = right - ui.tw(f, road) - 2 * d;
+    ui.rrect(Rect::new(left, y + (ui.lh(f) - d) / 2 + ui.px(1.0), d, d), 2.0, mark, None);
+    ui.text_right(right, y, f, th.muted, road);
+    left
 }
 
 /// «в 22:41», а если не сегодня — «24.12».

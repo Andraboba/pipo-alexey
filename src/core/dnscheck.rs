@@ -272,7 +272,7 @@ impl Transport for Net {
         timed(|| udp_raw(server, name))
     }
     fn doh(&self, url: &str, name: &str) -> Answer {
-        timed(|| doh_raw(url, name))
+        timed(|| doh_raw(None, url, name))
     }
     fn dot(&self, host: &str, name: &str) -> Answer {
         timed(|| dot_raw(host, name))
@@ -357,36 +357,18 @@ fn split_url(url: &str) -> Option<(String, u16, String, String)> {
     Some((host, port, netloc.to_owned(), path.to_owned()))
 }
 
-/// Всё до закрытия соединения (не больше 1 МБ). Обрыв без close_notify — тоже конец, как в Python.
-fn read_all(s: &mut net::TlsStream) -> Result<Vec<u8>, Fail> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        match s.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                out.extend_from_slice(&buf[..n]);
-                if out.len() > 1024 * 1024 {
-                    return Err(bad("слишком большой ответ"));
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(out)
+/// Отвечает ли сервер DoH по этому адресу: за сколько мс. Так его спрашивает и Windows: адрес вписан в настройки карты.
+pub fn doh_at(ip: &str, url: &str, name: &str) -> Option<u64> {
+    let a = timed(|| doh_raw(Some(ip), url, name));
+    a.ips.iter().any(|ip| real(ip)).then_some(a.ms?)
 }
 
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
-}
-
-/// RFC 8484, POST application/dns-message. Своим сокетом: не зависим от системного прокси.
-fn doh_raw(url: &str, name: &str) -> Result<Vec<u8>, Fail> {
+/// RFC 8484, POST application/dns-message. Своим сокетом: не зависим от системного прокси. at — адрес сервера, None —
+/// найти его по имени.
+fn doh_raw(at: Option<&str>, url: &str, name: &str) -> Result<Vec<u8>, Fail> {
     let (host, port, netloc, path) = split_url(url).ok_or_else(|| bad("некорректный адрес DoH"))?;
     let q = build_query(name, Some(0)).map_err(bad)?; // для DoH id рекомендуется 0
-    let mut s = net::tls_connect_io(&host, port, Some(&host), &["http/1.1"], true, TIMEOUT)?;
+    let mut s = net::tls_connect_io(at.unwrap_or(&host), port, Some(&host), &["http/1.1"], true, TIMEOUT)?;
     let head = format!(
         "POST {path} HTTP/1.1\r\nHost: {netloc}\r\nContent-Type: application/dns-message\r\n\
          Accept: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -396,38 +378,13 @@ fn doh_raw(url: &str, name: &str) -> Result<Vec<u8>, Fail> {
     req.extend_from_slice(&q);
     s.write_all(&req)?;
     s.flush()?;
-    let resp = read_all(&mut s)?;
-    let (head, body) = match find(&resp, b"\r\n\r\n") {
-        Some(i) => (&resp[..i], &resp[i + 4..]),
-        None => (&resp[..], &[][..]),
-    };
-    let status = match find(head, b"\r\n") {
-        Some(i) => &head[..i],
-        None => head,
-    };
-    if find(status, b" 200").is_none() {
-        let st: String = status.iter().map(|&b| b as char).take(60).collect();
-        return Err(bad(if st.is_empty() { "пустой ответ".to_owned() } else { st }));
-    }
-    if find(&head.to_ascii_lowercase(), b"transfer-encoding: chunked").is_some() {
-        return dechunk(body).ok_or_else(|| bad("битый chunked-ответ"));
-    }
-    Ok(body.to_vec())
-}
-
-fn dechunk(body: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut off = 0;
-    loop {
-        let line_end = off + find(body.get(off..)?, b"\r\n")?;
-        let line = std::str::from_utf8(&body[off..line_end]).ok()?;
-        let size = usize::from_str_radix(line.split(';').next()?.trim(), 16).ok()?;
-        if size == 0 {
-            return Some(out);
-        }
-        let start = line_end + 2;
-        out.extend_from_slice(body.get(start..start + size)?);
-        off = start + size + 2;
+    let (r, read) = net::read_reply(&mut s, 64 * 1024); // длиннее ответ DNS не бывает
+    read?;
+    match r.status() {
+        Some(200) if r.whole => Ok(r.body),
+        Some(200) => Err(bad("ответ оборвался")),
+        _ if r.head.is_empty() => Err(bad("пустой ответ")),
+        _ => Err(bad(cut(r.first_line(), 60))),
     }
 }
 
@@ -487,6 +444,28 @@ pub fn system(name: &str) -> Answer {
     }
 }
 
+/// Настоящие адреса домена по шифрованным каналам: спрашиваем всех сразу и ждём первых двух. None — не ответил никто,
+/// пусто — такого имени нет.
+pub fn truth(name: &str) -> Option<Vec<String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    for (kind, s) in DOH_SERVERS.iter().map(|s| ("doh", s)).chain(DOT_SERVERS.iter().map(|s| ("dot", s))).filter(|(_, s)| s.truth) {
+        let (tx, name) = (tx.clone(), name.to_owned());
+        std::thread::spawn(move || tx.send(ask(&Net, kind, s.addr, &name)));
+    }
+    drop(tx);
+    let until = Instant::now() + TIMEOUT + Duration::from_secs(1);
+    let mut said: Vec<Answer> = Vec::new();
+    while said.len() < 2 {
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(a) if matches!(a.rcode, Some(0 | 3)) => said.push(a),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let ips: BTreeSet<String> = said.iter().flat_map(|a| &a.ips).filter(|ip| real(ip)).cloned().collect();
+    (!said.is_empty()).then(|| ips.into_iter().collect())
+}
+
 /// Настоящий адрес домена. VPN в режиме FakeIP отдаёт вместо него свой 198.18.x.x — тогда спрашиваем по DoH.
 pub fn real_ipv4(name: &str) -> Option<Ipv4Addr> {
     real_ipv4_with(name, &Net)
@@ -515,7 +494,7 @@ fn in_net(ip: Ipv4Addr, net: [u8; 4], prefix: u8) -> bool {
     u32::from(ip) & mask == u32::from(Ipv4Addr::from(net)) & mask
 }
 
-fn real(ip: &str) -> bool {
+pub(super) fn real(ip: &str) -> bool {
     match ip.parse::<IpAddr>() {
         Ok(IpAddr::V4(a)) => !JUNK.iter().any(|&(n, p)| in_net(a, n, p)),
         Ok(IpAddr::V6(_)) => true,
@@ -524,7 +503,7 @@ fn real(ip: &str) -> bool {
 }
 
 /// так отвечают VPN-клиенты в режиме FakeIP (sing-box, Clash)
-fn fakeip(ip: &str) -> bool {
+pub(super) fn fakeip(ip: &str) -> bool {
     matches!(ip.parse::<IpAddr>(), Ok(IpAddr::V4(a)) if in_net(a, [198, 18, 0, 0], 15))
 }
 
@@ -1133,11 +1112,6 @@ mod tests {
         assert!(build_query("a..b", Some(1)).is_err());
     }
 
-    #[test]
-    fn dechunk_works() {
-        assert_eq!(dechunk(b"3\r\nabc\r\n2;x=1\r\nde\r\n0\r\n\r\n").as_deref(), Some(&b"abcde"[..]));
-        assert_eq!(dechunk(b"zz\r\n"), None);
-    }
 
     #[test]
     fn url_split() {

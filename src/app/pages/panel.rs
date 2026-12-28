@@ -135,7 +135,7 @@ fn engine(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
             });
         });
     }
-    let left_b = hint(ui, x, by + ui.px(36.0) + ui.px(4.0), c1, "Не знаете, какую выбрать, или сайт не открывается? «Подбор» проверит все стратегии на нужных сайтах");
+    let left_b = hint(ui, x, by + ui.px(36.0) + ui.px(4.0), c1, "Не знаете, какую выбрать? «Подбор» проверит все стратегии на нужных сайтах");
     let (ax, ay) = if two { (x + c1 + ui.px(GAP), y) } else { (x, left_b) };
     let ay2 = label(ui, ax, ay, "Автозапуск запрета");
     let sw_label = if !installed { "Служба не установлена" } else if z.autostart { "Включён" } else { "Выключен" };

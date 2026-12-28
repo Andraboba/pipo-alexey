@@ -1,6 +1,4 @@
-//! Сеть: HTTPS-запросы (ureq + rustls), скачивание с sha256, TLS-сокет для DoH/DoT,
-//! проверка «открывается ли сайт» для вкладки «Сплит».
-//! КОНТРАКТ: сигнатуры общие; реализация переносится из updater.http_get/download и api.check_host.
+//! Сеть: HTTPS-запросы (ureq + rustls), скачивание с sha256, TLS-сокет для DoH/DoT и проверок, разбор ответа HTTP.
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
@@ -402,9 +400,103 @@ pub fn first_line(tls: &mut (impl Read + Write), request: &str) -> io::Result<St
     Ok(text.split("\r\n").next().unwrap_or("").to_owned())
 }
 
+/// Ответ HTTP/1.1.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Reply {
+    /// первая строка и заголовки
+    pub head: String,
+    /// тело; у прочитанного не до конца — то, что успело прийти
+    pub body: Vec<u8>,
+    /// пришёл до конца
+    pub whole: bool,
+}
+
+impl Reply {
+    pub fn first_line(&self) -> &str {
+        self.head.split("\r\n").next().unwrap_or("")
+    }
+
+    /// Код ответа; None — это не HTTP.
+    pub fn status(&self) -> Option<u16> {
+        self.first_line().strip_prefix("HTTP/")?.split(' ').nth(1)?.parse().ok()
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let mut pairs = self.head.split("\r\n").skip(1).filter_map(|l| l.split_once(':'));
+        pairs.find(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim())
+    }
+
+    /// raw — что пришло, closed — больше ничего не придёт.
+    fn parse(raw: &[u8], closed: bool) -> Reply {
+        let text = |b: &[u8]| b.iter().map(|&b| b as char).collect(); // latin-1
+        let Some(i) = find(raw, b"\r\n\r\n") else { return Reply { head: text(raw), ..Reply::default() } };
+        let mut r = Reply { head: text(&raw[..i]), ..Reply::default() };
+        let tail = &raw[i + 4..];
+        let len = r.header("Content-Length").and_then(|n| n.parse::<usize>().ok());
+        (r.body, r.whole) = if matches!(r.status(), Some(100..200 | 204 | 304)) {
+            (Vec::new(), true)
+        } else if r.header("Transfer-Encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
+            dechunk(tail)
+        } else if let Some(len) = len {
+            (tail[..len.min(tail.len())].to_vec(), tail.len() >= len)
+        } else {
+            (tail.to_vec(), closed)
+        };
+        r
+    }
+}
+
+/// Прочитать ответ до его конца, а не до закрытия соединения: Google не закрывает его, даже если попросить. limit —
+/// больше этого тела не нужно. Ошибка приходит вместе с тем, что успело дойти.
+pub fn read_reply(s: &mut impl Read, limit: usize) -> (Reply, io::Result<()>) {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let closed = match s.read(&mut buf) {
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                n == 0
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => true, // закрыли без прощания
+            Err(e) => return (Reply::parse(&raw, false), Err(e)),
+        };
+        let r = Reply::parse(&raw, closed);
+        if r.whole || closed || r.body.len() >= limit {
+            return (r, Ok(()));
+        }
+    }
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Собрать тело из кусков. Второе значение — пришёл ли последний.
+fn dechunk(mut raw: &[u8]) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    while let Some(end) = find(raw, b"\r\n") {
+        let size = std::str::from_utf8(&raw[..end]).ok().and_then(|l| usize::from_str_radix(l.split(';').next()?.trim(), 16).ok());
+        let Some(size) = size else { break };
+        if size == 0 {
+            return (out, true);
+        }
+        raw = &raw[end + 2..];
+        out.extend_from_slice(&raw[..size.min(raw.len())]);
+        let Some(rest) = raw.get(size + 2..) else { break };
+        raw = rest;
+    }
+    (out, false)
+}
+
 /// Вышло время: по описанию std, таймаут сокета бывает любого из этих двух видов.
 pub fn is_timeout(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+}
+
+/// Сертификат сервера не прошёл проверку: чужой, просроченный или выписан неизвестно кем.
+pub fn is_cert_error(e: &io::Error) -> bool {
+    matches!(e.get_ref().and_then(|i| i.downcast_ref()), Some(rustls::Error::InvalidCertificate(_)))
 }
 
 /// Имя вида ошибки в духе Python (TimeoutError, SSLError…) — для подписи шага проверки.
@@ -424,80 +516,6 @@ pub fn err_name(e: &io::Error) -> &'static str {
     }
 }
 
-pub fn tls_version_name(v: Option<rustls::ProtocolVersion>) -> String {
-    match v {
-        Some(rustls::ProtocolVersion::TLSv1_3) => "TLSv1.3".into(),
-        Some(rustls::ProtocolVersion::TLSv1_2) => "TLSv1.2".into(),
-        Some(other) => format!("{other:?}"),
-        None => "?".into(),
-    }
-}
-
-// ---------- проверка сайта ----------
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Step {
-    /// dns | tcp | tls | http
-    pub step: String,
-    pub ok: bool,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct HostCheck {
-    pub host: String,
-    pub ok: bool,
-    pub ms: u64,
-    pub steps: Vec<Step>,
-}
-
-fn step(name: &str, ok: bool, detail: impl Into<String>) -> Step {
-    Step { step: name.into(), ok, detail: detail.into() }
-}
-
-fn cut(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
-}
-
-/// Открывается ли сайт прямо сейчас: DNS → TCP:443 → TLS (версия) → HTTP HEAD (первая строка ответа).
-/// value — уже нормализованный домен или IP (kind_is_domain говорит, слать ли SNI).
-pub fn check_host(value: &str, kind_is_domain: bool) -> HostCheck {
-    let t0 = Instant::now();
-    let mut steps = Vec::new();
-    if let Err(e) = check_steps(value, kind_is_domain, t0, &mut steps) {
-        let names = ["dns", "tcp", "tls", "http"];
-        let name = names[steps.len().min(3)];
-        let detail = if name == "dns" { e.to_string() } else { format!("{}: {}", err_name(&e), cut(&e.to_string(), 160)) };
-        steps.push(step(name, false, detail));
-    }
-    let ok = steps.len() == 4 && steps.iter().all(|s| s.ok);
-    HostCheck { host: value.to_owned(), ok, ms: t0.elapsed().as_millis() as u64, steps }
-}
-
-fn check_steps(value: &str, domain: bool, t0: Instant, steps: &mut Vec<Step>) -> io::Result<()> {
-    let ip = (value, 443u16)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "нет адресов"))?;
-    steps.push(step("dns", true, ip.ip().to_string()));
-    let sock = TcpStream::connect_timeout(&ip, Duration::from_secs(5))?;
-    sock.set_read_timeout(Some(Duration::from_secs(5)))?;
-    sock.set_write_timeout(Some(Duration::from_secs(5)))?;
-    steps.push(step("tcp", true, format!("{} мс", t0.elapsed().as_millis())));
-    let mut tls = tls_wrap(sock, value, domain, &[], domain)?;
-    tls.sock.set_read_timeout(Some(Duration::from_secs(6)))?;
-    tls.sock.set_write_timeout(Some(Duration::from_secs(6)))?;
-    steps.push(step("tls", true, tls_version_name(tls.conn.protocol_version())));
-    let head = format!("HEAD / HTTP/1.1\r\nHost: {value}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n");
-    let first = first_line(&mut tls, &head)?;
-    if first.is_empty() {
-        steps.push(step("http", false, "пустой ответ"));
-    } else {
-        steps.push(step("http", true, first));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,12 +531,6 @@ mod tests {
     fn tls13_hello_starts_with_the_key_most_servers_take() {
         // с другой первой группой почти каждый сайт просит повторить приветствие, и рукопожатие выходит дольше, чем у curl
         assert_eq!(tls13_config().crypto_provider().kx_groups[0].name(), rustls::NamedGroup::X25519);
-    }
-
-    #[test]
-    fn version_names() {
-        assert_eq!(tls_version_name(Some(rustls::ProtocolVersion::TLSv1_3)), "TLSv1.3");
-        assert_eq!(tls_version_name(Some(rustls::ProtocolVersion::TLSv1_2)), "TLSv1.2");
     }
 
     #[test]
@@ -555,22 +567,61 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
     }
 
+    /// Сервер присылает ответ кусками, а соединение не закрывает: дальше только тишина.
+    struct Slow(Vec<&'static [u8]>);
+
+    impl Read for Slow {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let part = self.0.remove(0);
+            buf[..part.len()].copy_from_slice(part);
+            Ok(part.len())
+        }
+    }
+
     #[test]
-    fn dns_failure_is_first_step() {
-        let r = check_host("nonexistent.invalid", true);
-        assert!(!r.ok);
-        assert_eq!(r.steps.len(), 1);
-        assert_eq!(r.steps[0].step, "dns");
+    fn answer_ends_where_it_ends_and_not_when_the_server_hangs_up() {
+        let read = |parts: &[&'static [u8]]| read_reply(&mut Slow(parts.to_vec()), 1000);
+        // длина известна — ждать закрытия незачем
+        let (r, e) = read(&[b"HTTP/1.1 200 OK\r\nContent-Le", b"ngth: 5\r\nX-A: b \r\n\r\nab", b"cde"]);
+        assert!(e.is_ok() && r.whole);
+        assert_eq!((r.status(), r.header("x-a"), r.body.as_slice(), r.first_line()), (Some(200), Some("b"), &b"abcde"[..], "HTTP/1.1 200 OK"));
+        // куски
+        let (r, e) = read(&[b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n2;x=1\r\nd", b"e\r\n0\r\n\r\n"]);
+        assert!(e.is_ok() && r.whole && r.body == b"abcde");
+        // без тела
+        assert!(read(&[b"HTTP/1.1 204 No Content\r\n\r\n"]).0.whole);
+        // длина неизвестна — конец там, где закрыли
+        let (r, e) = read(&[b"HTTP/1.0 200 OK\r\n\r\nabc", b""]);
+        assert!(e.is_ok() && r.whole && r.body == b"abc");
+        // больше просили не читать
+        let (r, e) = read_reply(&mut Slow(vec![b"HTTP/1.1 200 OK\r\nContent-Length: 900\r\n\r\nabcdef"]), 6);
+        assert!(e.is_ok() && !r.whole && r.body == b"abcdef");
+    }
+
+    #[test]
+    fn broken_answer_keeps_what_has_come() {
+        let read = |parts: &[&'static [u8]]| read_reply(&mut Slow(parts.to_vec()), 1000);
+        for (parts, body) in [
+            (vec![&b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc"[..]], &b"abc"[..]),
+            (vec![b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc"], b"abc"),
+            (vec![b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"], b""),
+            (vec![b"HTTP/1.1 200 OK\r\nServ"], b""),
+        ] {
+            let (r, e) = read(&parts);
+            assert!(is_timeout(&e.unwrap_err()) && !r.whole);
+            assert_eq!((r.status(), r.body.as_slice()), (Some(200), body));
+        }
+        let (r, _) = read(&[b"\x15\x03\x01", b""]);
+        assert_eq!(r.status(), None);
     }
 
     /// Ручная проверка с сетью: cargo test core::net -- --ignored
     #[test]
     #[ignore]
     fn live_https() {
-        let r = check_host("github.com", true);
-        assert!(r.ok, "{r:?}");
-        let r = check_host("1.1.1.1", false);
-        assert!(r.ok, "{r:?}");
         let b = http_get_text("https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main/.service/version.txt", Duration::from_secs(15)).unwrap();
         assert!(!b.trim().is_empty());
         assert!(http_get("https://api.github.com/repos/Flowseal/zapret-discord-youtube/nope", Duration::from_secs(15))

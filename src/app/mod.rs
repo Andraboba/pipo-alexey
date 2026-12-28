@@ -140,7 +140,7 @@ pub struct App {
 
 /// Действия, которые запускают или останавливают запрет: с «Пульта», из полосы вверху, из меню лампы или трея и с
 /// карточки связи.
-const ZAPRET_KEYS: [&str; 4] = ["zapret", "restart", "lamp", "cover-games"];
+const ZAPRET_KEYS: [&str; 5] = ["zapret", "restart", "lamp", "cover-games", "site-fix"];
 
 /// Где смотреть, чем кончилась задача.
 fn tab_of(kind: Kind) -> Tab {

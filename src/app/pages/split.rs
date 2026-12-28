@@ -2,7 +2,6 @@
 
 use crate::app::App;
 use crate::core::api;
-use crate::core::net::HostCheck;
 use crate::core::split::{RulePatch, RuleView};
 use crate::ui::gfx::{Icon, Rect};
 use crate::ui::ui::{id, id2, Btn, Ui};
@@ -25,23 +24,13 @@ pub struct State {
     cc: String,
     geo_route: String,
     filter: String,
-    check: Option<(HostCheck, bool)>,
     map_open: bool,
 }
 
 impl Default for State {
     fn default() -> Self {
-        State { value: String::new(), note: String::new(), route: "direct".into(), cc: String::new(), geo_route: "direct".into(), filter: "all".into(), check: None, map_open: false }
+        State { value: String::new(), note: String::new(), route: "direct".into(), cc: String::new(), geo_route: "direct".into(), filter: "all".into(), map_open: false }
     }
-}
-
-/// Проверка доступа к домену (в фоне), результат — в карточку.
-fn check(app: &mut App, host: String) {
-    if host.trim().is_empty() {
-        app.toast_err("Введите домен");
-        return;
-    }
-    app.run("check-host", move || api::check_host(host.trim()), |app, r| app.pages.split.check = Some(r));
 }
 
 pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
@@ -86,7 +75,8 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         }
         let can = !st.value.trim().is_empty() && !busy;
         let (r1, add) = ui.icon_button(id("sp-add"), cx, cy, Icon::Plus, "Добавить", Btn::Solid, can, false);
-        let (r2, chk) = ui.button(id("sp-check"), r1.r() + ui.px(8.0), cy, "Проверить доступ", Btn::Normal, !app.is_busy("check-host"), false);
+        let named = !app.pages.split.value.trim().is_empty();
+        let (r2, chk) = ui.button(id("sp-check"), r1.r() + ui.px(8.0), cy, "Проверить доступ", Btn::Normal, named && !app.is_busy("site"), false);
         if (add || (enter && can)) && !busy {
             let st = &app.pages.split;
             let (value, route, note) = (st.value.trim().to_string(), st.route.clone(), st.note.clone());
@@ -101,7 +91,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         }
         if chk {
             let v = app.pages.split.value.clone();
-            check(app, v);
+            super::site::open(app, &v);
         }
         r2.b()
     }) + gap;
@@ -164,53 +154,6 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
             ny + ui.para(x, ny, w, f, th.muted, note)
         }
     }) + gap;
-
-    // результат проверки
-    if let Some((r, zapret_on)) = app.pages.split.check.clone() {
-        y = card(app, ui, x, y, w, |app, ui, x, y, w| {
-            let th = ui.th;
-            let fb = ui.font(15.0, true);
-            let mut cx = x + ui.text(x, y, fb, th.text, &format!("{}  ", r.host));
-            cx += ui.text(cx, y, fb, if r.ok { th.teal } else { th.red }, if r.ok { "открывается" } else { "не открывается" });
-            ui.text(cx + ui.px(10.0), y + ui.px(2.0), ui.mono(12.0), th.faint, &format!("{} мс", r.ms));
-            let fl = ui.font(12.0, true);
-            let cw = ui.tw(fl, "Скрыть");
-            if ui.button(id("chk-close"), x + w - cw, y + ui.px(2.0), "Скрыть", Btn::Link, true, true).1 {
-                app.pages.split.check = None;
-            }
-            let mut row = super::Row::new(ui, x, y + ui.lh(fb) + ui.px(10.0), w);
-            row.h = ui.px(24.0);
-            let f = ui.font(12.0, false);
-            for s in &r.steps {
-                let name = match s.step.as_str() {
-                    "dns" => "DNS",
-                    "tcp" => "TCP 443",
-                    "tls" => "TLS",
-                    "http" => "HTTP",
-                    o => o,
-                };
-                let text = ui.fonts.ellipsize(f, &format!("{name}: {}", s.detail), w);
-                let tw = ui.tw(f, &text) + ui.px(16.0);
-                let (sx, sy) = row.place(ui, tw, ui.px(24.0));
-                let rr = Rect::new(sx, sy, tw, ui.px(24.0));
-                let c = if s.ok { th.green } else { th.red };
-                ui.rrect(rr, 6.0, c.with_alpha(0.12), Some(c.with_alpha(0.35)));
-                let under = ui.under;
-                ui.under = c.with_alpha(0.12).over(th.panel);
-                ui.text(sx + ui.px(8.0), sy + (rr.h - ui.lh(f)) / 2, f, th.text, &text);
-                ui.under = under;
-                ui.tooltip(id2(id("step"), &s.step), rr, &s.detail);
-            }
-            let verdict = if zapret_on {
-                "Запрет сейчас работает, проверка шла через него, если домен в его списках"
-            } else if r.ok {
-                "Запрет выключен, а сайт открывается. Он не заблокирован, его можно пустить напрямую"
-            } else {
-                "Запрет выключен, и сайт не открывается. Вероятно, он заблокирован: отправьте его через запрет"
-            };
-            hint(ui, x, row.bottom() + ui.px(6.0), w, verdict) - ui.px(12.0)
-        }) + gap;
-    }
 
     // список правил
     y = card(app, ui, x, y, w, |app, ui, x, y, w| rules(app, ui, x, y, w, busy)) + gap;
@@ -389,7 +332,7 @@ fn rules(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, busy: bool) -> i32 
                     app.toast(format!("GeoIP {label}: {what}"));
                 });
             }
-            _ => check(app, rid),
+            _ => super::site::open(app, &rid),
         }
     }
     y - ui.px(6.0)

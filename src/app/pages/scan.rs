@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::app::App;
+use crate::app::{App, Tab};
 use crate::core::api::{self, ScanInfo};
 use crate::core::jobs::{Job, Kind, Output, State as JState};
 use crate::core::scan::{breaks, lat_of, lat_text, ranked, CheckRes, Meta, ScanResult, Target, HELLO_TIMEOUT_MS, LAT_OK_MS, LAT_SLOW_MS};
@@ -36,6 +36,19 @@ pub fn load(app: &mut App) {
         }
         st.info = Some(info);
     });
+}
+
+/// Открыть «Подбор» с этими сайтами среди целей.
+pub fn aim(app: &mut App, hosts: &[String]) {
+    let custom = &mut app.pages.scan.custom;
+    for h in hosts.iter().filter(|h| !custom.lines().any(|l| l.trim() == h.as_str())).collect::<Vec<_>>() {
+        if !custom.is_empty() && !custom.ends_with('\n') {
+            custom.push('\n');
+        }
+        custom.push_str(h);
+    }
+    app.go(Tab::Scan);
+    app.toast("Сайт добавлен в «Свои цели». Запустите подбор");
 }
 
 pub fn on_job_finished(app: &mut App, job: &Job) {

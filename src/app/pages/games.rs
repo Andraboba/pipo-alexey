@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::app::App;
-use crate::core::gamecheck::{Findings, Missing, Way};
+use crate::core::gamecheck::{Findings, Missing};
+use crate::core::lists::Way;
 use crate::core::jobs::{Job, Kind, Output, State as JState};
 use crate::core::{api, presets};
 use crate::core::split::{self, ProfilePatch, ProfileView};

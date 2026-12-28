@@ -14,7 +14,7 @@
 //! Сначала прогон без запрета (базовая линия). На время подбора IPSet переводится в «Все».
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -451,7 +451,7 @@ pub fn url_hostname(url: &str) -> Option<String> {
 }
 
 /// Порт из URL (по умолчанию 443, у http:// — 80).
-fn url_port(url: &str) -> Option<u16> {
+pub(super) fn url_port(url: &str) -> Option<u16> {
     let (scheme, rest) = url.split_once("://")?;
     let netloc = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
     let hostport = netloc.rsplit_once('@').map(|(_, h)| h).unwrap_or(netloc);
@@ -466,7 +466,7 @@ fn url_port(url: &str) -> Option<u16> {
 }
 
 /// Путь с запросом — то, что стоит в первой строке HTTP: https://x?a=1#b → /?a=1.
-fn url_path(url: &str) -> String {
+pub(super) fn url_path(url: &str) -> String {
     let rest = url.split_once("://").map_or("", |(_, r)| r).split('#').next().unwrap_or("");
     let path = &rest[rest.find(['/', '?']).unwrap_or(rest.len())..];
     if path.starts_with('/') { path.into() } else { format!("/{path}") }
@@ -537,8 +537,16 @@ pub fn browser_hello(host: &str, rnd: &[u8; 96]) -> Vec<u8> {
 /// время от начала подключения до первой записи ответа сервера. DNS не в счёт: его скорость от
 /// стратегии не зависит, а при подсчёте по худшему сайту давала бы шум.
 fn hello_probe(host: &str) -> Result<u64, String> {
-    use std::io::{Read, Write};
     let addr = (host, 443).to_socket_addrs().ok().and_then(|mut a| a.next()).ok_or("DNS: адрес не найден")?;
+    match greet(addr, host)? {
+        (ms, true) => Ok(ms),
+        (_, false) => Err("сервер отказал (TLS alert)".into()),
+    }
+}
+
+/// Поздороваться с сервером, как браузер, под этим именем: (за сколько мс ответил, согласен ли продолжать).
+pub(super) fn greet(addr: SocketAddr, host: &str) -> Result<(u64, bool), String> {
+    use std::io::{Read, Write};
     let t0 = Instant::now();
     let limit = Duration::from_millis(HELLO_TIMEOUT_MS);
     let mut s = TcpStream::connect_timeout(&addr, limit).map_err(|e| format!("TCP {}", net::err_name(&e)))?;
@@ -556,8 +564,8 @@ fn hello_probe(host: &str) -> Result<u64, String> {
     let _ = s.set_read_timeout(Some(left));
     let mut head = [0u8; 5];
     match s.read_exact(&mut head) {
-        Ok(()) if head[0] == 0x16 => Ok(ms_since(t0)),
-        Ok(()) if head[0] == 0x15 => Err("сервер отказал (TLS alert)".into()),
+        Ok(()) if head[0] == 0x16 => Ok((ms_since(t0), true)),
+        Ok(()) if head[0] == 0x15 => Ok((ms_since(t0), false)),
         Ok(()) => Err("непонятный ответ".into()),
         Err(e) if net::is_timeout(&e) => Err(format!("нет ответа за {:.0} с", HELLO_TIMEOUT_MS as f64 / 1000.0)),
         Err(e) => Err(format!("обрыв: {}", net::err_name(&e))),

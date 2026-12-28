@@ -11,10 +11,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::evolve::CONTROLS;
-use super::gamecheck::{Lists, Way};
 use super::gamelink::{self, Cover};
+use super::lists::{Lists, Way};
 use super::scan::{self, CheckRes, Target};
-use super::{net, split, winutil, zapret};
+use super::{net, winutil, zapret};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum What {
@@ -172,8 +172,8 @@ fn service(zdir: &Path, parts: &[Part], with: Scene) -> (Option<Via>, Got) {
 }
 
 /// Отвечает ли хоть один сайт из тех, что провайдеры не закрывают.
-fn online() -> bool {
-    CONTROLS.iter().any(|(_, host)| net::check_host(host, true).ok)
+pub(super) fn online() -> bool {
+    CONTROLS.iter().any(|(_, host)| net::tls_connect(host, 443, Some(host), &[], true, Duration::from_secs(4)).is_ok())
 }
 
 /// Какой дорогой программы ходят на эти сайты.
@@ -190,8 +190,8 @@ fn via(zdir: &Path, parts: &[Part], with: Scene, got: &Got) -> Option<Via> {
     if with.winws.is_none() {
         return Some(Via::Direct);
     }
-    let dir = zapret::live_dir(zdir);
-    let taken = parts.iter().zip(ips).any(|(p, ip)| taken(&dir, p.host, ip));
+    let lists = Lists::load(&zapret::live_dir(zdir));
+    let taken = parts.iter().zip(ips).any(|(p, ip)| lists.site(p.host, ip) == Way::Zapret);
     Some(if taken { Via::Zapret } else { Via::Past })
 }
 
@@ -240,23 +240,6 @@ fn sites(parts: &[Part], check: &dyn Fn(&[Target]) -> BTreeMap<String, CheckRes>
         return Got::Offline;
     }
     Got::Sites(found)
-}
-
-/// Берёт ли запрет этот сайт. dir — папка, по спискам которой живёт служба.
-fn taken(dir: &Path, host: &str, ip: Option<IpAddr>) -> bool {
-    let under = |domain: &String| host.strip_suffix(domain.as_str()).is_some_and(|sub| sub.is_empty() || sub.ends_with('.'));
-    let listed = |file: &str| split::read_list(&dir.join("lists").join(file)).iter().any(under);
-    if listed("list-google.txt") {
-        return true; // исключения для этого списка почти ни одна стратегия не проверяет
-    }
-    if listed("list-exclude.txt") || listed("list-exclude-user.txt") {
-        return false;
-    }
-    match ip.map(|ip| Lists::load(dir).way(&ip)) {
-        Some(Way::Zapret) => true,
-        Some(Way::Direct) => false,
-        Some(Way::Untouched) | None => listed("list-general.txt") || listed("list-general-user.txt"),
-    }
 }
 
 fn target(p: &Part) -> Target {
@@ -417,35 +400,5 @@ mod tests {
                 });
             }
         });
-    }
-
-    #[test]
-    fn what_zapret_takes() {
-        use super::super::zapret::testkit::{temp_dir, write};
-        let (nobody, all) = ("203.0.113.113/32", ""); // режимы IPSet «Никакие» и «Все»
-        for (name, host, ipset, exclude, exclude_ip, want) in [
-            ("YouTube", "www.youtube.com", nobody, "", "", true),
-            ("YouTube пущен напрямую, но стратегии на это не смотрят", "www.youtube.com", nobody, "youtube.com", "", true),
-            ("Discord", "gateway.discord.gg", nobody, "", "", true),
-            ("Discord пущен напрямую", "gateway.discord.gg", all, "discord.gg", "", false),
-            ("напрямую пущен адрес", "gateway.discord.gg", all, "", "198.51.100.0/24", false),
-            ("домена в списках нет", "example.com", nobody, "", "", false),
-            ("домена нет, есть адрес", "example.com", "198.51.100.0/24", "", "", true),
-            ("берёт все адреса", "example.com", all, "", "", true),
-            ("похожий, но чужой домен", "notdiscord.gg", nobody, "", "", false),
-        ] {
-            let d = temp_dir("taken");
-            for (file, text) in [
-                ("list-google.txt", "youtube.com\n"),
-                ("list-general.txt", "# Discord\ndiscord.gg\n"),
-                ("list-exclude-user.txt", exclude),
-                ("ipset-all.txt", ipset),
-                ("ipset-exclude-user.txt", exclude_ip),
-            ] {
-                write(&d.join("lists").join(file), text);
-            }
-            assert_eq!(taken(&d, host, "198.51.100.7".parse().ok()), want, "{name}");
-            std::fs::remove_dir_all(&d).unwrap();
-        }
     }
 }

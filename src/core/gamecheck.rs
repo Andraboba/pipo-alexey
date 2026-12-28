@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::jobs::{Job, Level, Output};
+use super::lists::{Lists, Way};
 use super::netwatch::{self, Peer, Program};
 use super::{net, split, Res};
 
@@ -15,14 +16,6 @@ const LIMIT: Duration = Duration::from_secs(10 * 60);
 /// Владельцев спрашиваем не больше чем у стольких подсетей.
 const MAX_LOOKUPS: usize = 24;
 const OVERVIEW_URL: &str = "https://stat.ripe.net/data/prefix-overview/data.json?resource={ip}&sourceapp=pipo-alexey";
-
-/// Что запрет делает с адресом сейчас.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Way {
-    Zapret,
-    Direct,
-    Untouched,
-}
 
 /// Подсеть, которой нет в профиле.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,31 +117,6 @@ fn candidates(game: &str, programs: &[Program]) -> (Vec<Candidate>, bool) {
     (out, sure)
 }
 
-/// Списки запрета, по которым видно, что будет с адресом.
-pub(super) struct Lists {
-    zapret: Vec<String>,
-    direct: Vec<String>,
-}
-
-impl Lists {
-    pub(super) fn load(zdir: &Path) -> Lists {
-        let l = zdir.join("lists");
-        let mut direct = split::read_list(&l.join("ipset-exclude.txt"));
-        direct.extend(split::read_list(&l.join("ipset-exclude-user.txt")));
-        Lists { zapret: split::read_list(&l.join("ipset-all.txt")), direct }
-    }
-
-    pub(super) fn way(&self, ip: &IpAddr) -> Way {
-        if split::covers(&self.direct, ip) {
-            Way::Direct
-        } else if self.zapret.is_empty() || split::covers(&self.zapret, ip) {
-            Way::Zapret // пустой ipset-all — режим «Все адреса»
-        } else {
-            Way::Untouched
-        }
-    }
-}
-
 /// Кому принадлежит адрес: (объявленная подсеть, владелец).
 type Lookup<'a> = &'a (dyn Fn(&IpAddr) -> Option<(String, String)> + Sync);
 
@@ -214,7 +182,7 @@ fn analyze(peers: &[Peer], have: &[String], lists: &Lists, lookup: Lookup) -> Fi
         let info = owners.get(&net_for(&ip, None));
         let net = net_for(&ip, info.map(|i| i.0.as_str()));
         let i = missing.iter().position(|m| m.net == net).unwrap_or_else(|| {
-            missing.push(Missing { net, ips: Vec::new(), owner: info.map(|i| i.1.clone()), ports: Vec::new(), sent: 0, recv: 0, game: false, way: lists.way(&ip) });
+            missing.push(Missing { net, ips: Vec::new(), owner: info.map(|i| i.1.clone()), ports: Vec::new(), sent: 0, recv: 0, game: false, way: lists.address(&ip) });
             missing.len() - 1
         });
         let m = &mut missing[i];
@@ -315,7 +283,7 @@ mod tests {
     #[test]
     fn missing_networks_are_grouped_and_sized() {
         let have = s(&["15.197.64.0/19"]);
-        let lists = Lists { zapret: s(&["166.117.0.0/16", "9.9.9.0/24"]), direct: s(&["9.9.9.9"]) };
+        let lists = Lists::of_networks(s(&["166.117.0.0/16", "9.9.9.0/24"]), s(&["9.9.9.9"]));
         let peers = [
             peer("15.197.68.81", 15032, true, 100, 90),
             peer("34.160.81.5", 443, false, 5000, 5000),

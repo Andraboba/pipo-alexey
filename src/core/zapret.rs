@@ -453,7 +453,7 @@ const WS_SCHEMES: [WsScheme; 2] = [
 ];
 
 /// Определена ли в Lua-файле глобальная функция name.
-fn has_lua_function(file: &Path, name: &str) -> bool {
+pub fn has_lua_function(file: &Path, name: &str) -> bool {
     let defines = |line: &str| {
         let rest = line.trim_start().strip_prefix("function ").and_then(|r| r.trim_start().strip_prefix(name));
         rest.is_some_and(|r| r.trim_start().starts_with('('))

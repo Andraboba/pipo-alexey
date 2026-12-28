@@ -25,6 +25,8 @@ pub struct State {
     code: String,
     /// раскрыт ли список целей в результате
     names_open: bool,
+    /// применять без приёмов про запас
+    no_spares: bool,
 }
 
 pub fn load(app: &mut App) {
@@ -234,15 +236,28 @@ fn save_and_install(app: &mut App, save: impl FnOnce() -> crate::core::Res<api::
 }
 
 fn apply(app: &mut App, b: &Top) {
-    let installed = app.status.as_ref().is_some_and(|s| s.zapret.service.is_some());
-    let body = format!(
-        "Сохраню её как «general (PIPO EVO N).bat» в набор kinlay0. QUIC, Discord и игры останутся как в «SIMPLE FAKE», а TLS (YouTube, сайты из списков и IPSet) пойдёт по найденной цепочке:\n{}\n\nВаши собственные цели (если были) добавлю в «Сплит» через запрет, иначе стратегия их не тронет.\n\n{}",
-        b.steps.join(" → "),
-        if installed { "Служба переключится на неё. Если запрет работает, перезапустите его." } else { "Служба будет создана без автозапуска и не запустится сама." }
-    );
-    let key = b.key.clone();
-    app.confirm("Применить найденную стратегию?", body, "Применить", false, move |app| {
-        save_and_install(app, move || api::evolve_save(&key), false);
+    let (key, steps, with_spares) = (b.key.clone(), b.steps.join(" → "), !app.pages.evolve.no_spares);
+    let find = {
+        let key = key.clone();
+        move || Ok(if with_spares { api::evolve_spares(&key) } else { Vec::new() })
+    };
+    app.run("evo-spares", find, move |app, spares| {
+        let installed = app.status.as_ref().is_some_and(|s| s.zapret.service.is_some());
+        let list: Vec<String> = spares.iter().map(|s| format!("• {}", s.join(" → "))).collect();
+        let about = if !with_spares {
+            String::new()
+        } else if list.is_empty() {
+            "\n\nПриёмов про запас не будет: непохожих на этот поиск не нашёл.".into()
+        } else {
+            format!("\n\nПро запас:\n{}\nНе открылся сайт дважды подряд — для него включится следующий приём.", list.join("\n"))
+        };
+        let body = format!(
+            "Сохраню её как «general (PIPO EVO N).bat» в набор kinlay0. QUIC, Discord и игры останутся как в «SIMPLE FAKE», а TLS (YouTube, сайты из списков и IPSet) пойдёт по найденной цепочке:\n{steps}{about}\n\nВаши собственные цели (если были) добавлю в «Сплит» через запрет, иначе стратегия их не тронет.\n\n{}",
+            if installed { "Служба переключится на неё. Если запрет работает, перезапустите его." } else { "Служба будет создана без автозапуска и не запустится сама." }
+        );
+        app.confirm("Применить найденную стратегию?", body, "Применить", false, move |app| {
+            save_and_install(app, move || api::evolve_save(&key, spares), false);
+        });
     });
 }
 
@@ -398,6 +413,13 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summary, jo
         ui.text(x, y, f, th.faint, "Пока ничего не проверено");
         y += ui.lh(f) + ui.px(8.0);
     }
+    if !res.best.is_empty() {
+        let (r, v) = ui.switch(id("evo-spares"), x, y, !app.pages.evolve.no_spares, true, "Применять с приёмами про запас");
+        if let Some(on) = v {
+            app.pages.evolve.no_spares = !on;
+        }
+        y = hint(ui, x, r.b(), w, "В стратегию войдут ещё до двух приёмов из этого поиска, устроенных иначе. Перестал открываться сайт — запрет сам перейдёт для него на следующий, без перезапуска");
+    }
     let mut apply_b = None;
     let f = ui.font(13.0, false);
     for (i, b) in res.best.iter().enumerate() {
@@ -427,9 +449,10 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summary, jo
                 let (ax, ay) = row.place(ui, ui.tw(fa, "→"), ui.px(20.0));
                 ui.text(ax, ay + ui.px(2.0), fa, th.faint, "→");
             }
-            let tw = ui.tw(ui.mono(12.0), s) + ui.px(16.0);
-            let (tx, ty) = row.place(ui, tw.min(steps_w), ui.px(20.0));
-            ui.tag(tx, ty, s, None, None);
+            let s = ui.fonts.ellipsize(ui.mono(12.0), s, steps_w - ui.px(16.0));
+            let tw = ui.tw(ui.mono(12.0), &s) + ui.px(16.0);
+            let (tx, ty) = row.place(ui, tw, ui.px(20.0));
+            ui.tag(tx, ty, &s, None, None);
         }
         let mut my = row.bottom() + ui.px(6.0);
         let mut fixed = format!("чинит {} из {}", b.fixed, res.blocked_count);

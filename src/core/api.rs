@@ -492,19 +492,24 @@ pub fn evolve_import_save(code: &str) -> Res<Saved> {
     change()?;
     let z = zdir();
     let sh = evolve::parse_code(code)?;
-    let name = evolve::save_bat(&z, &sh.steps)?;
+    let name = evolve::save_bat(&z, &[sh.steps])?;
     let added = route_through_zapret(&z, &sh.domains)?;
     Ok(Saved { strategy: name, added, status: zapret::status(&z) })
 }
 
-/// Найденную цепочку — в general (PIPO EVO N).bat. Домены своих целей — в сплит «через запрет».
-pub fn evolve_save(key: &str) -> Res<Saved> {
+/// Приёмы, которые можно взять про запас к найденной стратегии.
+pub fn evolve_spares(key: &str) -> Vec<Vec<String>> {
+    evolve::saved_spares(key)
+}
+
+/// Найденную цепочку с приёмами про запас — в general (PIPO EVO N).bat. Домены своих целей — в сплит «через запрет».
+pub fn evolve_save(key: &str, spares: Vec<Vec<String>>) -> Res<Saved> {
     change()?;
     let z = zdir();
     let Some((steps, domains)) = evolve::saved_candidate(key) else {
         bail!("такой стратегии нет в результатах — запустите эволюцию заново");
     };
-    let name = evolve::save_bat(&z, &steps)?;
+    let name = evolve::save_bat(&z, &[vec![steps], spares].concat())?;
     let added = route_through_zapret(&z, &domains)?;
     Ok(Saved { strategy: name, added, status: zapret::status(&z) })
 }

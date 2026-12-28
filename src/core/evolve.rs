@@ -15,7 +15,7 @@
 //!
 //!     evolve(job, Params { evaluate, .. })    — движок, без сети и winws (для тестов)
 //!     run_evolve(job, zdir, targets, hours)   — настоящий запуск
-//!     save_bat(zdir, steps)                   — найденное в general (PIPO EVO N).bat
+//!     save_bat(zdir, chains)                  — найденное в general (PIPO EVO N).bat
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -1237,6 +1237,73 @@ fn saved_candidate_in(dir: &Path, key: &str) -> Option<(Vec<String>, Vec<String>
     Some((steps, custom_domains(&st.targets.unwrap_or_default())))
 }
 
+/// Сколько приёмов берём про запас. Каждый следующий ждёт ещё двух неудач, поэтому длинная очередь бесполезна.
+const SPARES: usize = 2;
+
+/// Обманы, из-за которых фейк не принимает сам сайт. Научится провайдер узнавать обман — не помогут все приёмы с ним.
+fn fools(g: &[Step]) -> BTreeSet<&str> {
+    g.iter().filter_map(|s| s.get("fool").split('=').next()).filter(|f| !f.is_empty()).collect()
+}
+
+/// Из чего собран приём: есть ли в нём фейк и чем режется пакет.
+fn parts(g: &[Step]) -> BTreeSet<&str> {
+    let of = |s: &Step| if s.func == "fake" || !s.get("fool").is_empty() { Some("fake") } else { None };
+    g.iter().flat_map(|s| [of(s), Some(s.func.as_str())]).flatten().collect()
+}
+
+/// Насколько приёмы похожи: общий обман весит вдвое.
+fn alike(a: &[Step], b: &[Step]) -> usize {
+    2 * fools(a).intersection(&fools(b)).count() + parts(a).intersection(&parts(b)).count()
+}
+
+/// Держатся на разном: перестанет работать один — у другого есть шанс.
+fn apart(a: &[Step], b: &[Step]) -> bool {
+    fools(a).is_disjoint(&fools(b)) && (fools(a), parts(a)) != (fools(b), parts(b))
+}
+
+/// Приёмы про запас к выбранному варианту, из того же поиска. Первым — кто открывает то, что ему не открыть, потом —
+/// самые непохожие: если провайдер научится узнавать выбранный, их он не заметит.
+fn spares(st: &State, key: &str) -> Vec<Vec<String>> {
+    let ids: Vec<&String> = st.baseline.0.iter().map(|(id, _)| id).collect();
+    let cand = |(k, e): &(String, PoolEntry)| -> Option<(String, Cand)> {
+        let genome = e.steps.iter().map(|s| parse_step(s)).collect::<Option<Genome>>()?;
+        let evals = e.evals.iter().map(|r| ids.iter().map(|id| r.get(*id).copied().unwrap_or(0.0)).collect()).collect();
+        (!e.invalid && !e.evals.is_empty()).then(|| (k.clone(), Cand { evals, ms: e.ms.clone(), ..Cand::new(genome, "", 0) }))
+    };
+    let pool: Vec<(String, Cand)> = st.pool.0.iter().filter_map(cand).collect();
+    let mut grader = Grader::new(st.baseline.0.iter().map(|(_, v)| *v).collect());
+    pool.iter().for_each(|(_, c)| grader.see(c));
+    let blocked = grader.blocked();
+    let opens = |c: &Cand| -> HashSet<usize> { blocked.iter().copied().filter(|&t| c.mean(t) >= grader.cap[t] - 1e-9).collect() };
+    let Some((_, main)) = pool.iter().find(|(k, _)| k == key) else { return Vec::new() };
+    let mut open = opens(main);
+    let enough = open.len().div_ceil(2);
+    let mut taken = vec![main];
+    while taken.len() <= SPARES {
+        // место кандидата в очереди; None — в запас не годится
+        let rank = |c: &Cand| {
+            let (score, mine) = (grader.score(c), opens(c));
+            let new = mine.difference(&open).count();
+            // одна цель могла открыться и случайно, ради неё похожий приём не берём
+            let gain = if new > 1 { new } else { 0 };
+            let other = mine.len() >= enough && taken.iter().all(|t| apart(&t.genome, &c.genome));
+            let same = taken.iter().map(|t| alike(&t.genome, &c.genome)).max().unwrap_or(0);
+            let fitness = (score.fitness * 1e5).round() as i64;
+            (score.broke == 0 && (gain > 0 || other)).then_some((gain, std::cmp::Reverse(same), new, fitness))
+        };
+        let next = pool.iter().filter_map(|(_, c)| Some((rank(c)?, c))).max_by_key(|(r, _)| *r);
+        let Some((_, c)) = next else { break };
+        open.extend(opens(c));
+        taken.push(c);
+    }
+    taken[1..].iter().map(|c| c.genome.iter().map(|s| s.to_string()).collect()).collect()
+}
+
+/// Приёмы про запас к найденному варианту.
+pub fn saved_spares(key: &str) -> Vec<Vec<String>> {
+    load_state().map(|st| spares(&st, key)).unwrap_or_default()
+}
+
 /// Шаги найденного варианта из сохранённого состояния и домены «своих целей» того запуска.
 pub fn saved_candidate(key: &str) -> Option<(Vec<String>, Vec<String>)> {
     saved_candidate_in(&settings::data_dir(), key)
@@ -1596,14 +1663,36 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-empty=0 --ctrack-disable=0 
 --name="gamefilterudp" --filter-udp=%GameFilterUDP% --ipset="%LISTS%ipset-all.txt" --ipset-exclude="%LISTS%ipset-exclude.txt" --ipset-exclude="%LISTS%ipset-exclude-user.txt" --out-range=-n3 --payload=all --lua-desync=fake:blob=ACTIVE_GAME:repeats=12:payload=all
 "##;
 
-/// Текст .bat (LF) — байт-в-байт как render_bat в Python.
-pub fn render_bat(steps: &[String], about: &str) -> String {
-    let tls = steps.iter().map(|s| format!("--lua-desync={s}")).collect::<Vec<_>>().join(" ");
+/// Текст .bat (LF). Приём один — байт-в-байт как render_bat в Python. Несколько — первый главный, остальные про запас:
+/// не открылся сайт дважды подряд — winws2 сам берёт для него следующий.
+pub fn render_bat(chains: &[Vec<String>]) -> String {
+    let desync = |steps: &[String], tag: &str| steps.iter().map(|s| format!("--lua-desync={s}{tag}")).collect::<Vec<_>>().join(" ");
+    let text = match chains {
+        [one] => TEMPLATE.replace("{tls}", &desync(one, "")),
+        many => {
+            let turns: Vec<String> = many.iter().enumerate().map(|(i, c)| desync(c, &format!(":strategy={}", i + 1))).collect();
+            TEMPLATE.lines().map(|l| in_turn(l, &turns.join(" ")) + "\n").collect()
+        }
+    };
     // фейки, заданные содержимым, — глобальными опциями рядом с lua-init, как в .bat Flowseal
-    let parsed: Genome = steps.iter().filter_map(|x| parse_step(x)).collect();
+    let parsed: Genome = chains.iter().flatten().filter_map(|x| parse_step(x)).collect();
     let blobs: String = inline_blob_args(&parsed).iter().map(|a| format!("{a} ^\n")).collect();
-    let about = if about.is_empty() { steps.join(" → ") } else { about.to_string() };
-    TEMPLATE.replace("{tls}", &tls).replace("{blobs}", &blobs).replace("{about}", &about)
+    let about: Vec<String> = chains.iter().map(|c| c.join(" → ")).collect();
+    text.replace("{blobs}", &blobs).replace("{about}", &about.join("; про запас: "))
+}
+
+/// Профиль шаблона, в котором TLS идёт по приёмам по очереди. Настройки circular — как в general (CIRCULAR) сборки
+/// kinlay0. Обычный HTTP — отдельным профилем: его неудачи приёмов TLS менять не должны.
+fn in_turn(line: &str, turns: &str) -> String {
+    let Some((head, http)) = line.split_once("--payload=tls_client_hello {tls}") else { return line.into() };
+    let key = if head.contains("youtube") { "yt" } else if head.contains("domain tls") { "gen" } else { "ip" };
+    let circular = format!("--in-range=-s34228 --out-range=-s34228 --payload=all --lua-desync=circular:key={key}:nld=2:fails=2:time=120:retrans=2:reset");
+    let tls = format!("{}{circular} --payload=tls_client_hello {turns}", head.replace("--filter-tcp=80,", "--filter-tcp="));
+    if !http.contains("--payload=http_req") {
+        return tls + http;
+    }
+    let (ports, rest) = head.split_once("--filter-tcp=").and_then(|(n, r)| Some((n, r.split_once(' ')?.1))).unwrap_or((head, ""));
+    format!("{tls} --new ^\n{}--filter-tcp=80 {rest}{}", ports.replace(" tls\"", " http\""), http.trim_start())
 }
 
 /// "general (PIPO EVO 12)" → 12.
@@ -1612,9 +1701,9 @@ fn evo_number(stem: &str) -> Option<u64> {
     (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok()).flatten()
 }
 
-fn save_bat_in(kdir: &Path, steps: &[String]) -> Res<String> {
+fn save_bat_in(kdir: &Path, chains: &[Vec<String>]) -> Res<String> {
     // имена фейков — как в blobs.lua этого набора
-    let text = zapret::fix_bat_blobs(kdir, &render_bat(steps, ""));
+    let text = zapret::fix_bat_blobs(kdir, &render_bat(chains));
     let mut nums = Vec::new();
     if let Ok(rd) = std::fs::read_dir(kdir) {
         for entry in rd.flatten() {
@@ -1633,9 +1722,14 @@ fn save_bat_in(kdir: &Path, steps: &[String]) -> Res<String> {
             }
         }
     }
-    check_steps(steps)?; // только знакомые функции и безопасные для cmd символы: без кавычек, %, ^, & и пробелов
+    for steps in chains {
+        check_steps(steps)?; // только знакомые функции и безопасные для cmd символы: без кавычек, %, ^, & и пробелов
+    }
+    if chains.len() > 1 && !zapret::has_lua_function(&kdir.join("lua").join("zapret-auto.lua"), "circular") {
+        bail!("этот набор kinlay0 не умеет менять приёмы — обновите его или примените стратегию без запасных");
+    }
     let have = available_blobs(kdir);
-    let parsed: Genome = steps.iter().filter_map(|x| parse_step(x)).collect();
+    let parsed: Genome = chains.iter().flatten().filter_map(|x| parse_step(x)).collect();
     let missing: Vec<String> = blobs_of(&parsed).into_iter().filter(|b| !have.contains(b) && !is_hex_blob(b)).collect();
     if !missing.is_empty() {
         bail!("в blobs.lua набора kinlay0 нет фейков: {} — стратегия не заработает", missing.join(", "));
@@ -1652,10 +1746,10 @@ fn save_bat_in(kdir: &Path, steps: &[String]) -> Res<String> {
     Ok(format!("{name}{}", zapret::KINLAY_TAG))
 }
 
-/// Записать цепочку как general (PIPO EVO N).bat в набор kinlay0; вернуть имя стратегии с « [kinlay0]».
-/// Та же цепочка второй раз не пишется.
-pub fn save_bat(zdir: &Path, steps: &[String]) -> Res<String> {
-    save_bat_in(&kinlay0(zdir)?, steps)
+/// Записать цепочку и приёмы про запас к ней как general (PIPO EVO N).bat в набор kinlay0; вернуть имя стратегии с
+/// « [kinlay0]». То же самое второй раз не пишется.
+pub fn save_bat(zdir: &Path, chains: &[Vec<String>]) -> Res<String> {
+    save_bat_in(&kinlay0(zdir)?, chains)
 }
 
 #[cfg(test)]
@@ -1840,7 +1934,7 @@ mod tests {
         let g = &seeds[0].1;
         assert_eq!(g[0].get("blob"), "hex_0f"); // по содержимому: zero4 в другом .bat — 0x00000000
         assert!(probe_args(Path::new("C:\\Z2"), g).contains(&"--blob=hex_0f:0x0f".to_string()));
-        let bat = render_bat(&g.iter().map(|s| s.to_string()).collect::<Vec<_>>(), "");
+        let bat = render_bat(&[g.iter().map(|s| s.to_string()).collect()]);
         assert!(bat.contains("--lua-init=@\"%LUA%blobs.lua\" ^\n--blob=hex_0f:0x0f ^\n--name=\"domain quic\""));
         assert!(bat.contains("--lua-desync=fake:blob=hex_0f:repeats=6"));
     }
@@ -2161,10 +2255,10 @@ mod tests {
     fn saved_bat_numbers_and_crlf() {
         let d = kinlay_dir();
         let steps = strs(&["fake:blob=tls_google:repeats=6:tcp_md5", "multidisorder:pos=midsld"]);
-        let name = save_bat_in(&d, &steps).unwrap();
+        let name = save_bat_in(&d, std::slice::from_ref(&steps)).unwrap();
         assert_eq!(name, "general (PIPO EVO 1) [kinlay0]");
-        assert_eq!(save_bat_in(&d, &steps).unwrap(), name); // та же цепочка — тот же файл
-        assert_eq!(save_bat_in(&d, &strs(&["multisplit:pos=2"])).unwrap(), "general (PIPO EVO 2) [kinlay0]");
+        assert_eq!(save_bat_in(&d, std::slice::from_ref(&steps)).unwrap(), name); // та же цепочка — тот же файл
+        assert_eq!(save_bat_in(&d, &[strs(&["multisplit:pos=2"])]).unwrap(), "general (PIPO EVO 2) [kinlay0]");
         let bytes = std::fs::read(d.join("general (PIPO EVO 1).bat")).unwrap();
         assert!(bytes.windows(2).any(|w| w == b"\r\n")); // CRLF, как у .bat сборки
         assert!(!bytes.windows(2).any(|w| w[1] == b'\n' && w[0] != b'\r'));
@@ -2180,14 +2274,14 @@ mod tests {
         let d = kinlay_dir();
         let lua = "local blobs = {\n\tACTIVE_GAME = \"a.bin\",\n\tACTIVE_DISCORD = \"b.bin\",\n\tquic_google = \"c.bin\",\n\ttls_google = \"d.bin\",\n\ttls_teamspeak = \"e.bin\",\n}\n";
         std::fs::write(d.join("lua").join("blobs.lua"), lua).unwrap();
-        save_bat_in(&d, &strs(&["multisplit:pos=2"])).unwrap();
+        save_bat_in(&d, &[strs(&["multisplit:pos=2"])]).unwrap();
         let path = d.join("general (PIPO EVO 1).bat");
         let text = std::fs::read_to_string(&path).unwrap();
         let used: BTreeSet<&str> = text.split(":blob=").skip(1).map(|t| t.split([':', ' ', '\r', '\n']).next().unwrap()).collect();
         assert_eq!(used, ["ACTIVE_DISCORD", "ACTIVE_GAME", "quic_google", "tls_google", "tls_teamspeak"].into());
         // файл прошлой версии с неверным регистром — та же стратегия, второй раз не пишется
         std::fs::write(&path, text.replace("ACTIVE_GAME", "active_game").replace("ACTIVE_DISCORD", "active_discord")).unwrap();
-        assert_eq!(save_bat_in(&d, &strs(&["multisplit:pos=2"])).unwrap(), "general (PIPO EVO 1) [kinlay0]");
+        assert_eq!(save_bat_in(&d, &[strs(&["multisplit:pos=2"])]).unwrap(), "general (PIPO EVO 1) [kinlay0]");
         assert_eq!(pipo_files(&d), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -2196,23 +2290,114 @@ mod tests {
     fn unsafe_step_and_missing_blob_refused() {
         let d = kinlay_dir();
         for bad in ["fake:blob=x&calc", "fake:blob=\"x\"", "fake:blob=%PATH%", "send:x"] {
-            assert!(save_bat_in(&d, &strs(&[bad])).is_err(), "{bad}");
+            assert!(save_bat_in(&d, &[strs(&[bad])]).is_err(), "{bad}");
+            assert!(save_bat_in(&d, &[strs(&["multisplit:pos=2"]), strs(&[bad])]).is_err(), "{bad} про запас");
         }
-        let e = save_bat_in(&d, &strs(&["fake:blob=tls_retext:tcp_md5", "multisplit:pos=2"])).unwrap_err();
+        let e = save_bat_in(&d, &[strs(&["fake:blob=tls_retext:tcp_md5", "multisplit:pos=2"])]).unwrap_err();
         assert!(e.0.contains("tls_retext"), "{e}");
+        // набор без circular приёмы менять не сможет
+        let two = [strs(&["multisplit:pos=2"]), strs(&["multidisorder:pos=1"])];
+        assert!(save_bat_in(&d, &two).unwrap_err().0.contains("не умеет менять приёмы"));
         assert_eq!(pipo_files(&d), 0);
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
     fn render_bat_matches_template() {
-        let bat = render_bat(&strs(&STEPS), "");
+        let bat = render_bat(&[strs(&STEPS)]);
         assert!(bat.starts_with("@echo off\nchcp 65001 > nul\n"));
         assert!(bat.contains(":: Создано Пипо Алексеем (эволюция стратегий): fake:blob=tls_google:repeats=6:tcp_md5 → multisplit:pos=midsld\n"));
         assert!(bat.contains("--payload=tls_client_hello --lua-desync=fake:blob=tls_google:repeats=6:tcp_md5 --lua-desync=multisplit:pos=midsld --new ^\n"));
         assert!(bat.contains("--lua-init=@\"%LUA%blobs.lua\" ^\n--name=\"domain quic\""));
         assert!(bat.ends_with("repeats=12:payload=all\n"));
         assert!(!bat.contains('{'));
+    }
+
+    #[test]
+    fn spare_tricks_take_turns_and_leave_plain_http_alone() {
+        let bat = render_bat(&[strs(&STEPS), strs(&["fake:blob=hex_00ff:badsum"])]);
+        let start = bat.split("winws2.exe\"").nth(1).unwrap().replace("^\n", " ");
+        let args: Vec<String> = start.split_whitespace().map(str::to_owned).collect();
+        assert_eq!(zapret::tricks(&args), (2, 2));
+        let profiles: Vec<Vec<String>> = args.split(|a| a == "--new").map(<[String]>::to_vec).collect();
+        let named = |n: &str| profiles.iter().find(|p| p.join(" ").contains(&format!("--name=\"{n}\""))).unwrap_or_else(|| panic!("нет профиля {n}")).join(" ");
+        let tls = " --in-range=-s34228 --out-range=-s34228 --payload=all --lua-desync=circular:key=KEY:nld=2:fails=2:time=120:retrans=2:reset \
+             --payload=tls_client_hello --lua-desync=fake:blob=tls_google:repeats=6:tcp_md5:strategy=1 \
+             --lua-desync=multisplit:pos=midsld:strategy=1 --lua-desync=fake:blob=hex_00ff:badsum:strategy=2";
+        for (name, key, ports) in [("youtube", "yt", "443"), ("domain tls", "gen", "443"), ("ip tls", "ip", "443,8443")] {
+            let p = named(name);
+            assert!(p.contains(&format!("--filter-tcp={ports} ")) && p.ends_with(&tls.replace("KEY", key)), "{p}");
+        }
+        for (name, list) in [("domain http", "list-general.txt"), ("ip http", "ipset-all.txt")] {
+            let p = named(name);
+            assert!(p.contains("--filter-tcp=80 --") && p.contains(list) && !p.contains("strategy="), "{p}");
+            assert!(p.ends_with("--payload=http_req --lua-desync=fake:blob=tls_teamspeak:repeats=6:tcp_ts=-600000 --lua-desync=multisplit:pos=2"), "{p}");
+        }
+        assert_eq!(profiles.len(), 9 + 2, "остальные профили — как были, к ним добавились два для HTTP");
+        assert_eq!(bat.matches("--blob=hex_00ff:0x00ff").count(), 1);
+        assert!(bat.contains("multisplit:pos=midsld; про запас: fake:blob=hex_00ff:badsum\n") && !bat.contains('{'));
+    }
+
+    #[test]
+    fn spares_open_what_the_chosen_one_cannot_and_work_differently() {
+        // цели a…g закрыты, ok открыта; строка — что открывает вариант
+        let st = |pool: &[(&str, &str)]| -> State {
+            let ids = ["a", "b", "c", "d", "e", "f", "g", "ok"];
+            let row = |opens: &str| ids.iter().map(|id| (id.to_string(), f64::from(u8::from(opens.contains(id))))).collect();
+            let entry = |steps: &str, opens: &str| PoolEntry {
+                steps: steps.split(" → ").map(str::to_owned).collect(),
+                evals: vec![row(opens)],
+                ms: vec![100],
+                invalid: false,
+                origin: String::new(),
+                born: 0,
+            };
+            State {
+                baseline: Ordered(ids.iter().map(|id| (id.to_string(), f64::from(u8::from(*id == "ok")))).collect()),
+                pool: Ordered(pool.iter().map(|(s, o)| (s.to_string(), entry(s, o))).collect()),
+                ..Default::default()
+            }
+        };
+        const MAIN: &str = "fake:blob=stun:tcp_seq=-10000 → multisplit:pos=2";
+        let of = |pool: &[(&str, &str)]| -> Vec<String> { spares(&st(pool), MAIN).iter().map(|c| c.join(" → ")).collect() };
+        let main = (MAIN, "a b c d ok");
+        // тот же обман — не запас, с каким бы фейком и как бы ни резали; одна лишняя цель могла открыться случайно
+        let twin = ("fake:blob=stun2:tcp_seq=-10000 → multidisorder:pos=1", "a b c d e ok");
+        assert_eq!(of(&[main, twin]), [""; 0]);
+        // без фейка и с другим обманом — запас, хоть и чинят меньше
+        let (plain, md5) = (("multisplit:pos=2", "a b ok"), ("fake:blob=stun:tcp_md5 → multidisorder:pos=1", "a b c ok"));
+        assert_eq!(of(&[main, twin, plain]), [plain.0]);
+        assert_eq!(of(&[plain, main, md5, twin]), [md5.0, plain.0]);
+        // третий с фейком хуже приёма без фейка: научатся узнавать фейки — откажут все сразу
+        let ack = ("fake:blob=stun:tcp_ack=-66000 → multisplit:pos=1", "a b c d ok");
+        assert_eq!(of(&[main, md5, ack, plain]), [md5.0, plain.0]);
+        // открывает две цели, которых не открыть выбранному, — первым, даже похожий и слабый
+        let rare = ("fake:blob=stun:tcp_seq=-10000 → multidisorder:pos=3", "f g ok");
+        assert_eq!(of(&[plain, main, md5, rare]), [rare.0, plain.0]);
+        // ломает открытое, чинит слишком мало или не запускается — не берём
+        let mut bad = st(&[main, ("fakedsplit:pos=2", "a b c d"), ("fakeddisorder:pos=1", "a ok"), ("hostfakesplit:host=ya.ru", "a b c d ok")]);
+        bad.pool.0[3].1.invalid = true;
+        assert_eq!(spares(&bad, MAIN), Vec::<Vec<String>>::new());
+        assert_eq!(spares(&bad, "нет такого"), Vec::<Vec<String>>::new());
+    }
+
+    /// Какие приёмы взялись бы про запас из настоящего поиска: PIPO_DATA_DIR=… cargo test -- --ignored --nocapture real_spares
+    /// С PIPO_ARGS=файл лучшая стратегия сохраняется в набор из этих настроек, а её аргументы для winws2 — в файл.
+    #[test]
+    #[ignore]
+    fn real_spares() {
+        let st = load_state().expect("нет evolve-state.json");
+        let best = &st.summary.as_ref().unwrap().best;
+        for b in best {
+            eprintln!("{}\n    про запас: {:#?}", b.key, spares(&st, &b.key));
+        }
+        if let Some(out) = std::env::var_os("PIPO_ARGS") {
+            let z = settings::zapret_dir();
+            let name = save_bat(&z, &[vec![best[0].steps.clone()], spares(&st, &best[0].key)].concat()).unwrap();
+            let args = zapret::build_args(&z, &name, &zapret::GameFilter::default()).unwrap();
+            eprintln!("{name}: приёмов и неудач на приём {:?}", zapret::tricks(&args));
+            std::fs::write(out, args.join("\n")).unwrap();
+        }
     }
 
     // ---------- состояние ----------

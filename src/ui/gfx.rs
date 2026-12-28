@@ -127,6 +127,7 @@ pub enum Cmd {
     /// скруглённый прямоугольник: радиус, заливка, (цвет рамки, толщина)
     RRect(Rect, i32, Color, Option<(Color, i32)>),
     Circle(i32, i32, i32, Color),
+    Flow(Flow),
     /// текст: левый верх, шрифт, цвет (с прозрачностью), строка
     Text(i32, i32, Font, Color, String),
     /// иконка: левый верх, размер, цвет
@@ -137,12 +138,24 @@ pub enum Cmd {
     Nop,
 }
 
+/// Плавная линия между двумя точками: уходит и приходит прямо, посередине перетекает вбок.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Flow {
+    pub from: (i32, i32),
+    pub to: (i32, i32),
+    pub width: i32,
+    pub color: Color,
+    /// сверху вниз; иначе слева направо
+    pub down: bool,
+}
+
 impl Cmd {
     /// Вертикальные границы для отсечения полосами (None — команда состояния, нужна всегда).
     fn span(&self, fonts: &Fonts) -> Option<(i32, i32)> {
         match self {
             Cmd::Rect(r, _) | Cmd::RRect(r, ..) => Some((r.y, r.b())),
             Cmd::Circle(_, cy, rad, _) => Some((cy - rad - 1, cy + rad + 1)),
+            Cmd::Flow(f) => Some((f.from.1.min(f.to.1) - f.width - 1, f.from.1.max(f.to.1) + f.width + 1)),
             // хвосты букв и диакритика выходят за строку — с запасом
             Cmd::Text(_, y, f, ..) => Some((y - f.px / 2, y + fonts.metrics(*f).height + f.px / 2)),
             Cmd::Icon(_, y, s, ..) | Cmd::AppIcon(_, y, s) => Some((*y, y + s)),
@@ -448,6 +461,7 @@ impl Band {
                 Cmd::Rect(r, col) => self.fill(px, *r, *col),
                 Cmd::RRect(r, rad, fill, border) => self.rrect(px, *r, *rad, *fill, *border),
                 Cmd::Circle(cx, cy, rad, col) => self.circle(px, *cx, *cy, *rad, *col),
+                Cmd::Flow(f) => self.flow(px, f),
                 Cmd::Text(x, y, f, col, s) => self.text(px, fonts, *x, *y, *f, *col, s),
                 Cmd::Icon(x, y, s, col, i) => self.icon(px, fonts, *x, *y, *s, *col, *i),
                 Cmd::Clip(r) => {
@@ -561,6 +575,27 @@ impl Band {
         }
     }
 
+    /// Идём вдоль линии по пикселю и закрашиваем её поперечник; на крутом склоне он шире, а толщина та же.
+    fn flow(&self, px: &mut [u32], f: &Flow) {
+        let turn = |(x, y): (i32, i32)| if f.down { (y, x) } else { (x, y) };
+        let ((a, side_a), (b, side_b)) = (turn(f.from), turn(f.to));
+        let c = self.clip;
+        let ((lo, hi), (side_lo, side_hi)) = if f.down { ((c.y, c.b()), (c.x, c.r())) } else { ((c.x, c.r()), (c.y, c.b())) };
+        let (len, shift, half) = ((b - a) as f32, (side_b - side_a) as f32, f.width as f32 / 2.0);
+        for s in a.max(lo)..b.min(hi) {
+            let t = ((s - a) as f32 + 0.5) / len;
+            let mid = side_a as f32 + shift * t * t * (3.0 - 2.0 * t);
+            let slope = shift * 6.0 * t * (1.0 - t) / len;
+            let steep = (1.0 + slope * slope).sqrt();
+            let reach = (half + 0.5) * steep;
+            for o in ((mid - reach).floor() as i32).max(side_lo)..((mid + reach).ceil() as i32).min(side_hi) {
+                let cover = half + 0.5 - (o as f32 + 0.5 - mid).abs() / steep;
+                let (x, y) = turn((s, o));
+                self.put(px, x, y, f.color, cover);
+            }
+        }
+    }
+
     /// Строка: DirectWrite даёт покрытие по субпикселям (ClearType), смешиваем в линейном свете.
     #[allow(clippy::too_many_arguments)]
     fn text(&self, px: &mut [u32], fonts: &Fonts, x: i32, y: i32, f: Font, col: Color, s: &str) {
@@ -668,6 +703,32 @@ mod dw_tests {
         let lines = f.wrap(font, r"в C:\Users\someone\AppData\Local\Programs\zapret-discord-youtube", 120);
         assert!(lines.len() > 2, "{lines:?}");
         assert!(lines.iter().all(|l| f.width(font, l) <= 120), "{lines:?}");
+    }
+
+    #[test]
+    fn flow_joins_its_ends_with_an_even_line() {
+        let ink = Color::rgb(255, 255, 255);
+        let mut band = Band::new(std::ptr::null_mut(), 60);
+        let mut paint = |cmds: &[Cmd]| -> Vec<u32> {
+            band.render(0, cmds, &Fonts::new(), Color::rgb(0, 0, 0), std::ptr::null_mut());
+            unsafe { std::slice::from_raw_parts(band.bits, (60 * BAND) as usize) }.iter().map(|p| p & 0xff).collect()
+        };
+        let line = |from, to, down| Cmd::Flow(Flow { from, to, width: 2, color: ink, down });
+        let across = paint(&[line((10, 10), (50, 30), false)]);
+        let at = |px: &[u32], x: i32, y: i32| px[(y * 60 + x) as usize];
+        // начинается и кончается ровно, в середине — посередине
+        assert!(at(&across, 11, 9) > 200 && at(&across, 11, 10) > 200 && at(&across, 48, 29) > 200, "концы");
+        assert!(at(&across, 30, 20) > 150 && at(&across, 30, 10) == 0, "середина");
+        assert_eq!((at(&across, 9, 10), at(&across, 50, 30)), (0, 0), "за концы не выходит");
+        // толщина везде одна: столбец закрашен не меньше чем на два пикселя
+        let ink_in = |x: i32| (0..BAND).map(|y| at(&across, x, y)).sum::<u32>() as f32 / 255.0;
+        assert!((12..48).all(|x| (1.9..3.2).contains(&ink_in(x))), "{:?}", (12..48).map(ink_in).collect::<Vec<_>>());
+        // сверху вниз — та же линия, повёрнутая набок
+        let down = paint(&[line((10, 10), (30, 50), true)]);
+        assert!((10..50).all(|s| (10..30).all(|o| at(&down, o, s) == at(&across, s, o))));
+        // обрезается
+        let cut = paint(&[Cmd::Clip(Some(Rect::new(0, 0, 30, 60))), line((10, 10), (50, 30), false)]);
+        assert!(at(&cut, 11, 10) > 200 && (30..60).all(|x| (0..BAND).all(|y| at(&cut, x, y) == 0)));
     }
 
     #[test]

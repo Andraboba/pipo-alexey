@@ -16,7 +16,7 @@ pub struct Node {
     pub score: Option<Score>,
     pub evals: usize,
     /// место среди проверенных, 0 — лучший
-    place: usize,
+    pub place: usize,
     /// поколение, после которого вылетел из круга родителей; None — ещё в нём
     pub out: Option<u32>,
 }

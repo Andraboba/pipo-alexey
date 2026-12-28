@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use super::gfx::{Cmd, Color, Family, Font, Fonts, Icon, Rect};
+use super::gfx::{Cmd, Color, Family, Flow, Font, Fonts, Icon, Rect};
 use super::theme::Theme;
 
 pub type Id = u64;
@@ -282,6 +282,11 @@ impl<'a> Ui<'a> {
 
     pub fn circle(&mut self, cx: i32, cy: i32, rad: i32, c: Color) {
         self.cmds.push(Cmd::Circle(cx, cy, rad, c));
+    }
+
+    /// Плавная линия от точки к точке: вниз или вправо.
+    pub fn flow(&mut self, from: (i32, i32), to: (i32, i32), width: f32, color: Color, down: bool) {
+        self.cmds.push(Cmd::Flow(Flow { from, to, width: self.px(width).max(1), color, down }));
     }
 
     /// Текст: (x, y) — левый верх строки высотой lh(f); текст по центру строки.

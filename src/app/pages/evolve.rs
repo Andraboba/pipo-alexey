@@ -4,14 +4,14 @@ use std::collections::BTreeSet;
 
 use crate::app::{App, Tab};
 use crate::core::api::{self, EvolveInfo};
-use crate::core::evolve::{Hist, Summary, Top};
+use crate::core::evolve::{Summary, Top};
 use crate::core::jobs::{Job, Kind, Output, State as JState};
 use crate::core::scan::lat_text;
 use crate::ui::gfx::{Icon, Rect};
 use crate::ui::ui::{id, id2, set_clipboard, Btn, Ui};
 
 use super::scan::target_picker;
-use super::{card, cols2, hint, intro, job_console, plural, title, two_cols, Row, GAP};
+use super::{card, cols2, hint, intro, job_console, lineage, plural, title, two_cols, Row, GAP};
 
 const DPI_SUITE_SIZE: usize = 36;
 
@@ -27,7 +27,13 @@ pub struct State {
     names_open: bool,
     /// применять без приёмов про запас
     no_spares: bool,
+    picture: lineage::State,
+    /// показаны все лучшие, а не только первые
+    all_leaders: bool,
 }
+
+/// Сколько лучших видно сразу: дальше картина эволюции.
+const LEADERS: usize = 3;
 
 pub fn load(app: &mut App) {
     app.run("evolve-load", || Ok(api::evolve_info()), |app, mut info| {
@@ -85,20 +91,6 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     ) + ui.px(20.0);
     let job = app.job.clone().filter(|j| j.kind() == Kind::Evolve);
     let running = job.as_ref().is_some_and(|j| j.state() == JState::Running);
-
-    if !running {
-        let two = two_cols(ui, w);
-        let (c1, _) = cols2(ui, w);
-        let mut col_y = [y, y];
-        // каждая карточка — в более короткую колонку, чтобы под ней не оставалась дыра
-        let cards: [fn(&mut App, &mut Ui, i32, i32, i32) -> i32; 4] = [picker, own_targets, freeze, hours];
-        for f in cards {
-            let ci = usize::from(two && col_y[1] < col_y[0]);
-            col_y[ci] = card(app, ui, x + ci as i32 * (c1 + gap), col_y[ci], c1, f) + gap;
-        }
-        y = col_y[0].max(col_y[1]);
-        y = card(app, ui, x, y, w, import_card) + gap;
-    }
     let live = job.as_ref().filter(|_| running).and_then(|j| match &j.lock().result {
         Some(Output::Evolve(s)) => Some(s.clone()),
         _ => None,
@@ -106,12 +98,45 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let res = live.or_else(|| app.pages.evolve.info.as_ref().and_then(|i| i.last.clone()));
     if let Some(res) = res {
         let j = job.clone().filter(|_| running);
-        y = card(app, ui, x, y, w, |app, ui, x, y, w| results(app, ui, x, y, w, &res, j.as_ref())) + gap;
+        let picture = |app: &mut App, ui: &mut Ui, y: i32| {
+            if res.tree.goal == 0 || res.tree.best().is_none() {
+                return y;
+            }
+            card(app, ui, x, y, w, |app, ui, x, y, w| lineage::draw(&mut app.pages.evolve.picture, ui, x, y, w, &res.tree, running)) + gap
+        };
+        // пока поиск идёт, смотрят на его ход, а после — сперва на то, что можно применить
+        if running {
+            y = card(app, ui, x, y, w, |app, ui, x, y, w| progress(app, ui, x, y, w, &res, j.as_ref())) + gap;
+            y = picture(app, ui, y);
+            y = card(app, ui, x, y, w, |app, ui, x, y, w| {
+                let y = title(ui, x, y, "Лучшие варианты", "") + ui.px(8.0);
+                leaders(app, ui, x, y, w, &res, true)
+            }) + gap;
+        } else {
+            y = card(app, ui, x, y, w, |app, ui, x, y, w| {
+                let y = progress(app, ui, x, y, w, &res, None);
+                leaders(app, ui, x, y, w, &res, false)
+            }) + gap;
+            y = picture(app, ui, y);
+        }
     }
     if let Some(j) = &job {
-        y = job_console(app, ui, x, y, w, j);
+        y = job_console(app, ui, x, y, w, j) + gap;
     }
-    y
+    if running {
+        return y - gap;
+    }
+    // настройки нового поиска — под итогом прошлого: утром открывают вкладку ради него
+    let two = two_cols(ui, w);
+    let (c1, _) = cols2(ui, w);
+    let mut col_y = [y, y];
+    // каждая карточка — в более короткую колонку, чтобы под ней не оставалась дыра
+    let cards: [fn(&mut App, &mut Ui, i32, i32, i32) -> i32; 4] = [picker, own_targets, freeze, hours];
+    for f in cards {
+        let ci = usize::from(two && col_y[1] < col_y[0]);
+        col_y[ci] = card(app, ui, x + ci as i32 * (c1 + gap), col_y[ci], c1, f) + gap;
+    }
+    card(app, ui, x, col_y[0].max(col_y[1]), w, import_card)
 }
 
 fn picker(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
@@ -198,6 +223,7 @@ fn start(app: &mut App, resume: bool) {
         body += "\n• Продолжу на тех же целях, что и в прошлый раз.";
     }
     app.confirm(title, body, if resume { "Продолжить" } else { "Начать" }, false, move |app| {
+        app.pages.evolve.picture = Default::default();
         let st = &app.pages.evolve;
         let ids: Vec<String> = st.picked.iter().cloned().collect();
         let (custom, dpi) = (st.custom.clone(), st.dpi);
@@ -307,65 +333,8 @@ fn target_names(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summar
     y
 }
 
-/// Ход поиска: сколько заблокированных целей открывал лучший вариант каждого поколения.
-/// Ось не от нуля (иначе 28 и 31 не отличить), поэтому это линия, а не столбцы.
-fn search_chart(ui: &mut Ui, x: i32, y: i32, w: i32, hist: &[Hist], goal: usize) -> i32 {
-    let th = ui.th;
-    let ft = ui.font(14.0, true);
-    let fs = ui.font(12.0, false);
-    let min = hist.iter().map(|h| h.fixed.min(goal)).min().unwrap_or(0);
-    let lo = min.saturating_sub(1 + (goal - min) / 4);
-    let span = (goal - lo).max(1);
-    ui.text(x, y, ft, th.text, "Сколько целей открывает лучший вариант");
-    ui.text_right(x + w, y + (ui.lh(ft) - ui.lh(fs)) / 2, fs, th.faint, &format!("цель поиска: все {goal}"));
-    let top = y + ui.lh(ft) + ui.px(16.0);
-    let gh = ui.px(112.0);
-    let ax = ui.tw(fs, &goal.to_string()) + ui.px(12.0);
-    let (gx, gw) = (x + ax, w - ax);
-    let at = |v: usize| top + gh - ((v - lo) as f64 / span as f64 * gh as f64).round() as i32;
-    // сетка: цель пунктиром, середина и низ
-    let mut marks = vec![lo, goal];
-    if span > 3 {
-        marks.push(lo + span / 2);
-    }
-    for v in marks {
-        let vy = at(v);
-        ui.text_right(gx - ui.px(12.0), vy - ui.lh(fs) / 2, fs, th.faint, &v.to_string());
-        if v == goal {
-            let d = ui.px(4.0);
-            for i in 0..gw / (2 * d) {
-                ui.hline(gx + i * 2 * d, vy, d, th.text.with_alpha(0.3));
-            }
-        } else {
-            ui.hline(gx, vy, gw, th.line);
-        }
-    }
-    // ступенчатая линия с лёгкой заливкой
-    let t = ui.px(2.0).max(2);
-    let bw = gw as f64 / hist.len() as f64;
-    let mut prev: Option<i32> = None;
-    for (i, h) in hist.iter().enumerate() {
-        let (x0, x1) = (gx + (i as f64 * bw) as i32, gx + ((i + 1) as f64 * bw) as i32);
-        let vy = at(h.fixed.min(goal));
-        let c = if h.broke > 0 { th.red } else { th.green };
-        let cell = Rect::new(x0, top, x1 - x0, gh);
-        let hot = ui.hover(cell);
-        ui.rect(Rect::new(x0, vy, x1 - x0, top + gh - vy), c.with_alpha(if hot { 0.22 } else { 0.1 }));
-        if let Some(p) = prev.filter(|p| *p != vy) {
-            ui.rect(Rect::new(x0 - t / 2, p.min(vy) - t / 2, t, (p - vy).abs() + t), c);
-        }
-        ui.rect(Rect::new(x0, vy - t / 2, x1 - x0, t), c);
-        let broke = if h.broke > 0 { format!("ломает {}", h.broke) } else { "ничего не ломает".into() };
-        ui.tooltip(id2(id("evo-gen"), &h.gen.to_string()), cell, &format!("Поколение {}\nОткрывает {} из {goal}, {broke}", h.gen, h.fixed));
-        prev = Some(vy);
-    }
-    let ly = top + gh + ui.px(8.0);
-    ui.text(gx, ly, fs, th.faint, &format!("поколение {}", hist[0].gen));
-    ui.text_right(x + w, ly, fs, th.faint, &hist[hist.len() - 1].gen.to_string());
-    ly + ui.lh(fs)
-}
-
-fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summary, job: Option<&Job>) -> i32 {
+/// Сколько прошло и сколько проверено.
+fn progress(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summary, job: Option<&Job>) -> i32 {
     let th = ui.th;
     let head = if job.is_some() { "Идёт поиск" } else if res.phase == "done" { "Результат" } else { "Прошлый поиск (прерван)" };
     let mut y = title(ui, x, y, head, "");
@@ -403,10 +372,12 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summary, jo
     if !res.blocked.is_empty() {
         y = target_names(app, ui, x, y + ui.px(4.0), w, res);
     }
-    let hist = &res.history[res.history.len().saturating_sub(120)..];
-    if hist.len() > 1 && res.blocked_count > 0 {
-        y = search_chart(ui, x, y + ui.px(8.0), w, hist, res.blocked_count) + ui.px(20.0);
-    }
+    y
+}
+
+/// Лучшие варианты: из чего собраны, что открывают, кнопка «Применить».
+fn leaders(app: &mut App, ui: &mut Ui, x: i32, mut y: i32, w: i32, res: &Summary, running: bool) -> i32 {
+    let th = ui.th;
     let admin = app.status.as_ref().is_some_and(|s| s.admin);
     if res.best.is_empty() {
         let f = ui.font(14.0, false);
@@ -422,14 +393,16 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summary, jo
     }
     let mut apply_b = None;
     let f = ui.font(13.0, false);
-    for (i, b) in res.best.iter().enumerate() {
+    let all = app.pages.evolve.all_leaders;
+    let shown = if all { res.best.len() } else { LEADERS };
+    for (i, b) in res.best.iter().enumerate().take(shown) {
         ui.hline(x, y, w, th.line);
         y += ui.px(10.0);
         let fr = ui.font(16.0, true);
         ui.text(x, y, fr, th.faint, &(i + 1).to_string());
         let block = if !admin {
             Some("Нужны права администратора")
-        } else if job.is_some() {
+        } else if running {
             Some("Идёт поиск. Остановите его или дождитесь конца")
         } else if b.fixed == 0 && b.helped == 0 {
             Some("Этот вариант ничего не открывает")
@@ -490,13 +463,20 @@ fn results(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summary, jo
         }
         y = my.max(ar.b()) + ui.px(10.0);
     }
+    if res.best.len() > LEADERS {
+        let l = if all { "Скрыть остальные".into() } else { format!("Показать ещё {}", res.best.len() - LEADERS) };
+        ui.hline(x, y, w, th.line);
+        let (r, more) = ui.button(id("evo-leaders"), x, y + ui.px(10.0), &l, Btn::Link, true, false);
+        app.pages.evolve.all_leaders = all != more;
+        y = r.b() + ui.px(8.0);
+    }
     if let Some(b) = apply_b {
         apply(app, &b);
     }
     if !admin {
         let fr = ui.font(13.0, false);
         y += ui.px(6.0) + ui.para(x, y + ui.px(6.0), w, fr, th.red, "Применить нельзя: Пипо Алексей запущен без прав администратора. Перезапустите его и разрешите запрос");
-    } else if job.is_some() {
+    } else if running {
         y = hint(ui, x, y, w, "Применить можно после поиска. Не хотите ждать? Нажмите «Остановить», результат сохранится");
     }
     if let Some(cur) = app.pages.evolve.info.as_ref().and_then(|i| i.current.clone()) {

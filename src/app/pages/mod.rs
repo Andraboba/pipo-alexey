@@ -5,6 +5,7 @@ mod diag;
 mod evolve;
 mod games;
 pub mod lights;
+mod lineage;
 pub mod link;
 mod panel;
 mod scan;

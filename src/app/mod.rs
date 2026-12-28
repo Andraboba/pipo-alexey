@@ -464,7 +464,8 @@ pub fn tg_view(tg: &crate::core::tgproxy::Status) -> View {
         return View { label: "Не установлен".into(), lamp: "", sub: "Можно установить во вкладке «Обновления»".into(), on: false };
     }
     if tg.running && tg.listening {
-        return View { label: "Работает".into(), lamp: "green", sub: format!("Слушает {}:{}", tg.host, tg.port), on: true };
+        let sub = if tg.phone.on { format!("Слушает и домашнюю сеть, порт {}", tg.port) } else { format!("Слушает {}:{}", tg.host, tg.port) };
+        return View { label: "Работает".into(), lamp: "green", sub, on: true };
     }
     if tg.running {
         return View { label: "Запускается…".into(), lamp: "amber", sub: format!("Порт {} пока не отвечает", tg.port), on: true };

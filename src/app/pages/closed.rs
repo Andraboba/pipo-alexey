@@ -49,7 +49,7 @@ impl State {
 /// Пришло свежее состояние запрета: проверить следующий замеченный сайт, если сейчас можно.
 pub fn on_status(app: &mut App) {
     let Some(s) = &app.status else { return };
-    if !s.zapret.watching {
+    if s.zapret.watching.is_none() {
         app.dirty |= app.closed.waiting();
         app.closed = State::default();
         return;
@@ -85,8 +85,8 @@ fn show(app: &mut App, offers: Vec<String>) {
 pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let th = ui.th;
     app.closed.told = false;
-    let z = app.status.as_ref().map(|s| (s.zapret.watching, s.zapret.service.clone(), s.scene.vpn));
-    let (on, service, vpn) = z.unwrap_or_default();
+    let Some((since, service, scene)) = app.status.as_ref().map(|s| (s.zapret.watching, s.zapret.service.clone(), s.scene)) else { return y };
+    let on = since.is_some();
     let busy = app.is_busy("split") || app.is_busy("closed") || app.job_running() || app.zapret_busy();
     let offers = app.closed.list().to_vec();
     let y = title(ui, x, y, "Закрытые сайты", &if offers.is_empty() { String::new() } else { fmt(offers.len()) }) + ui.px(8.0);
@@ -103,11 +103,11 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         "Этот сайт закрыл провайдер, а запрет его пока не трогает"
     } else if !offers.is_empty() {
         "Эти сайты закрыл провайдер, а запрет их пока не трогает"
-    } else if vpn {
+    } else if scene.vpn {
         "Включён VPN, мимо него запрет ничего не видит. Продолжу, когда выключите VPN"
     } else if service.as_deref() != Some("running") {
         "Запрет сейчас выключен. Запустите его, и он начнёт следить"
-    } else if app.restart_needed {
+    } else if !since.is_some_and(|t| scene.started_since(t)) {
         "Запрет начнёт следить, когда вы его перезапустите"
     } else {
         "Запрет следит. Закрытый сайт появится здесь, как только вы на него зайдёте"

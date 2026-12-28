@@ -721,30 +721,47 @@ pub fn bare(host: &str) -> &str {
     host.strip_prefix("www.").filter(|h| h.contains('.')).unwrap_or(host)
 }
 
-/// Сайты и подсети из вставленного списка: (вид, значение), без повторов. Разделители — пробел, запятая, точка с запятой
-/// и новая строка. Понимает и списки для VPN и блокировщиков: «domain:site.com», «||site.com^». Слова без точки —
-/// подписи и комментарии. Второе значение — что похоже на адрес, но не он.
+/// Сайты, подсети и программы из вставленного списка: (вид, значение), без повторов. Строки разделены новой строкой,
+/// запятой или точкой с запятой, в каждой бывает и несколько адресов через пробел. Понимает и списки для VPN и
+/// блокировщиков: «domain:site.com», «||site.com^». Второе значение — что похоже на адрес, но не он.
 pub fn parse_values(text: &str) -> (Vec<(String, String)>, Vec<String>) {
-    // в пути к программе бывают пробелы: «C:\Program Files\Happ\Happ.exe»
-    if let Some(exe) = programs::exe_name(text).filter(|exe| !exe.contains(".exe ")) {
-        return (vec![("app".into(), exe)], Vec::new());
-    }
     let (mut good, mut bad) = (Vec::new(), Vec::new());
     let (mut seen, mut odd) = (HashSet::new(), HashSet::new());
-    for word in text.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
-        let word = word.trim_matches(['"', '\'', '«', '»']);
-        if !word.contains(['.', ':']) || word.starts_with('#') || word.starts_with("//") {
-            continue;
-        }
-        let bare = ["domain:", "full:", "||", "+."].iter().fold(word, |w, p| w.strip_prefix(p).unwrap_or(w)).trim_end_matches('^');
-        match normalize(bare) {
-            Ok(v) if seen.insert(v.clone()) => good.push(v),
-            Ok(_) => {}
-            Err(_) if odd.insert(word) => bad.push(word.to_owned()),
-            Err(_) => {}
+    let comment = |line: &&str| line.starts_with('#') || line.starts_with("//");
+    for line in text.split(['\n', '\r', ',', ';']).map(str::trim).filter(|l| !comment(l)) {
+        // слова без точки — подпись или начало имени: «C:\Program Files\Happ\Happ.exe», «World of Tanks.exe»
+        let mut start = String::new();
+        for word in words(line) {
+            let word = word.trim_matches(['"', '\'', '«', '»']);
+            let whole = if start.is_empty() { word.to_owned() } else { format!("{start} {word}") };
+            let exe = programs::exe_name(&whole).or_else(|| programs::exe_name(word));
+            if exe.is_none() && (word.contains('\\') || !word.strip_suffix(':').unwrap_or(word).contains(['.', ':'])) {
+                start = whole;
+                continue;
+            }
+            start.clear();
+            let bare = ["domain:", "full:", "||", "+."].iter().fold(word, |w, p| w.strip_prefix(p).unwrap_or(w)).trim_end_matches('^');
+            match exe.map_or_else(|| normalize(bare), |exe| Ok(("app".into(), exe))) {
+                Ok(v) if seen.insert(v.clone()) => good.push(v),
+                Ok(_) => {}
+                Err(_) if odd.insert(word) => bad.push(word.to_owned()),
+                Err(_) => {}
+            }
         }
     }
     (good, bad)
+}
+
+/// Слова строки. То, что в кавычках, — одно слово.
+fn words(line: &str) -> Vec<&str> {
+    let (mut out, mut rest) = (Vec::new(), line);
+    while !rest.is_empty() {
+        let quoted = rest.strip_prefix('"').and_then(|r| r.split_once('"'));
+        let (word, after) = quoted.unwrap_or_else(|| rest.split_once(char::is_whitespace).unwrap_or((rest, "")));
+        out.push(word);
+        rest = after.trim_start();
+    }
+    out
 }
 
 pub fn read_list(path: &Path) -> Vec<String> {
@@ -839,11 +856,8 @@ pub(crate) fn load_at(d: &Path, zdir: &Path) -> Res<State> {
                 }
                 return Ok(st);
             }
-            // битый файл не затираем молча: откладываем рядом, правила можно достать руками.
-            // Не удалось отложить — ошибка наружу, но не bootstrap поверх правил
-            let name = sf.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let aside = sf.with_file_name(format!("{name}.corrupt-{}", super::stamp()));
-            std::fs::rename(&sf, &aside).map_err(|e| Error(format!("не удалось отложить битый {}: {e}", sf.display())))?;
+            // не удалось отложить — ошибка наружу, но не bootstrap поверх правил
+            settings::put_aside(&sf)?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         // прочие ошибки (файл занят антивирусом, нет доступа) — это не порча: файл цел
@@ -2539,13 +2553,21 @@ mod tests {
         let (good, bad) = all("discord.com, https://www.twitch.tv/directory  *.x.com;1.2.3.0/24\n5.6.7.8:443 Discord.com");
         assert_eq!(good, ["discord.com", "www.twitch.tv", "x.com", "ip 1.2.3.0/24", "ip 5.6.7.8"]);
         assert!(bad.is_empty(), "{bad:?}");
-        // подписи: в однострочном поле переносы строк уже стали пробелами
-        assert_eq!(all("#мой список\n//тоже\n# Игры a.com - b.com"), (vec!["a.com".into(), "b.com".into()], vec![]));
+        // подписи и комментарии
+        assert_eq!(all("#мой список\n//тоже\n# взят с github.com\nИгры: a.com - b.com"), (vec!["a.com".into(), "b.com".into()], vec![]));
         // чужие списки
         assert_eq!(all("domain:a.com\nfull:b.com\n||c.com^\n+.d.com\n\"e.com\"").0, ["a.com", "b.com", "c.com", "d.com", "e.com"]);
-        // программы: одна — с путём, в котором бывают пробелы, несколько — по именам
+        // программы: в имени и в пути бывают пробелы
         assert_eq!(all(r"C:\Program Files\Happ\Happ.exe"), (vec!["happ.exe".into()], vec![]));
+        assert_eq!(all(r#""C:\Program Files\a.exe" D:\Мои игры\b.exe"#).0, ["a.exe", "b.exe"]);
         assert_eq!(all("happ.exe xray.exe").0, ["happ.exe", "xray.exe"]);
+        assert_eq!(all("World of Tanks.exe"), (vec!["world of tanks.exe".into()], vec![]));
+        assert_eq!(all("discord.com telegram.org game.exe").0, ["discord.com", "telegram.org", "game.exe"]);
+        assert_eq!(all("a.com\nMy Game.exe\nb.com").0, ["a.com", "my game.exe", "b.com"]);
+        assert_eq!(all("Программа: game.exe").0, ["game.exe"]);
+        assert_eq!(all(r#""Battle.net Launcher.exe""#).0, ["battle.net launcher.exe"], "без кавычек первое слово — сайт");
+        assert_eq!(all("site.com/setup.exe").0, ["site.com"]);
+        assert_eq!(all("2a09:: 1.1.1.1").0, ["ip 2a09::", "ip 1.1.1.1"]);
         assert_eq!(all("  \n "), (vec![], vec![]));
         assert_eq!(all("слово 1.2.3 1.2.3").1, ["1.2.3"]);
     }

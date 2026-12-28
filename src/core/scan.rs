@@ -983,12 +983,13 @@ struct Deps<'a> {
 }
 
 /// Проверить цели с запущенной стратегией. Если приёмов у неё несколько, следующий она пробует только после неудач:
-/// кто не прошёл, того спрашиваем снова, пока она не обойдёт их все. Иначе судили бы по одному первому приёму.
+/// кто прошёл не до конца, того спрашиваем снова, пока она не обойдёт их все. Иначе судили бы по одному первому приёму
+/// или по половине проверки, посреди которой он сменился.
 fn check_with(d: &Deps, targets: &[Target], strategy: &str) -> BTreeMap<String, CheckRes> {
     let mut got = (d.check)(targets);
     for turn in 1..=(d.tricks)(strategy).more_tries() {
-        let shut = |t: &&Target| got.get(&t.id).is_some_and(|r| r.points() == 0.0 || r.stuck());
-        let again: Vec<Target> = targets.iter().filter(shut).cloned().collect();
+        let short = |t: &&Target| got.get(&t.id).is_some_and(|r| !r.whole());
+        let again: Vec<Target> = targets.iter().filter(short).cloned().collect();
         if again.is_empty() {
             break;
         }
@@ -1825,6 +1826,10 @@ mod tests {
         assert_eq!(r.asked[2..], [vec!["a".to_string(), "b".into()], vec!["a".into()], vec!["a".into()]]);
         assert_eq!((r.res.best.as_deref(), r.res.rows[1].score), (Some("general (ALT)"), 2.0));
         assert!(r.res.rows[1].results["a"].detail.contains("с 3-го захода"), "{:?}", r.res.rows[1].results["a"]);
+        // приём сменился посреди проверки: с TLS 1.2 ещё не открылась, с 1.3 уже да
+        let checks = vec![ab(0.0, 1.0), ab(0.5, 1.0), ab(1.0, 1.0)];
+        let r = run_in(World { checks, tricks: Some(Tricks { count: 2, fails: 2 }), ..Default::default() });
+        assert_eq!((r.asked.len(), r.res.rows[1].score), (3, 2.0));
         // не открылась ни с одним — после полного круга хватит
         let checks = vec![ab(0.0, 1.0); 3 + 4];
         let r = run_in(World { checks, tricks: Some(Tricks { count: 3, fails: 2 }), ..Default::default() });

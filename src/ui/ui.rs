@@ -857,7 +857,8 @@ impl<'a> Ui<'a> {
                     0x56 if k.ctrl => {
                         if let Some(clip) = get_clipboard() {
                             let clip = clip.replace("\r\n", "\n").replace('\r', "\n");
-                            let ins: Vec<char> = if multi { clip.chars().collect() } else { clip.replace('\n', " ").chars().collect() };
+                            // в одну строку столбик ложится списком через запятую: пробелы бывают и внутри имён
+                            let ins: Vec<char> = if multi { clip.chars().collect() } else { clip.trim_matches('\n').replace('\n', ", ").chars().collect() };
                             let n = ins.len();
                             chars.splice(a..b, ins);
                             es.caret = a + n;

@@ -64,13 +64,17 @@ impl Autopilot {
         &self.places
     }
 
+    /// Запрет меняла сама программа. Если после этого он не работает — не «остановился сам».
+    pub fn changed(&mut self) {
+        (self.alive, self.missed) = (false, 0);
+    }
+
     pub fn look(&mut self, s: Sight) -> Option<Event> {
         let steady = self.seen.replace(s.vpn) == Some(s.vpn);
         // сперва стратегия: VPN, может, тоже переключился, но запускать надо уже с ней
         let ours = if s.busy { None } else { self.place(s).or_else(|| self.follow(s, steady)) };
         if s.busy || ours.is_some() {
-            // что станет с запретом — наше дело, а не «сам остановился»; VPN досмотрим, когда закончат
-            (self.alive, self.missed) = (false, 0);
+            self.changed(); // VPN досмотрим, когда закончат
             return ours;
         }
         self.guard(s)
@@ -204,6 +208,10 @@ mod tests {
         assert_eq!(watch(&mut a, &[off, off, off, off]), [None, Some(Event::Died), None, None]); // один раз
         // остановили кнопкой, удалили службу — не «сам»
         assert_eq!(watch(&mut a, &[on, Sight { busy: true, ..off }, off, off, off]), [NO; 5]);
+        // остановили так быстро, что и не увидели
+        a.look(on);
+        a.changed();
+        assert_eq!(watch(&mut a, &[off, off, off]), [NO; 3]);
         let gone = Sight { running: None, ..off };
         assert_eq!(watch(&mut a, &[on, gone, gone, gone]), [NO; 4]);
     }

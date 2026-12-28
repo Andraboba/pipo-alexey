@@ -375,9 +375,9 @@ pub fn site_route(hosts: &[String], through: bool) -> Res<(split::Snapshot, zapr
 pub fn closed_watch(on: bool) -> Res<zapret::Status> {
     change()?;
     let closed = Closed::new(&zdir());
-    closed.watch(on)?;
+    closed.watch(on, super::now())?;
     if let Err(e) = zapret::refresh_command(&zdir()) {
-        closed.watch(!on)?;
+        closed.watch(!on, super::now())?;
         return Err(e);
     }
     Ok(zapret::status(&zdir()))
@@ -440,16 +440,24 @@ pub fn tg_phone(on: bool) -> Res<tgproxy::Status> {
     let exe = tg_exe()?;
     let was = tgproxy::status();
     let change = was.phone.on != on;
+    let home = gamelink::home();
+    if on && home.is_none() {
+        bail!("компьютер сейчас не за роутером, и телефону его не найти. Подключитесь к домашней сети и попробуйте ещё раз");
+    }
     if change {
         tgproxy::listen(&exe, on)?;
     }
     // раньше, чем прокси запустится: иначе Windows сама спросит, пускать ли к нему
-    let door = if on { firewall::open(&exe, was.port) } else { firewall::close() };
-    if let Err(e) = door {
-        if change {
-            tgproxy::listen(&exe, !on)?;
+    match home.filter(|_| on).map_or_else(firewall::close, |h| firewall::open(&exe, was.port, &h.subnet)) {
+        Err(e) if on => {
+            if change {
+                tgproxy::listen(&exe, false)?;
+            }
+            return Err(e);
         }
-        return Err(e);
+        // сеть прокси больше не слушает: правило, которое не убралось, никого к нему не пустит
+        Err(e) => logfile::add(jobs::Level::Warn, &e.0),
+        Ok(()) => {}
     }
     if change && was.running {
         tgproxy::stop(Some(&exe));

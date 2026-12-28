@@ -321,9 +321,12 @@ enum Exit {
     Dialup(Ipv4Addr),
 }
 
+/// Подключение самой Windows: VPN или провайдер с PPPoE и L2TP.
+const PPP: u32 = 23;
+
 /// cards — карты, у которых есть дорога до серверов, best — та, через которую Windows шлёт сейчас.
 fn exit(cards: &[NetCard], best: Option<u32>) -> Option<Exit> {
-    const PPP: u32 = 23;
+    const SPARE: u32 = 9000; // Hamachi и Radmin VPN ставят метрику 9256, чтобы через них никто не ходил
     const TUNNELS: [u32; 3] = [24, 53, 131]; // петля, туннели WireGuard и sing-box, туннели самой Windows
     let now = cards.iter().find(|c| Some(c.index) == best);
     if now.is_some_and(|c| c.real) {
@@ -331,7 +334,8 @@ fn exit(cards: &[NetCard], best: Option<u32>) -> Option<Exit> {
     }
     let own = |c: &&NetCard| !TUNNELS.contains(&c.kind);
     // железная важнее нарисованной: так VPN, который притворяется картой, проигрывает ей при любой метрике
-    let other = cards.iter().filter(own).filter(|c| Some(c.index) != best).min_by_key(|c| (!c.real, c.metric));
+    let others = cards.iter().filter(own).filter(|c| Some(c.index) != best && (c.real || c.metric < SPARE));
+    let other = others.min_by_key(|c| (!c.real, c.metric));
     match (now.filter(own), other) {
         (Some(_), None) => Some(Exit::Usual),
         (Some(c), Some(o)) if c.kind == PPP || !o.real => Some(Exit::Dialup(o.ip)),
@@ -349,19 +353,41 @@ pub fn own_card(to: Ipv4Addr) -> Option<NetCard> {
     })
 }
 
-/// Адрес компьютера за роутером. None — сети нет или провайдер подключён прямо к компьютеру: соседей у него нет.
-pub fn home_address() -> Option<Ipv4Addr> {
-    own_card(Ipv4Addr::new(8, 8, 8, 8)).map(|c| c.ip).filter(Ipv4Addr::is_private)
+/// Сеть за роутером, в которой стоит компьютер.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HomeNet {
+    /// адрес компьютера
+    pub ip: Ipv4Addr,
+    /// «192.168.1.0/255.255.255.0» — так её записывает брандмауэр Windows
+    pub subnet: String,
+}
+
+/// None — сети нет или провайдер подключён прямо к компьютеру: соседей у него нет.
+pub fn home() -> Option<HomeNet> {
+    home_of(&own_card(Ipv4Addr::new(8, 8, 8, 8))?)
+}
+
+fn home_of(card: &NetCard) -> Option<HomeNet> {
+    let mask = u32::MAX.checked_shl(32 - u32::from(card.prefix)).filter(|_| card.prefix <= 30 && card.ip.is_private())?;
+    Some(HomeNet { ip: card.ip, subnet: format!("{}/{}", Ipv4Addr::from(u32::from(card.ip) & mask), Ipv4Addr::from(mask)) })
 }
 
 /// Идёт ли к этому адресу через VPN всё, что Windows шлёт сейчас.
 pub fn through_vpn(ip: Ipv4Addr) -> bool {
-    behind_vpn(&winutil::cards_to(ip), winutil::card_for(ip))
+    behind_vpn(&winutil::cards_to(ip), winutil::card_for(ip), winutil::dialups)
 }
 
-/// VPN или так подключает провайдер, не понять — считаем, что VPN: зря похвалить запрет хуже.
-fn behind_vpn(cards: &[NetCard], best: Option<u32>) -> bool {
-    best.is_some() && exit(cards, best) != Some(Exit::Usual)
+/// dialups — чем установлены подключения самой Windows; спрашиваем, только если пакеты идут через такое.
+fn behind_vpn(cards: &[NetCard], best: Option<u32>, dialups: impl FnOnce() -> Vec<String>) -> bool {
+    // PPPoE, L2TP и PPTP — не VPN: так подключают провайдеры, а обходить блокировки ими давно нельзя
+    let vpn = |device: &String| ["IKEv2", "SSTP"].iter().any(|p| device.contains(p));
+    let ppp = cards.iter().any(|c| Some(c.index) == best && c.kind == PPP);
+    match exit(cards, best) {
+        _ if best.is_none() => false,
+        Some(Exit::Usual) => false,
+        Some(Exit::Dialup(_)) if ppp => dialups().iter().any(vpn),
+        _ => true,
+    }
 }
 
 /// Подделка, которой этот набор стратегий прикрывает игры. Нет её (набор не установлен) — запрос STUN: разговор,
@@ -569,7 +595,17 @@ mod tests {
     }
 
     fn card(index: u32, kind: u32, real: bool, metric: u32) -> NetCard {
-        NetCard { ip: Ipv4Addr::new(192, 0, 2, index as u8), index, kind, real, metric }
+        NetCard { ip: Ipv4Addr::new(192, 0, 2, index as u8), index, kind, real, metric, prefix: 24 }
+    }
+
+    #[test]
+    fn home_is_the_network_behind_the_router() {
+        let at = |ip: [u8; 4], prefix| home_of(&NetCard { ip: ip.into(), prefix, ..card(20, 6, true, 25) }).map(|h| h.subnet);
+        assert_eq!(at([192, 168, 1, 50], 24).as_deref(), Some("192.168.1.0/255.255.255.0"));
+        assert_eq!(at([10, 20, 30, 40], 20).as_deref(), Some("10.20.16.0/255.255.240.0"));
+        for (ip, prefix, why) in [([93, 184, 216, 34], 24, "адрес в интернете"), ([10, 1, 2, 3], 32, "PPPoE: в сети он один"), ([10, 1, 2, 3], 0, "Windows не сказала")] {
+            assert_eq!(at(ip, prefix), None, "{why}");
+        }
     }
 
     /// Карта с номером best — та, через которую Windows шлёт сейчас; у VPN это он сам.
@@ -588,7 +624,9 @@ mod tests {
             ("VPN самой Windows поверх PPPoE", vec![card(40, ppp, false, 1), card(41, ppp, false, 30)], 40, Some(Exit::Dialup(ip(41)))),
             ("VPN самой Windows, а кабель отдан Hyper-V", vec![card(40, ppp, false, 1), card(9, hyperv, false, 25)], 40, Some(Exit::Dialup(ip(9)))),
             ("PPPoE и два TUN", vec![card(34, tun, false, 0), card(35, tun, false, 5), card(40, ppp, false, 30)], 34, Some(Exit::Past(ip(40)))),
-            ("кабель отдан Hyper-V, а рядом Hamachi", vec![card(9, hyperv, false, 25), card(12, ethernet, false, 9256)], 9, Some(Exit::Dialup(ip(12)))),
+            ("кабель отдан Hyper-V, а рядом Hamachi", vec![card(9, hyperv, false, 25), card(12, ethernet, false, 9256)], 9, Some(Exit::Usual)),
+            ("кабель отдан Hyper-V, а OpenVPN притворяется картой", vec![card(7, ethernet, false, 1), card(9, hyperv, false, 25)], 7, Some(Exit::Dialup(ip(9)))),
+            ("Wi-Fi с огромной метрикой, но железный", vec![card(34, tun, false, 0), card(5, wifi, true, 9500)], 34, Some(Exit::Past(ip(5)))),
             ("карта отдана виртуальному коммутатору", vec![card(9, hyperv, false, 15)], 9, Some(Exit::Usual)),
             ("VPN забрал все маршруты", vec![card(34, tun, false, 0)], 34, None),
             ("сети нет", vec![], 0, None),
@@ -601,16 +639,20 @@ mod tests {
     fn vpn_on_the_way_of_games() {
         let (ethernet, ppp, tun) = (6, 23, 53);
         let cable = card(20, ethernet, true, 25);
+        let dialed = [card(40, ppp, false, 1), cable.clone()];
+        let by = |device: &str| behind_vpn(&dialed, Some(40), || vec![format!("WAN Miniport ({device})")]);
+        assert!(by("IKEv2") && by("SSTP"));
+        assert!(!by("PPPOE") && !by("L2TP") && !by("PPTP"), "так подключает провайдер");
         for (name, cards, best, want) in [
             ("VPN нет", vec![cable.clone()], Some(20), false),
             ("TUN", vec![card(34, tun, false, 0), cable.clone()], Some(34), true),
             ("TUN включён, но до Amazon не через него", vec![card(34, tun, false, 90), cable.clone()], Some(20), false),
-            ("PPP: VPN или провайдер, не понять — запрет зря не хвалим", vec![card(40, ppp, false, 1), cable.clone()], Some(40), true),
+            ("OpenVPN притворяется картой, а кабель отдан Hyper-V", vec![card(7, ethernet, false, 1), card(9, ethernet, false, 25)], Some(7), true),
             ("PPPoE", vec![card(40, ppp, false, 30)], Some(40), false),
             ("VPN забрал все маршруты", vec![card(34, tun, false, 0)], Some(34), true),
             ("сети нет", vec![], None, false),
         ] {
-            assert_eq!(behind_vpn(&cards, best), want, "{name}");
+            assert_eq!(behind_vpn(&cards, best, || panic!("лишний вопрос")), want, "{name}");
         }
     }
 
@@ -628,7 +670,8 @@ mod tests {
             Some(Exit::Usual) => "как все".into(),
             Some(Exit::Past(ip) | Exit::Dialup(ip)) => format!("через карту {:?}", cards.iter().find(|c| c.ip == ip).map(|c| c.index)),
         };
-        println!("проверка пойдёт: {how}");
+        let t = Instant::now();
+        println!("проверка пойдёт: {how}. Подключения самой Windows: {:?}, {} мкс", winutil::dialups(), t.elapsed().as_micros());
     }
 
     /// Имя файла подделки берём из набора: в новом выпуске оно может смениться.

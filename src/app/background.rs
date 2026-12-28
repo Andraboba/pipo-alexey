@@ -125,8 +125,9 @@ impl App {
             return;
         }
         self.notify(Tab::Updates, format!("Вышло обновление: {}", fresh.join(", ")));
-        self.settings.told = news.clone();
-        self.save_ui(move |s| s.told = news);
+        let told = told_about(&self.settings.told, news);
+        self.settings.told = told.clone();
+        self.save_ui(move |s| s.told = told);
     }
 
     /// Чем кончилась задача, одной строкой.
@@ -161,5 +162,26 @@ impl App {
             }
         }
         out.join("\n")
+    }
+}
+
+/// О каких версиях сказано. Что в этот раз проверить не вышло, о том помним прежнее, иначе потом сказали бы снова.
+fn told_about(before: &[String], news: Vec<String>) -> Vec<String> {
+    let name = |n: &str| n.rsplit_once(' ').map(|(name, _)| name.to_owned());
+    let rest = before.iter().filter(|b| news.iter().all(|n| name(n) != name(b))).cloned().collect::<Vec<_>>();
+    [rest, news].concat()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn news_are_told_once_even_if_some_checks_failed() {
+        let own = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let told = |before: &[&str], news: &[&str]| told_about(&own(before), own(news));
+        assert_eq!(told(&[], &["Flowseal 2.1.0", "TG WS Proxy 1.8"]), ["Flowseal 2.1.0", "TG WS Proxy 1.8"]);
+        // GitHub ответил только про kinlay0
+        assert_eq!(told(&["Flowseal 2.1.0", "kinlay0 1.2"], &["kinlay0 1.3"]), ["Flowseal 2.1.0", "kinlay0 1.3"]);
     }
 }

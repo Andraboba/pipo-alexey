@@ -106,6 +106,11 @@ impl Scene {
         }
     }
 
+    /// Работающий запрет запустили не раньше этого времени.
+    pub fn started_since(&self, t: f64) -> bool {
+        self.winws.is_some_and(|(_, since)| since as f64 / 1000.0 >= t)
+    }
+
     /// Запрет только что запустился: Windows уже считает его работающим, а он ещё грузит драйвер и списки.
     pub fn warming_up(&self, now: f64) -> bool {
         let age = |since: u64| now - since as f64 / 1000.0;

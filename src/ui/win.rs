@@ -155,7 +155,8 @@ pub fn run() {
 
         let quiet = std::env::args().any(|a| a == autorun::TRAY);
         let mut app = App::new();
-        app.autopilot = Autopilot::new(quiet, app.settings.places.clone());
+        // без окна запускаемся и после обновления: это не вход в Windows, запрет останется таким, каким был
+        app.autopilot = Autopilot::new(quiet && !selfupdate::relaunched(), app.settings.places.clone());
         let tray = Tray::new(hw, WM_APP_TRAY, "Пипо Алексей");
         MAIN.with(|m| *m.borrow_mut() = Some(Main { app, win: None, icon, tray, told: None }));
         SetTimer(hw, TIMER_STATUS, LOOK_CLOSED, None);
@@ -255,9 +256,9 @@ fn tray_menu() {
                     with(|m| m.app.go(Tab::Updates));
                     open_window();
                 } else if t.on {
-                    with(|m| m.app.run("lamp", || api::tg_action(api::TgAction::Stop), |app, t| app.set_tg(t)));
+                    with(|m| m.app.run("tg", || api::tg_action(api::TgAction::Stop), |app, t| app.set_tg(t)));
                 } else {
-                    with(|m| m.app.run("lamp", || api::tg_action(api::TgAction::Start), |app, t| app.set_tg(t)));
+                    with(|m| m.app.run("tg", || api::tg_action(api::TgAction::Start), |app, t| app.set_tg(t)));
                 }
             }
             3 => open_window(),

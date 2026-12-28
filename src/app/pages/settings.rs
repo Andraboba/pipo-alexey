@@ -38,7 +38,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         let y = title(ui, x, y, "О программе", "") + ui.px(8.0);
         let rows = [("Версия", format!("Пипо Алексей {}", api::VERSION)), ("Данные", settings::data_dir().display().to_string())];
         let mut y = kv(ui, x, y, w, &rows) + ui.px(16.0);
-        if settings::portable_home().is_some() {
+        if app.settings.in_one_folder() {
             let about = "Программа, наборы и данные лежат в одной папке. Её можно перенести целиком: остановите запрет, перенесите и запустите программу на новом месте";
             y = hint(ui, x, y - ui.px(8.0), w, about);
         }
@@ -161,7 +161,7 @@ fn transfer(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         app.run("transfer", api::transfer_open, |app, parcel| {
             let Some(p) = parcel else { return };
             let body = format!(
-                "В файле от {}: {}.\n\nВсё это добавится к тому, что у вас есть. Если правило уже есть, маршрут станет как в файле. Нынешние правила и настройки сохраню в data\\backups. Если загрузить их этой же кнопкой, маршруты и настройки вернутся, а добавленное останется.",
+                "В файле от {}: {}.\n\nПравила, игры и стратегии добавятся к вашим. Если правило у вас уже есть, маршрут станет как в файле. Настройки заменятся: игровой фильтр, режимы IPSet и YouTube WS, сайты на «Пульте», переключение вслед за VPN и сетью, уведомления, вид.\n\nНынешнее сохраню в data\\backups. Если загрузить его этой же кнопкой, маршруты и настройки вернутся, а добавленное останется.",
                 p.made,
                 p.contents()
             );
@@ -175,9 +175,11 @@ fn received(app: &mut App, t: api::Transferred) {
     app.settings = t.settings;
     app.apply_split(t.split);
     app.set_zapret(t.status);
+    let here = |name: &String| app.status.as_ref().is_some_and(|s| s.zapret.strategies.contains(name));
     let mut said = vec!["Загружено".to_owned()];
     if let Some(s) = t.done.strategy {
-        said.push(format!("Там стояла стратегия «{s}», выбрать её можно на «Пульте»"));
+        let next = if here(&s) { "выбрать её можно на «Пульте»" } else { "а здесь её нет: установите или обновите наборы на вкладке «Обновления»" };
+        said.push(format!("Там стояла стратегия «{s}», {next}"));
     }
     app.toast(said.join(". "));
     if !t.done.trouble.is_empty() {

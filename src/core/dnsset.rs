@@ -68,12 +68,14 @@ struct Doh {
 /// Вписанные в карту серверы. Пусто — адреса даёт роутер или провайдер.
 type Servers = Vec<Server>;
 
-/// Сетевая карта, через которую компьютер выходит или может выйти в интернет.
+/// Сетевая карта.
 #[derive(Debug, Clone, PartialEq, Default)]
 struct Card {
     /// {GUID}
     id: String,
     name: String,
+    /// через неё компьютер выходит или может выйти в интернет; остальные нарисованы программами
+    own: bool,
     up: bool,
     /// у кого сейчас спрашивает
     asks: Vec<String>,
@@ -97,6 +99,7 @@ struct Before {
 
 /// Windows и сеть. Тесты подставляют свои.
 trait World: Sync {
+    /// Все карты, которые сейчас есть.
     fn cards(&self) -> Vec<Card>;
     fn get(&self, card: &str, v6: bool) -> Res<Servers>;
     fn set(&self, card: &str, v6: bool, servers: &Servers) -> Res<()>;
@@ -117,6 +120,8 @@ pub struct State {
     pub plain: Vec<String>,
     /// включила программа: есть что вернуть
     pub ours: bool,
+    /// карты, которым прежние настройки не вернуть, пока их не подключат
+    pub away: Vec<String>,
 }
 
 pub fn state() -> State {
@@ -147,8 +152,10 @@ fn can() -> bool {
 }
 
 fn state_of(w: &dyn World, file: &Path) -> State {
-    let mut s = State { ours: load(file).is_some(), ..State::default() };
-    for c in w.cards().iter().filter(|c| c.up) {
+    let cards = w.cards();
+    let (here, away) = split_by(&cards, load(file).unwrap_or_default());
+    let mut s = State { ours: !here.is_empty(), away: away.into_iter().map(|b| b.name).collect(), ..State::default() };
+    for c in cards.iter().filter(|c| c.own && c.up) {
         let mut own = w.get(&c.id, false).unwrap_or_default();
         if c.v6() {
             own.extend(w.get(&c.id, true).unwrap_or_default());
@@ -175,7 +182,7 @@ fn turn_on(w: &dyn World, file: &Path) -> Res<Vec<&'static str>> {
     if found.is_empty() {
         bail!("ни один сервер шифрованного DNS не ответил: похоже, провайдер закрыл и их");
     }
-    let cards = w.cards();
+    let cards: Vec<Card> = w.cards().into_iter().filter(|c| c.own).collect();
     if !cards.iter().any(|c| c.up) {
         bail!("не нашёл сетевую карту, через которую идёт интернет");
     }
@@ -235,10 +242,16 @@ fn load(file: &Path) -> Option<Vec<Before>> {
     serde_json::from_str(&settings::read_text(file).ok()?).ok()
 }
 
+/// Прежние настройки карт, которые сейчас есть, и тех, которых нет: док-станцию отключили, адаптер вынули.
+fn split_by(cards: &[Card], before: Vec<Before>) -> (Vec<Before>, Vec<Before>) {
+    before.into_iter().partition(|b| cards.iter().any(|c| c.id == b.id))
+}
+
+/// Кого сейчас нет, те настройки остаются в файле: подключат — можно будет вернуть и их.
 fn turn_back(w: &dyn World, file: &Path) -> Res<()> {
     let Some(before) = load(file) else { bail!("прежние настройки DNS не сохранились. Верните их в «Параметрах» Windows") };
-    let here: Vec<String> = w.cards().into_iter().map(|c| c.id).collect();
-    for b in before.iter().filter(|b| here.contains(&b.id)) {
+    let (here, away) = split_by(&w.cards(), before);
+    for b in &here {
         for (v6, servers) in [(false, &b.v4), (true, &b.v6)] {
             if w.get(&b.id, v6)? == *servers {
                 continue;
@@ -249,8 +262,11 @@ fn turn_back(w: &dyn World, file: &Path) -> Res<()> {
             }
         }
     }
-    std::fs::remove_file(file)?;
-    Ok(())
+    if away.is_empty() {
+        Ok(std::fs::remove_file(file)?)
+    } else {
+        settings::write_text_atomic(file, &serde_json::to_string_pretty(&away)?)
+    }
 }
 
 /// Настоящие Windows и сеть.
@@ -301,7 +317,7 @@ mod win {
     /// Проводная, Wi-Fi и мобильная связь.
     const KINDS: [u32; 4] = [6, 71, 243, 244];
 
-    /// Железные карты и та, через которую интернет идёт сейчас: у Hyper-V и PPPoE она нарисована программой.
+    /// Свои — железные и та, через которую интернет идёт сейчас: у Hyper-V и PPPoE она нарисована программой.
     pub fn cards() -> Vec<Card> {
         const FLAGS: u32 = GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
         let used = winutil::card_for(Ipv4Addr::new(8, 8, 8, 8));
@@ -320,11 +336,9 @@ mod win {
         while let Some(a) = unsafe { next.as_ref() } {
             next = a.Next;
             let index = unsafe { a.Anonymous1.Anonymous.IfIndex };
-            if Some(index) != used && !(KINDS.contains(&a.IfType) && real(index)) {
-                continue;
-            }
+            let own = Some(index) == used || KINDS.contains(&a.IfType) && real(index);
             let id = unsafe { std::ffi::CStr::from_ptr(a.AdapterName.cast()) }.to_string_lossy().into_owned();
-            out.push(Card { id, name: text(a.FriendlyName), up: a.OperStatus == IfOperStatusUp, asks: asks(a.FirstDnsServerAddress) });
+            out.push(Card { id, name: text(a.FriendlyName), own, up: a.OperStatus == IfOperStatusUp, asks: asks(a.FirstDnsServerAddress) });
         }
         out
     }
@@ -469,6 +483,7 @@ mod tests {
         let card = |(id, up, asks): &(&str, bool, &[&str])| Card {
             id: id.to_string(),
             name: id.to_string(),
+            own: true,
             up: *up,
             asks: asks.iter().map(|a| a.to_string()).collect(),
         };
@@ -543,6 +558,40 @@ mod tests {
         turn_back(&w, &f).unwrap();
         assert_eq!(w.get("сеть", false).unwrap(), plain(&["9.9.9.9"]));
         assert_eq!(w.get("сеть", true).unwrap(), old);
+    }
+
+    #[test]
+    fn card_that_is_away_waits_for_its_settings() {
+        let (mut w, f) = (fake(&[("сеть", true, &["192.168.1.1"]), ("док", true, &["192.168.1.1"])]), file());
+        w.set("док", false, &plain(&["9.9.9.9"])).unwrap();
+        turn_on(&w, &f).unwrap();
+        let dock = w.cards.pop().unwrap(); // ноутбук сняли с док-станции
+        assert_eq!((state_of(&w, &f).ours, state_of(&w, &f).away), (true, vec!["док".to_string()]));
+        turn_back(&w, &f).unwrap();
+        assert!(w.on("сеть", false).is_empty());
+        assert_eq!((state_of(&w, &f).ours, state_of(&w, &f).away), (false, vec!["док".to_string()]), "больше возвращать нечего");
+        // включили ещё раз без неё и вернули: её прежние настройки целы
+        turn_on(&w, &f).unwrap();
+        turn_back(&w, &f).unwrap();
+        w.cards.push(dock);
+        assert_eq!(w.on("док", false), ["1.1.1.1+https", "8.8.8.8+https"]);
+        assert!(state_of(&w, &f).ours);
+        turn_back(&w, &f).unwrap();
+        assert_eq!(w.on("док", false), ["9.9.9.9"]);
+        assert!(!f.exists() && !state_of(&w, &f).ours);
+    }
+
+    #[test]
+    fn cards_drawn_by_programs_are_left_alone() {
+        let (mut w, f) = (fake(&[("сеть", true, &["192.168.1.1"]), ("VPN", true, &["10.0.0.1"])]), file());
+        w.cards[1].own = false;
+        turn_on(&w, &f).unwrap();
+        assert!(w.on("VPN", false).is_empty());
+        assert_eq!(state_of(&w, &f).plain, ["192.168.1.1"]);
+        // интернет шёл через коммутатор Hyper-V, а теперь через VPN: карта та же, вернуть ей настройки надо
+        w.cards[0].own = false;
+        turn_back(&w, &f).unwrap();
+        assert!(w.on("сеть", false).is_empty() && !f.exists());
     }
 
     #[test]

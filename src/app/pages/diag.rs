@@ -37,7 +37,11 @@ pub fn load(app: &mut App) {
 pub fn set_dns(app: &mut App, on: bool, then: fn(&mut App)) {
     let go = move |app: &mut App| {
         app.run("dns-set", move || api::dns_secure(on), move |app, s| {
-            app.toast(if on { format!("Шифрованный DNS включён: {}", s.secure.join(" и ")) } else { "DNS снова такой, как был".into() });
+            app.toast(match (on, s.away.as_slice()) {
+                (true, _) => format!("Шифрованный DNS включён: {}", s.secure.join(" и ")),
+                (false, []) => "DNS снова такой, как был".into(),
+                (false, away) => format!("DNS снова такой, как был. Не подключены: {}. Подключите и нажмите «Вернуть как было» ещё раз", away.join(", ")),
+            });
             app.pages.diag.dns = Some(s);
             then(app);
         });

@@ -12,7 +12,7 @@ use super::{card, cols2, hint, label, title, two_cols, Row, GAP};
 
 #[derive(Default)]
 pub struct State {
-    /// показать код для телефона: в нём ключ, поэтому сам он на экране не появляется
+    /// показать код для телефона. В нём ключ, поэтому сам он появляется, только когда телефон включают
     code_shown: bool,
     /// нарисованный код и его ссылка
     code: Option<(String, Qr)>,
@@ -133,7 +133,7 @@ fn phone(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let can = admin && tg.installed && tg.link.is_some() && !busy;
     let (r, sw) = ui.switch(id("tg-phone"), x, y, on, can, "Пускать телефон через этот компьютер");
     if let Some(on) = sw {
-        app.pages.telegram.code_shown = on; // включают, чтобы отсканировать
+        app.pages.telegram.code_shown = on; // включают, чтобы сразу отсканировать
         let_phone(app, on);
     }
     let y = hint(ui, x, r.b(), w, phone_about(&tg)) - ui.px(12.0);
@@ -204,7 +204,7 @@ fn phone_about(tg: &Status) -> &'static str {
     } else if tg.phone.link.is_none() {
         "Компьютер сейчас подключён не через роутер, и телефону его не найти"
     } else if !tg.phone.let_in {
-        "Брандмауэр Windows не пускает телефон к прокси"
+        "Брандмауэр Windows не пускает к прокси телефоны из этой сети. Дома откройте доступ, в чужой сети оставьте как есть"
     } else if !tg.running {
         "Прокси сейчас остановлен. Запустите его, иначе телефон не подключится"
     } else {

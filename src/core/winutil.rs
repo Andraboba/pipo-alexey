@@ -18,10 +18,12 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Globalization::{GetOEMCP, MultiByteToWideChar};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetBestInterface, GetBestRoute2, GetExtendedTcpTable, GetExtendedUdpTable, GetIfEntry2, GetIpInterfaceTable,
-    Icmp6CreateFile, Icmp6SendEcho2, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho, ICMPV6_ECHO_REPLY_LH, ICMP_ECHO_REPLY, MIB_IF_ROW2,
-    MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW, TCP_TABLE_OWNER_PID_CONNECTIONS, UDP_TABLE_OWNER_PID,
+    GetUnicastIpAddressEntry, Icmp6CreateFile, Icmp6SendEcho2, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho, ICMPV6_ECHO_REPLY_LH,
+    ICMP_ECHO_REPLY, MIB_IF_ROW2, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW, TCP_TABLE_OWNER_PID_CONNECTIONS,
+    UDP_TABLE_OWNER_PID,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows_sys::Win32::NetworkManagement::Rras::RASCONNW;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET};
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
@@ -29,12 +31,14 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_NOEXPAND,
     RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
+use windows_sys::Win32::System::RemoteDesktop::{WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName, WTS_CURRENT_SESSION};
 use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
@@ -373,6 +377,19 @@ pub fn is_admin() -> bool {
     unsafe { IsUserAnAdmin() != 0 }
 }
 
+/// Кто вошёл в Windows за этим компьютером. Программе права мог дать другой: «Запуск от имени администратора».
+pub fn session_user() -> Option<String> {
+    let (mut name, mut bytes) = (std::ptr::null_mut(), 0);
+    unsafe {
+        if WTSQuerySessionInformationW(std::ptr::null_mut(), WTS_CURRENT_SESSION, WTSUserName, &mut name, &mut bytes) == 0 || name.is_null() {
+            return None;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, bytes as usize / 2));
+        WTSFreeMemory(name.cast());
+        Some(text.trim_end_matches('\0').to_owned()).filter(|t| !t.is_empty())
+    }
+}
+
 /// Все процессы: (pid, имя образа). Пустой список — если снимок не удался.
 pub(crate) fn processes() -> Vec<(u32, String)> {
     let mut out = Vec::new();
@@ -691,6 +708,8 @@ pub struct NetCard {
     pub real: bool,
     /// меньше — Windows предпочитает её
     pub metric: u32,
+    /// сколько первых бит адреса общие у всей её сети
+    pub prefix: u8,
 }
 
 /// Все включённые карты, через которые можно дойти до адреса.
@@ -713,12 +732,15 @@ pub fn cards_to(ip: Ipv4Addr) -> Vec<NetCard> {
         if GetIfEntry2(&mut row) != ERROR_SUCCESS || row.OperStatus != IfOperStatusUp {
             return None;
         }
+        let mut own = MIB_UNICASTIPADDRESS_ROW { Address: from, InterfaceIndex: index, ..Default::default() };
+        let known = GetUnicastIpAddressEntry(&mut own) == ERROR_SUCCESS;
         Some(NetCard {
             index,
             ip: Ipv4Addr::from(from.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes()),
             kind: row.Type,
             real: row.InterfaceAndOperStatusFlags._bitfield & 1 != 0, // HardwareInterface — младший бит
             metric: route.Metric.saturating_add(metric),
+            prefix: if known { own.OnLinkPrefixLength } else { 32 },
         })
     };
     let cards = (0..unsafe { (*table).NumEntries }).filter_map(card).collect();
@@ -740,6 +762,25 @@ pub fn card_id(index: u32) -> Option<u128> {
 pub fn card_for(ip: Ipv4Addr) -> Option<u32> {
     let mut index = 0;
     (unsafe { GetBestInterface(in_addr(ip), &mut index) } == ERROR_SUCCESS).then_some(index)
+}
+
+/// Чем установлены нынешние подключения самой Windows: «WAN Miniport (IKEv2)», «WAN Miniport (PPPOE)». Её библиотеку
+/// грузим только здесь: у большинства таких подключений нет.
+pub fn dialups() -> Vec<String> {
+    type Any = unsafe extern "system" fn() -> isize;
+    type Enum = unsafe extern "system" fn(*mut RASCONNW, *mut u32, *mut u32) -> u32;
+    let mut all = [RASCONNW { dwSize: size_of::<RASCONNW>() as u32, ..Default::default() }; 8];
+    let (mut bytes, mut count) = (size_of_val(&all) as u32, 0);
+    let ok = unsafe {
+        let dll = LoadLibraryExW(wide("rasapi32.dll").as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        GetProcAddress(dll, c"RasEnumConnectionsW".as_ptr().cast())
+            .is_some_and(|f| std::mem::transmute::<Any, Enum>(f)(all.as_mut_ptr(), &mut bytes, &mut count) == ERROR_SUCCESS)
+    };
+    let name = |c: &RASCONNW| {
+        let name = c.szDeviceName;
+        String::from_utf16_lossy(name.split(|c| *c == 0).next().unwrap_or_default())
+    };
+    all.iter().take(if ok { count as usize } else { 0 }).map(name).collect()
 }
 
 /// IPv4 так, как его ждёт Windows: байты в сетевом порядке.

@@ -75,8 +75,8 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     y = card(app, ui, x, y, w, |app, ui, x, y, w| {
         let h = ui.px(36.0);
         let (sw, _) = (ui.px(240.0), 0);
-        let many = Some(app.pages.split.list.0.len()).filter(|n| *n > 1);
-        let add_label = many.map_or("Добавить".into(), |n| format!("Добавить {}", fmt(n)));
+        let (found, odd) = (app.pages.split.list.0.len(), !app.pages.split.list.1.is_empty());
+        let add_label = if found > 1 { format!("Добавить {}", fmt(found)) } else { "Добавить".into() };
         let b1 = ui.icon_btn_w(&add_label, false);
         let b2 = ui.btn_w("Проверить доступ", false);
         // точная ширина переключателя: иначе ряд не доходит до правого края
@@ -106,28 +106,17 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         }
         let can = !st.value.trim().is_empty() && !busy;
         let (r1, add) = ui.icon_button(id("sp-add"), cx, cy, Icon::Plus, &add_label, Btn::Solid, can, false);
-        let named = many.is_none() && !app.pages.split.value.trim().is_empty();
+        let named = found < 2 && !app.pages.split.value.trim().is_empty();
         let (r2, chk) = ui.button(id("sp-check"), r1.r() + ui.px(8.0), cy, "Проверить доступ", Btn::Normal, named && !app.is_busy("site"), false);
-        if (add || (enter && can)) && !busy && many.is_some() {
+        if (add || (enter && can)) && !busy {
             add_list(app);
-        } else if (add || (enter && can)) && !busy {
-            let st = &app.pages.split;
-            let (value, route, note) = (st.value.trim().to_string(), st.route.clone(), st.note.clone());
-            app.run("split", move || api::rule_add(&value, &route, &note, None), move |app, r| {
-                app.apply_split(r);
-                let st = &mut app.pages.split;
-                let v = std::mem::take(&mut st.value);
-                st.list = Default::default();
-                st.note.clear();
-                let done = format!("{v}: {}", route_word(&st.route));
-                app.toast(done);
-            });
         }
         if chk {
-            let v = app.pages.split.value.clone();
+            let st = &app.pages.split;
+            let v = st.list.0.first().map_or(&st.value, |(_, v)| v).clone();
             super::site::open(app, &v);
         }
-        if many.is_none() {
+        if found < 2 && !(found == 1 && odd) {
             return r2.b();
         }
         let about = about_list(&app.pages.split.list);
@@ -169,9 +158,14 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         ui.hline(x, y, w, ui.th.line);
         let y = y + ui.px(16.0);
 
-        let why = app.status.as_ref().and_then(|s| s.zapret.programs_problem.clone());
-        let about = "VPN-клиент пустите напрямую, и запрет не тронет его соединение. Игру через запрет: адреса её серверов не понадобятся";
         let st = &app.pages.split;
+        let z = app.status.as_ref().map(|s| &s.zapret);
+        let why = z.and_then(|z| z.programs_problem.clone());
+        let about = if st.exe_route == "zapret" && z.is_some_and(|z| z.game_filter.mode == "disabled") {
+            "Игровой фильтр выключен, поэтому запрет тронет только порты 80 и 443. Для игры включите его на вкладке «Игры»"
+        } else {
+            "VPN-клиент пустите напрямую, и запрет не тронет его соединение. Игру через запрет: адреса её серверов не понадобятся"
+        };
         let label = |o: &Online| if o.vpn() { format!("{} · VPN-клиент", o.exe) } else { o.exe.clone() };
         let program = Whole {
             name: "app",
@@ -249,16 +243,22 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
 /// Завести правила для всего списка. Чего не разобрали, то остаётся в поле.
 fn add_list(app: &mut App) {
     let st = &app.pages.split;
-    let ((values, bad), route, note) = (st.list.clone(), st.route.clone(), st.note.clone());
-    let total = values.len();
-    let word = route_word(&route);
+    let ((mut values, bad), route, note) = (st.list.clone(), st.route.clone(), st.note.clone());
+    if values.is_empty() {
+        match split::normalize(&st.value) {
+            Ok(v) => values.push(v),
+            Err(e) => return app.toast_err(e.0),
+        }
+    }
+    let (total, word) = (values.len(), route_word(&route));
+    let one = values.first().filter(|_| total == 1).map(|(_, v)| format!("{v}: {word}"));
     app.run("split", move || api::rules_add(&values, &route, &note), move |app, (r, new)| {
         app.apply_split(r);
         let st = &mut app.pages.split;
-        st.value = bad.join(" ");
+        st.value = bad.join(", ");
         st.list = Default::default();
         st.note.clear();
-        app.toast(added(total, new, word));
+        app.toast(one.unwrap_or_else(|| added(total, new, word)));
     });
 }
 
@@ -590,6 +590,7 @@ mod tests {
     fn what_is_said_about_a_list() {
         let list = |text: &str| about_list(&split::parse_values(text));
         assert_eq!(list("a.com b.com"), "В списке 2 адреса");
+        assert_eq!(list("a.com 1.2.3"), "В списке 1 адрес. Не разобрал: 1.2.3");
         assert_eq!(list("a.com b.com 1.2.3 x.y!z"), "В списке 2 адреса. Не разобрал: 1.2.3, x.y!z");
         assert_eq!(list("a.com b.com 1.1 1.2 1.3 1.4 1.5 1.6 1.7"), "В списке 2 адреса. Не разобрал: 1.1, 1.2, 1.3, 1.4, 1.5 и ещё 2");
     }

@@ -9,7 +9,8 @@ use std::sync::{Mutex, OnceLock};
 use serde_json::{Map, Value};
 
 use super::places::Places;
-use super::{winutil, Res};
+use super::{winutil, Error, Res};
+use crate::bail;
 
 /// Где программа держит своё.
 #[derive(Debug, Clone, PartialEq)]
@@ -89,12 +90,6 @@ fn own_folder_among(dir: &Path, shared: &[PathBuf], passing: &[PathBuf]) -> bool
 /// Папка данных.
 pub fn data_dir() -> PathBuf {
     Home::now().data.clone()
-}
-
-/// Папка программы, если всё лежит в ней и её можно перенести целиком.
-pub fn portable_home() -> Option<PathBuf> {
-    let p = Home::now();
-    p.portable.then(|| p.home.clone())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -202,6 +197,15 @@ impl Settings {
         })
     }
 
+    /// Программа, наборы и данные лежат в одной папке: её можно перенести целиком.
+    pub fn in_one_folder(&self) -> bool {
+        self.all_in(Home::now())
+    }
+
+    fn all_in(&self, at: &Home) -> bool {
+        at.portable && [&self.zapret_dir, &self.zapret2_dir].iter().all(|d| Path::new(d).starts_with(&at.home))
+    }
+
     pub fn scale(&self) -> f32 {
         self.ui_scale.parse().unwrap_or(1.0)
     }
@@ -222,12 +226,32 @@ fn settings_file() -> PathBuf {
     data_dir().join("settings.json")
 }
 
-fn read_raw() -> Option<Map<String, Value>> {
-    let text = std::fs::read_to_string(settings_file()).ok()?;
-    match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()? {
+fn parse(raw: &[u8]) -> Option<Map<String, Value>> {
+    match serde_json::from_str(std::str::from_utf8(raw).ok()?.trim_start_matches('\u{feff}')).ok()? {
         Value::Object(m) => Some(m),
         _ => None,
     }
+}
+
+fn read_raw() -> Option<Map<String, Value>> {
+    parse(&std::fs::read(settings_file()).ok()?)
+}
+
+/// Прочитать, чтобы изменить и записать обратно.
+fn read_to_change(file: &Path) -> Res<Map<String, Value>> {
+    match std::fs::read(file) {
+        Ok(raw) => parse(&raw).map_or_else(|| put_aside(file).map(|_| Map::new()), Ok),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        // занят антивирусом или нет доступа: файл цел, писать поверх нельзя
+        Err(e) => bail!("не удалось прочитать {}: {e}", file.display()),
+    }
+}
+
+/// Битый файл не затираем молча: откладываем рядом, содержимое можно достать руками.
+pub fn put_aside(file: &Path) -> Res<()> {
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let aside = file.with_file_name(format!("{name}.corrupt-{}", super::stamp()));
+    std::fs::rename(file, &aside).map_err(|e| Error(format!("не удалось отложить битый {}: {e}", file.display())))
 }
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -243,7 +267,7 @@ pub fn load() -> Settings {
 /// Изменить и сохранить. Ключи старой схемы (engine, strategies) при этом пропадают.
 pub fn update(f: impl FnOnce(&mut Settings)) -> Res<Settings> {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut s = Settings::from_json(&read_raw().unwrap_or_default(), Home::now());
+    let mut s = Settings::from_json(&read_to_change(&settings_file())?, Home::now());
     f(&mut s);
     let text = serde_json::to_string_pretty(&s.to_json(Home::now()))?;
     write_text_atomic(&settings_file(), &text)?;
@@ -280,7 +304,7 @@ pub fn write_bytes_atomic(path: &Path, data: &[u8]) -> Res<()> {
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    res.map_err(|e| super::Error(format!("не удалось записать {}: {e}", path.display())))
+    res.map_err(|e| Error(format!("не удалось записать {}: {e}", path.display())))
 }
 
 /// Прочитать текст как Python read_text(errors="replace"): битые байты — U+FFFD, BOM убран.
@@ -394,6 +418,39 @@ mod tests {
         let (p, s) = (Home::now(), load());
         println!("данные {}\nвсё в одной папке: {}\nFlowseal {}\nkinlay0 {}", p.data.display(), p.portable, s.zapret_dir, s.zapret2_dir);
         println!("общие папки: {:?}", winutil::user_folders());
+    }
+
+    #[test]
+    fn broken_settings_are_kept_aside() {
+        let tmp = temp_dir("settings");
+        let file = tmp.join("settings.json");
+        assert!(read_to_change(&file).unwrap().is_empty());
+        write(&file, "\u{feff}{\"ui_theme\": \"dark\"}");
+        assert_eq!(read_to_change(&file).unwrap()["ui_theme"], "dark");
+        // правили руками и забыли кавычку
+        write(&file, "{\"ui_theme: \"dark\"}");
+        assert!(read_to_change(&file).unwrap().is_empty());
+        let left: Vec<PathBuf> = std::fs::read_dir(&tmp).unwrap().map(|e| e.unwrap().path()).collect();
+        assert!(left.len() == 1 && left[0].to_string_lossy().contains("settings.json.corrupt-"), "{left:?}");
+        assert_eq!(std::fs::read_to_string(&left[0]).unwrap(), "{\"ui_theme: \"dark\"}");
+        // занят другой программой — цел, поверх не пишем
+        use std::os::windows::fs::OpenOptionsExt;
+        write(&file, "{}");
+        let busy = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        assert!(read_to_change(&file).is_err());
+        drop(busy);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn folder_is_moved_whole_only_if_everything_is_in_it() {
+        let at = |home: &str, portable| Home { data: Path::new(home).join("data"), home: home.into(), portable };
+        let s = |z: &str, k: &str| Settings { zapret_dir: z.into(), zapret2_dir: k.into(), ..Default::default() };
+        let beside = s(r"D:\Пипо\flowseal", r"D:\Пипо\kinlay0");
+        assert!(beside.all_in(&at(r"D:\Пипо", true)));
+        assert!(!beside.all_in(&at(r"D:\Пипо", false)), "данные в профиле");
+        assert!(!s(r"C:\Zapret", r"D:\Пипо\kinlay0").all_in(&at(r"D:\Пипо", true)));
+        assert!(!s(r"D:\Пипо\flowseal", r"C:\Zapret2").all_in(&at(r"D:\Пипо", true)));
     }
 
     #[test]

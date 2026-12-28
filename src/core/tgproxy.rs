@@ -1,13 +1,13 @@
 //! TG WS Proxy (Flowseal/tg-ws-proxy) — локальный MTProto-прокси для Telegram Desktop.
 //! Перенесено из app/tgproxy.py.
 
-use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Map, Value};
 
-use super::{firewall, gamelink, settings, winutil, Res};
+use super::gamelink::{self, HomeNet};
+use super::{firewall, settings, winutil, Res};
 use crate::bail;
 
 pub const APP_NAME: &str = "TgWsProxy";
@@ -114,15 +114,16 @@ pub struct Phone {
     pub let_in: bool,
 }
 
-/// home — адрес компьютера за роутером, let_in — пускает ли к прокси брандмауэр. Спрашиваем, только если есть зачем:
-/// состояние снимают каждые три секунды.
-fn phone(cfg: &Map<String, Value>, home: impl Fn() -> Option<Ipv4Addr>, let_in: impl Fn() -> bool) -> Phone {
+/// let_in — пускает ли к прокси брандмауэр из этой подсети. Спрашиваем, только если есть зачем: состояние снимают
+/// каждые три секунды.
+fn phone(cfg: &Map<String, Value>, home: impl Fn() -> Option<HomeNet>, let_in: impl Fn(&str) -> bool) -> Phone {
     let own = own_host(cfg);
     if own.as_deref().is_some_and(|h| matches!(h, "127.0.0.1" | "::1" | "localhost")) {
         return Phone::default();
     }
-    let host = own.or_else(|| home().map(|ip| ip.to_string()));
-    Phone { on: true, link: host.and_then(|h| link_to(cfg, &h)), let_in: let_in() }
+    let home = home();
+    let host = own.or_else(|| home.as_ref().map(|h| h.ip.to_string()));
+    Phone { on: true, link: host.and_then(|h| link_to(cfg, &h)), let_in: home.is_some_and(|h| let_in(&h.subnet)) }
 }
 
 /// Слушать домашнюю сеть или только сам компьютер. Прокси прочтёт это, когда запустится.
@@ -222,7 +223,7 @@ pub fn status() -> Status {
         // закрытый порт Windows проверяет все 400 мс, а не работает прокси — и слушать некому
         listening: running && winutil::port_open(&host, port, Duration::from_millis(400)),
         link: proxy_link(&cfg),
-        phone: phone(&cfg, gamelink::home_address, || exe.is_some_and(|e| firewall::is_open(e, port))),
+        phone: phone(&cfg, gamelink::home, |subnet| exe.is_some_and(|e| firewall::is_open(e, port, subnet))),
         autostart: autostart_enabled(exe),
         config_dir: config_dir(exe).display().to_string(),
         host,
@@ -257,14 +258,14 @@ mod tests {
 
     #[test]
     fn phone_goes_to_the_address_behind_the_router() {
-        let home = || Some(Ipv4Addr::new(192, 168, 1, 50));
-        let ask = |host: &str| phone(&cfg(serde_json::json!({"secret": "abc", "host": host})), home, || true);
+        let home = || Some(HomeNet { ip: [192, 168, 1, 50].into(), subnet: "дом".into() });
+        let ask = |host: &str| phone(&cfg(serde_json::json!({"secret": "abc", "host": host})), home, |net| net == "дом");
         assert_eq!(ask("0.0.0.0"), Phone { on: true, link: Some("tg://proxy?server=192.168.1.50&port=1443&secret=ddabc".into()), let_in: true });
         assert_eq!(ask("10.0.0.7").link.as_deref(), Some("tg://proxy?server=10.0.0.7&port=1443&secret=ddabc"), "вписали адрес руками");
         // слушает только себя: ни сеть, ни брандмауэр не спрашиваем
-        let own = phone(&cfg(serde_json::json!({"secret": "abc"})), || panic!("лишний вопрос"), || panic!("лишний вопрос"));
+        let own = phone(&cfg(serde_json::json!({"secret": "abc"})), || panic!("лишний вопрос"), |_| panic!("лишний вопрос"));
         assert_eq!(own, Phone::default());
-        let nowhere = phone(&cfg(serde_json::json!({"secret": "abc", "host": "0.0.0.0"})), || None, || false);
+        let nowhere = phone(&cfg(serde_json::json!({"secret": "abc", "host": "0.0.0.0"})), || None, |_| true);
         assert_eq!(nowhere, Phone { on: true, link: None, let_in: false });
     }
 

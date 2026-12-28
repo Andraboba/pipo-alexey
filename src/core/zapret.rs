@@ -962,9 +962,14 @@ pub fn installed_strategy_exists(zdir: &Path) -> bool {
     installed(zdir).is_some_and(|s| s.bat().is_file())
 }
 
-/// Папка набора, из которого запускается служба: winws2.exe лежит в её bin и стоит в команде первым.
+/// Что запускает служба: winws2.exe стоит в команде первым.
+fn command_exe(cmd: &str) -> Option<PathBuf> {
+    plain_args(cmd).first().map(PathBuf::from)
+}
+
+/// Папка набора, из которого запускается служба: winws2.exe лежит в её bin.
 fn command_root(cmd: &str) -> Option<PathBuf> {
-    Some(Path::new(plain_args(cmd).first()?).parent()?.parent()?.to_path_buf())
+    Some(command_exe(cmd)?.parent()?.parent()?.to_path_buf())
 }
 
 /// Почему на службу не действуют «Сплит», игровые профили и режим IPSet — текст для пользователя; None —
@@ -1176,7 +1181,8 @@ fn command_state(zdir: &Path, kdir: Option<&Path>, strategy: &str, cmd: &str) ->
     let pack = pack_in(zdir, kdir, strategy);
     match command_root(cmd) {
         Some(root) if same_dir(&root, &pack) => {}
-        Some(root) if !root.exists() && winws_exe(&pack).is_file() => return CommandState::Moved,
+        // сама прежняя папка могла и остаться: драйвер запрета Windows не отдаёт, пока он загружен
+        Some(_) if !command_exe(cmd).is_some_and(|exe| exe.is_file()) && winws_exe(&pack).is_file() => return CommandState::Moved,
         _ => return CommandState::Fine, // служба из посторонней папки: при запуске молча менять набор нельзя
     }
     let args = plain_args(cmd);
@@ -1432,8 +1438,8 @@ pub struct Status {
     pub lists_problem: Option<String>,
     /// почему не действуют правила по программам; None — действуют
     pub programs_problem: Option<String>,
-    /// запрет замечает сайты, которые не открываются
-    pub watching: bool,
+    /// с какого времени запрет просят замечать сайты, которые не открываются; None — не просят
+    pub watching: Option<f64>,
 }
 
 pub fn status(zdir: &Path) -> Status {
@@ -1460,7 +1466,7 @@ pub fn status(zdir: &Path) -> Status {
         strategies,
         ipset_mode: ipset_mode(zdir),
         youtube_ws: read_youtube_ws(zdir),
-        watching: Closed::new(zdir).watching(),
+        watching: Closed::new(zdir).since(),
     }
 }
 
@@ -1941,6 +1947,9 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% 
         std::fs::rename(&f.z, &new).unwrap();
         assert_eq!(command_state(&new, None, "general (WS)", &old), CommandState::Moved);
         assert_eq!(lists_problem(&new, &old), None);
+        write(&f.z.join("bin").join("WinDivert64.sys"), ""); // перенесли, не остановив запрет
+        assert_eq!(command_state(&new, None, "general (WS)", &old), CommandState::Moved);
+        assert_eq!(lists_problem(&new, &old), None);
         assert_eq!(command_state(&new, None, "general (WS)", &command(&new)), CommandState::Fine);
         // наборов нет нигде — исправлять нечем
         assert_eq!(command_state(&f.tmp.join("нет"), None, "general (WS)", &old), CommandState::Fine);
@@ -2017,7 +2026,7 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% 
         let f = ws_pack(&[RETRY, COMPENSATE, ANTIDPI_107]);
         let command = |root: &Path| bat_command(root) + r#" --lua-init=@"..\lua\no-such-file.lua""#;
         let (ours, other) = (command(&f.z), command(&f.tmp.join("Other")));
-        std::fs::create_dir_all(f.tmp.join("Other")).unwrap();
+        write(&f.tmp.join("Other").join("bin").join("winws2.exe"), "");
         assert_eq!(command_state(&f.z, Some(&f.z2), "general (WS)", &ours), CommandState::Broken);
         assert_eq!(command_state(&f.z, Some(&f.z2), "general (WS)", &other), CommandState::Fine);
         assert_eq!(service_ws_problem(&f.z, Some(&f.z2), "general (WS)", &other), None);
@@ -2264,7 +2273,7 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% 
         // вместе с наблюдателем за закрытыми сайтами; список для него — в стороне от чужой папки
         let tmp = temp_dir("dry-run");
         let watcher = Closed::at(&tmp, &tmp);
-        watcher.watch(true).unwrap();
+        watcher.watch(true, 0.0).unwrap();
         // по одной: две копии winws2 с одинаковым фильтром вместе не работают
         let refused: Vec<String> = names.iter().filter_map(|name| {
             let args = watcher.teach(build_args_in(z, Some(k), name, &gf).unwrap());

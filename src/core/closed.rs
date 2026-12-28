@@ -6,6 +6,7 @@
 //! нарочно пробуют то, что не открывается, и завалили бы список своими сайтами.
 
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -77,6 +78,9 @@ struct Book {
     /// до этого времени ничего не проверять
     #[serde(default)]
     not_before: f64,
+    /// когда попросили следить
+    #[serde(default)]
+    since: f64,
 }
 
 /// Наблюдение за закрытыми сайтами в этой папке запрета.
@@ -101,11 +105,19 @@ impl Closed {
         self.list.is_file()
     }
 
+    /// С какого времени просят следить. Запрет, запущенный раньше, об этом не знает.
+    pub fn since(&self) -> Option<f64> {
+        self.watching().then(|| self.read().since)
+    }
+
     /// Начать или перестать следить. Подействует, когда команду службы соберут заново.
-    pub fn watch(&self, on: bool) -> Res<()> {
+    pub fn watch(&self, on: bool, now: f64) -> Res<()> {
         let _g = lock();
         match (on, self.watching()) {
-            (true, false) => write_text_atomic(&self.list, ""),
+            (true, false) => {
+                self.write(&Book { since: now, ..self.read() })?;
+                write_text_atomic(&self.list, "")
+            }
             (false, true) => Ok(std::fs::remove_file(&self.list)?),
             _ => Ok(()),
         }
@@ -208,21 +220,33 @@ impl Closed {
         text.lines().filter_map(site).filter(|h| seen.insert(h.clone())).collect()
     }
 
-    /// Убрать сайты из списка winws2. Он перечитает его сам.
+    /// Убрать сайты из списка winws2. Он перечитает его сам. Пишем в тот же файл, а не подменяем его новым: winws2 после
+    /// запуска опускается в правах и дописывать может только в файл, который успел для этого пометить.
     fn unlist(&self, gone: impl Fn(&str) -> bool) -> Res<()> {
         let Ok(text) = read_text(&self.list) else { return Ok(()) };
         let left: String = text.lines().filter(|l| site(l).is_some_and(|h| !gone(&h))).map(|l| format!("{l}\n")).collect();
-        if left == text { Ok(()) } else { write_text_atomic(&self.list, &left) }
+        if left != text {
+            std::fs::OpenOptions::new().write(true).truncate(true).open(&self.list)?.write_all(left.as_bytes())?;
+        }
+        Ok(())
     }
 
     fn read(&self) -> Book {
         read_text(&self.book).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
     }
 
+    /// Лишние забываем, начиная со старых: сперва те, что открываются, а просьбы не предлагать — последними.
     fn write(&self, book: &Book) -> Res<()> {
-        let extra = book.sites.len().saturating_sub(KEPT);
-        let kept = Book { sites: book.sites[extra..].to_vec(), ..*book };
-        write_text_atomic(&self.book, &serde_json::to_string_pretty(&kept)?)
+        let mut book = book.clone();
+        for mark in [Mark::Works, Mark::Closed, Mark::Hidden] {
+            let mut extra = book.sites.len().saturating_sub(KEPT);
+            book.sites.retain(|s| {
+                let drop = extra > 0 && s.mark == mark;
+                extra -= usize::from(drop);
+                !drop
+            });
+        }
+        write_text_atomic(&self.book, &serde_json::to_string_pretty(&book)?)
     }
 }
 
@@ -247,7 +271,7 @@ mod tests {
     fn closed(name: &str) -> Closed {
         let tmp = temp_dir(name);
         let c = Closed::at(&tmp.join("data"), &tmp.join("zapret"));
-        c.watch(true).unwrap();
+        c.watch(true, 0.0).unwrap();
         c
     }
 
@@ -276,7 +300,7 @@ mod tests {
         let blind = args("--chdir --ctrack-disable=1 --lua-desync=fake");
         assert_eq!(c.teach(blind.clone()), blind);
         assert!(c.fits(&blind));
-        c.watch(false).unwrap();
+        c.watch(false, 1.0).unwrap();
         assert_eq!(c.teach(cmd.clone()), cmd, "следить не просили");
         assert!(c.fits(&cmd) && !c.fits(&got));
     }
@@ -314,6 +338,25 @@ mod tests {
         assert!(c.offers().is_empty());
         assert_eq!(c.noticed(), ["signal.org"], "winws2 его больше не увидит: сайт идёт через запрет");
         assert_eq!(c.next(30.0 * DAY), None, "просили не предлагать");
+    }
+
+    /// winws2 при запуске помечает список и сам опускается в правах: дописывать он может только в помеченный файл.
+    #[test]
+    fn winws2_can_still_write_after_the_list_is_cleaned() {
+        let c = closed("closed-label");
+        notice(&c, "a.com b.com");
+        let icacls = |args: &[&str]| {
+            let out = std::process::Command::new("icacls").arg(&c.list).args(args).output().unwrap();
+            assert!(out.status.success());
+            out.stdout
+        };
+        let plain = icacls(&[]);
+        icacls(&["/setintegritylevel", "L"]);
+        let marked = icacls(&[]);
+        assert_ne!(plain, marked);
+        c.judged("a.com", Judged::Works, 0.0).unwrap();
+        assert_eq!(c.noticed(), ["b.com"]);
+        assert!(icacls(&[]) == marked, "метка пропала");
     }
 
     #[test]
@@ -357,6 +400,21 @@ mod tests {
         c.judged("a.com", Judged::Unclear, 100.0).unwrap();
         assert_eq!(c.next(200.0), None);
         assert_eq!(c.next(100.0 + PAUSE).as_deref(), Some("a.com"));
+    }
+
+    #[test]
+    fn sites_that_open_are_forgotten_first() {
+        let c = closed("closed-many");
+        let site = |i: usize, mark| Seen { host: format!("{i}.com"), mark, at: 0.0 };
+        let mut sites = vec![site(0, Mark::Hidden), site(1, Mark::Closed)];
+        sites.extend((2..KEPT + 10).map(|i| site(i, Mark::Works)));
+        c.write(&Book { sites, ..Book::default() }).unwrap();
+        let kept: Vec<String> = c.read().sites.into_iter().map(|s| s.host).collect();
+        assert_eq!((kept.len(), &kept[..3]), (KEPT, &["0.com".to_string(), "1.com".into(), "12.com".into()][..]));
+        // а если их и так нет, то самые старые из остальных
+        let sites = (0..KEPT + 1).map(|i| site(i, if i == 0 { Mark::Hidden } else { Mark::Closed })).collect();
+        c.write(&Book { sites, ..Book::default() }).unwrap();
+        assert_eq!(c.read().sites[..2], [site(0, Mark::Hidden), site(2, Mark::Closed)]);
     }
 
     #[test]

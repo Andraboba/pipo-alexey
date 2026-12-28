@@ -79,6 +79,11 @@ pub fn relaunch(quiet: bool) -> Res<()> {
     winutil::spawn_detached(&me, &args)
 }
 
+/// Эту версию запустила прежняя, когда обновилась.
+pub fn relaunched() -> bool {
+    std::env::args().any(|a| a == AFTER)
+}
+
 /// Начало новой версии: дождаться, пока закроется прежняя.
 pub fn wait_for_previous() {
     let args: Vec<String> = std::env::args().collect();

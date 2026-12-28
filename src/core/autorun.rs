@@ -25,6 +25,12 @@ pub fn enabled() -> bool {
 
 pub fn set(on: bool) -> Res<()> {
     if on {
+        // задание сработает при входе того, кто дал программе права, а за компьютером может быть другой
+        if let (Some(admin), Some(me)) = (var("USERNAME"), winutil::session_user()) {
+            if admin.to_lowercase() != me.to_lowercase() {
+                bail!("вы вошли в Windows как «{me}», а права администратора программе дал «{admin}». При вашем входе Windows её не запустит");
+            }
+        }
         return create(&std::env::current_exe()?);
     }
     if target().is_none() {
@@ -60,8 +66,11 @@ fn schtasks(args: &[&str], fail: &str) -> Res<()> {
     Ok(())
 }
 
+fn var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
 fn user() -> Option<String> {
-    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     Some(format!("{}\\{}", var("USERDOMAIN")?, var("USERNAME")?))
 }
 
@@ -133,6 +142,7 @@ mod tests {
     #[test]
     #[ignore]
     fn scheduler_accepts_the_task() {
+        assert_eq!(winutil::session_user().map(|u| u.to_lowercase()), var("USERNAME").map(|u| u.to_lowercase()));
         let file = std::env::temp_dir().join(format!("pipo-task-{}.xml", std::process::id()));
         std::fs::write(&file, task(&std::env::current_exe().unwrap(), &user().unwrap())).unwrap();
         // 1 — TASK_VALIDATE_ONLY, 3 — вход пользователя

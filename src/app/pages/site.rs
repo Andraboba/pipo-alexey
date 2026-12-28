@@ -15,6 +15,8 @@ use super::{hint, lights, title, Row};
 pub struct State {
     pub site: String,
     pub report: Option<Report>,
+    /// пока проверялся прежний сайт, спросили о другом
+    again: bool,
 }
 
 /// Перейти к проверке этого сайта.
@@ -31,7 +33,15 @@ fn check(app: &mut App) {
         return;
     }
     app.pages.site.report = None;
-    app.run("site", move || api::site_check(&site), |app, r| app.pages.site.report = Some(r));
+    if app.is_busy("site") {
+        app.pages.site.again = true;
+        return;
+    }
+    app.run("site", move || Ok(api::site_check(&site)), |app, r| match r {
+        _ if std::mem::take(&mut app.pages.site.again) => check(app),
+        Ok(r) => app.pages.site.report = Some(r),
+        Err(e) => app.toast_err(e.0),
+    });
 }
 
 pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {

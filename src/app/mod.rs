@@ -211,10 +211,12 @@ impl App {
             let res = work();
             post(Box::new(move |app: &mut App| {
                 app.busy.retain(|k| *k != key);
-                app.epoch += u64::from(ZAPRET_KEYS.contains(&key));
+                if ZAPRET_KEYS.contains(&key) {
+                    app.zapret_changed();
+                }
                 match res {
                     Ok(v) => done(app, v),
-                    Err(e) => app.toast_err(e.0),
+                    Err(e) => app.failed(if key == "tg" { Tab::Telegram } else { Tab::Panel }, e.0),
                 }
                 app.dirty = true;
             }));
@@ -225,13 +227,22 @@ impl App {
         self.push_toast(text.into(), false);
     }
 
-    /// Без окна ошибку было бы не видно: её покажет трей.
     pub fn toast_err(&mut self, text: impl Into<String>) {
-        let text = text.into();
+        self.failed(Tab::Panel, text.into());
+    }
+
+    /// Без окна ошибку было бы не видно: её покажет трей.
+    fn failed(&mut self, tab: Tab, text: String) {
         if !self.window_open {
-            self.notify(Tab::Panel, text.clone());
+            self.notify(tab, text.clone());
         }
         self.push_toast(text, true);
+    }
+
+    /// Запрет запустили или остановили мы.
+    fn zapret_changed(&mut self) {
+        self.epoch += 1;
+        self.autopilot.changed();
     }
 
     fn push_toast(&mut self, text: String, error: bool) {
@@ -341,24 +352,26 @@ impl App {
             return;
         }
         self.job_reported = Some(job.id());
-        self.epoch += 1;
+        self.zapret_changed();
         let kind = job.kind();
+        let error = job.lock().log.iter().rev().find(|l| l.level == jobs::Level::Error).map(|l| l.text.clone());
         // итог проверки связи и так перед глазами
         let seen = kind == Kind::GameLink && (job.cancelled() || self.window_open && self.tab == Tab::Games);
         if state == State::Done {
             self.relaunch |= kind == Kind::Program;
-            // остановил сам — уведомлять не о чем
-            if job.cancelled() && !seen {
-                self.toast(Self::outcome(&job));
-            } else if !seen {
-                self.announce(tab_of(kind), Self::outcome(&job), false);
+            match error {
+                // дело сделано, но не всё вернулось на место: например, не запустился запрет
+                Some(e) => self.announce(tab_of(kind), format!("{}. {e}", Self::outcome(&job)), true),
+                None if seen => {}
+                // остановил сам — уведомлять не о чем
+                None if job.cancelled() => self.toast(Self::outcome(&job)),
+                None => self.announce(tab_of(kind), Self::outcome(&job), false),
             }
             if matches!(job.lock().result, Some(Output::Update(_)) | Some(Output::Count(_))) {
                 self.check_updates(true);
             }
         } else {
-            let last = job.lock().log.iter().rev().find(|l| l.level == jobs::Level::Error).map(|l| l.text.clone());
-            self.announce(tab_of(kind), format!("{}: {}", kind.title(), last.unwrap_or_else(|| "ошибка — подробности в журнале".into())), true);
+            self.announce(tab_of(kind), format!("{}: {}", kind.title(), error.unwrap_or_else(|| "ошибка — подробности в журнале".into())), true);
         }
         if self.window_open {
             self.load_split();
@@ -797,7 +810,7 @@ fn lamp_menu(app: &mut App, ui: &mut Ui, kind: Lamp, anchor: Rect) {
     ui.rrect(Rect::new(r.x, r.y + ui.px(4.0), r.w, r.h), 12.0, Color::rgba(0, 0, 0, 0.3), None);
     ui.rrect(r, 12.0, th.panel, Some(th.line2));
     ui.under = th.panel;
-    let busy = app.is_busy("lamp");
+    let busy = app.is_busy(if kind == Lamp::Zapret { "lamp" } else { "tg" });
     let mut cy = r.y + ui.px(6.0);
     ui.lamp(r.x + ui.px(20.0), cy + head_h / 2, view.lamp, true);
     ui.text(r.x + ui.px(34.0), cy + ui.px(8.0), fb, th.text, title);
@@ -866,12 +879,12 @@ fn lamp_menu(app: &mut App, ui: &mut Ui, kind: Lamp, anchor: Rect) {
                     app.toast(msg);
                 });
             }
-            4 => app.run("lamp", || api::tg_action(api::TgAction::Start), |app, t| {
+            4 => app.run("tg", || api::tg_action(api::TgAction::Start), |app, t| {
                 app.set_tg(t);
                 app.toast("Прокси Telegram запущен");
                 app.refresh_status();
             }),
-            _ => app.run("lamp", || api::tg_action(api::TgAction::Stop), |app, t| {
+            _ => app.run("tg", || api::tg_action(api::TgAction::Stop), |app, t| {
                 app.set_tg(t);
                 app.toast("Прокси Telegram остановлен");
             }),

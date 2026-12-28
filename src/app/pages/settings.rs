@@ -6,7 +6,7 @@ use crate::ui::gfx::Rect;
 use crate::ui::theme;
 use crate::ui::ui::{id, Btn, Ui};
 
-use super::{card, hint, intro, kv, label, title, GAP};
+use super::{card, hint, intro, kv, label, row_btn, title, Row, GAP};
 
 #[derive(Default)]
 pub struct State {
@@ -31,12 +31,17 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let y = card(app, ui, x, y, w, look) + gap;
     card(app, ui, x, y, w, |app, ui, x, y, w| {
         let y = title(ui, x, y, "О программе", "") + ui.px(8.0);
-        let y = kv(ui, x, y, w, &[("Версия", format!("Пипо Алексей {}", api::VERSION))]) + ui.px(16.0);
-        if ui.button(id("s-tour"), x, y, "Пройти гайд ещё раз", Btn::Normal, true, false).1 {
+        let rows = [("Версия", format!("Пипо Алексей {}", api::VERSION)), ("Данные", crate::core::settings::data_dir().display().to_string())];
+        let y = kv(ui, x, y, w, &rows) + ui.px(16.0);
+        let mut row = Row::new(ui, x, y, w);
+        if row_btn(ui, &mut row, id("s-tour"), "Пройти гайд ещё раз", Btn::Normal, true) {
             app.tour = Some(0);
             app.go(crate::app::Tab::Panel);
         }
-        y + ui.btn_h(false)
+        if row_btn(ui, &mut row, id("s-log"), "Показать журнал", Btn::Normal, true) {
+            api::show_log();
+        }
+        row.bottom()
     })
 }
 

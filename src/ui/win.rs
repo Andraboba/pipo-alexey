@@ -160,6 +160,7 @@ pub fn run() {
         jobs::set_notify(wake_job);
         // после аварийного завершения вернуть службу и списки как были
         app::spawn(|| {
+            api::log_start();
             api::recover_after_crash();
             wake_job();
             match api::repair_blob_names() {

@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::core::jobs::{self, Job, Kind, Output, State};
-use crate::core::{api, settings, split, updater, Res};
+use crate::core::{api, logfile, settings, split, updater, Res};
 use crate::ui::gfx::{Color, Icon, Rect};
 use crate::ui::ui::{id, id2, Btn, Ui};
 
@@ -194,6 +194,7 @@ impl App {
     }
 
     fn push_toast(&mut self, text: String, error: bool) {
+        logfile::add(if error { jobs::Level::Error } else { jobs::Level::Info }, &text);
         // длинный текст (например, вывод winws) нужно успеть прочитать
         let read = 60 * text.chars().count() as u64;
         let ms = if error { (7000 + read).min(30_000) } else { read.clamp(3500, 30_000) };

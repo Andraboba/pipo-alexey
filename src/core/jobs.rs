@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::{evolve, gamecheck, gamelink, scan, updater, Error, Res};
+use super::{evolve, gamecheck, gamelink, logfile, scan, updater, Error, Res};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -168,7 +168,9 @@ impl Job {
     }
 
     pub fn say_level(&self, text: impl Into<String>, level: Level) {
-        self.lock().log.push(Line { t: super::now(), level, text: text.into() });
+        let text = text.into();
+        logfile::add(level, &text);
+        self.lock().log.push(Line { t: super::now(), level, text });
         notify();
     }
 
@@ -250,6 +252,7 @@ pub fn start(kind: Kind, f: impl FnOnce(&Job) -> Res<Output> + Send + 'static) -
         job
     };
     let j = job.clone();
+    logfile::info(&format!("{}: начало", kind.title()));
     let spawned = std::thread::Builder::new()
         .name(format!("job-{kind:?}"))
         .stack_size(512 * 1024)

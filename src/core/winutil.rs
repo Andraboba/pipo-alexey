@@ -398,6 +398,12 @@ pub fn open_folder(path: &Path) {
     let _ = Command::new("explorer.exe").arg(path).creation_flags(CREATE_NO_WINDOW).spawn();
 }
 
+/// Показать файл в Проводнике.
+pub fn show_file(path: &Path) {
+    // кавычки — только вокруг пути: «"/select,…"» целиком Проводник не понимает
+    let _ = Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).creation_flags(CREATE_NO_WINDOW).spawn();
+}
+
 /// ProductVersion из ресурсов exe, например "1.11.4.0".
 pub fn file_version(path: &Path) -> Option<String> {
     let name = wide(path.as_os_str());

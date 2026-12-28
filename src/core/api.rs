@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{RwLock, TryLockError};
 
 use super::jobs::{self, Job, Kind, Output};
-use super::{dnscheck, evolve, gamecheck, gamelink, hosts, lights, net, netwatch, presets, scan, settings, split, suspend, tgproxy, updater, winutil, zapret, Error, Res};
+use super::{dnscheck, evolve, gamecheck, gamelink, hosts, lights, logfile, net, netwatch, presets, scan, settings, split, suspend, tgproxy, updater, winutil, zapret, Error, Res};
 use crate::bail;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -573,7 +573,30 @@ pub fn settings_save(zapret_dir: &str, zapret2_dir: &str, tg_exe: &str) -> Res<(
     Ok((saved, split::will_replace_lists(Path::new(zd))))
 }
 
+/// Показать журнал в Проводнике: его присылают, когда просят помочь.
+pub fn show_log() {
+    winutil::show_file(&logfile::path());
+}
+
 // ---------- запуск ----------
+
+/// Первая строка журнала: с чем запустились.
+pub fn log_start() {
+    let s = status();
+    let z = &s.zapret;
+    let packs: Vec<String> = z.packs.iter().filter(|p| p.installed).map(|p| format!("{} {}", p.title, p.version.as_deref().unwrap_or("без версии"))).collect();
+    logfile::info(&format!(
+        "Пипо Алексей {VERSION}, Windows {}{}. Наборы: {}. Служба: {}, стратегия: {}, IPSet: {}, игровой фильтр: {}. VPN: {}",
+        winutil::reg_get_string(true, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuild").unwrap_or_default(),
+        if s.admin { "" } else { ", без прав администратора" },
+        if packs.is_empty() { "нет".into() } else { packs.join(", ") },
+        z.service.as_deref().unwrap_or("не установлена"),
+        z.strategy.as_deref().unwrap_or("нет"),
+        z.ipset_mode,
+        z.game_filter.mode,
+        if s.scene.vpn { "включён" } else { "нет" },
+    ));
+}
 
 /// Служба и «PIPO EVO N», сохранённые в 0.6.1 и раньше, просили фейки игр и Discord под именами, которых нет
 /// в blobs.lua. true — служба исправлена и работает: до перезапуска она всё ещё без этих фейков.

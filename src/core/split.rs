@@ -720,6 +720,10 @@ pub fn normalize(raw: &str) -> Res<(String, String)> {
 /// и новая строка. Понимает и списки для VPN и блокировщиков: «domain:site.com», «||site.com^». Слова без точки —
 /// подписи и комментарии. Второе значение — что похоже на адрес, но не он.
 pub fn parse_values(text: &str) -> (Vec<(String, String)>, Vec<String>) {
+    // в пути к программе бывают пробелы: «C:\Program Files\Happ\Happ.exe»
+    if let Some(exe) = programs::exe_name(text).filter(|exe| !exe.contains(".exe ")) {
+        return (vec![("app".into(), exe)], Vec::new());
+    }
     let (mut good, mut bad) = (Vec::new(), Vec::new());
     let (mut seen, mut odd) = (HashSet::new(), HashSet::new());
     for word in text.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
@@ -2534,6 +2538,9 @@ mod tests {
         assert_eq!(all("#мой список\n//тоже\n# Игры a.com - b.com"), (vec!["a.com".into(), "b.com".into()], vec![]));
         // чужие списки
         assert_eq!(all("domain:a.com\nfull:b.com\n||c.com^\n+.d.com\n\"e.com\"").0, ["a.com", "b.com", "c.com", "d.com", "e.com"]);
+        // программы: одна — с путём, в котором бывают пробелы, несколько — по именам
+        assert_eq!(all(r"C:\Program Files\Happ\Happ.exe"), (vec!["happ.exe".into()], vec![]));
+        assert_eq!(all("happ.exe xray.exe").0, ["happ.exe", "xray.exe"]);
         assert_eq!(all("  \n "), (vec![], vec![]));
         assert_eq!(all("слово 1.2.3 1.2.3").1, ["1.2.3"]);
     }

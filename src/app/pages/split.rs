@@ -3,9 +3,9 @@
 use std::time::{Duration, Instant};
 
 use crate::app::App;
-use crate::core::api;
 use crate::core::programs::Online;
-use crate::core::split::{RulePatch, RuleView};
+use crate::core::split::{self, RulePatch, RuleView};
+use crate::core::{api, plural};
 use crate::ui::gfx::{Icon, Rect};
 use crate::ui::ui::{id, id2, Btn, Item, Ui};
 
@@ -22,6 +22,8 @@ pub const ROUTES: [(&str, &str); 2] = [("direct", "Напрямую"), ("zapret"
 
 pub struct State {
     value: String,
+    /// что в поле, если вставили целый список: (вид, значение) и то, что разобрать не вышло
+    list: (Vec<(String, String)>, Vec<String>),
     note: String,
     route: String,
     cc: String,
@@ -39,6 +41,7 @@ impl Default for State {
     fn default() -> Self {
         State {
             value: String::new(),
+            list: Default::default(),
             note: String::new(),
             route: "direct".into(),
             cc: String::new(),
@@ -72,7 +75,9 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     y = card(app, ui, x, y, w, |app, ui, x, y, w| {
         let h = ui.px(36.0);
         let (sw, _) = (ui.px(240.0), 0);
-        let b1 = ui.icon_btn_w("Добавить", false);
+        let many = Some(app.pages.split.list.0.len()).filter(|n| *n > 1);
+        let add_label = many.map_or("Добавить".into(), |n| format!("Добавить {}", fmt(n)));
+        let b1 = ui.icon_btn_w(&add_label, false);
         let b2 = ui.btn_w("Проверить доступ", false);
         // точная ширина переключателя: иначе ряд не доходит до правого края
         let seg_w = {
@@ -83,7 +88,10 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         let wide = w > seg_w + note_w + b1 + b2 + sw + ui.px(40.0);
         let st = &mut app.pages.split;
         let vw = if wide { w - seg_w - note_w - b1 - b2 - 4 * ui.px(8.0) } else { w };
-        let (_, enter) = ui.edit(id("sp-value"), Rect::new(x, y, vw, h), &mut st.value, "example.com, ссылка, 1.2.3.0/24 или game.exe", true);
+        let (typed, enter) = ui.edit(id("sp-value"), Rect::new(x, y, vw, h), &mut st.value, "example.com, ссылка, 1.2.3.0/24, game.exe или целый список", true);
+        if typed {
+            st.list = split::parse_values(&st.value);
+        }
         let (mut cx, mut cy) = if wide { (x + vw + ui.px(8.0), y) } else { (x, y + h + ui.px(8.0)) };
         let (r, v) = ui.seg(id("sp-route"), cx, cy - ui.px(1.0), &ROUTES, &st.route, true);
         if let Some(v) = v {
@@ -97,16 +105,19 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
             cy += h + ui.px(8.0);
         }
         let can = !st.value.trim().is_empty() && !busy;
-        let (r1, add) = ui.icon_button(id("sp-add"), cx, cy, Icon::Plus, "Добавить", Btn::Solid, can, false);
-        let named = !app.pages.split.value.trim().is_empty();
+        let (r1, add) = ui.icon_button(id("sp-add"), cx, cy, Icon::Plus, &add_label, Btn::Solid, can, false);
+        let named = many.is_none() && !app.pages.split.value.trim().is_empty();
         let (r2, chk) = ui.button(id("sp-check"), r1.r() + ui.px(8.0), cy, "Проверить доступ", Btn::Normal, named && !app.is_busy("site"), false);
-        if (add || (enter && can)) && !busy {
+        if (add || (enter && can)) && !busy && many.is_some() {
+            add_list(app);
+        } else if (add || (enter && can)) && !busy {
             let st = &app.pages.split;
             let (value, route, note) = (st.value.trim().to_string(), st.route.clone(), st.note.clone());
             app.run("split", move || api::rule_add(&value, &route, &note, None), move |app, r| {
                 app.apply_split(r);
                 let st = &mut app.pages.split;
                 let v = std::mem::take(&mut st.value);
+                st.list = Default::default();
                 st.note.clear();
                 let done = format!("{v}: {}", route_word(&st.route));
                 app.toast(done);
@@ -116,7 +127,11 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
             let v = app.pages.split.value.clone();
             super::site::open(app, &v);
         }
-        r2.b()
+        if many.is_none() {
+            return r2.b();
+        }
+        let about = about_list(&app.pages.split.list);
+        hint(ui, x, r2.b(), w, &about) - ui.px(12.0)
     }) + gap;
 
     // страна и программа целиком
@@ -227,6 +242,46 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         }
         y
     })
+}
+
+/// Завести правила для всего списка. Чего не разобрали, то остаётся в поле.
+fn add_list(app: &mut App) {
+    let st = &app.pages.split;
+    let ((values, bad), route, note) = (st.list.clone(), st.route.clone(), st.note.clone());
+    let total = values.len();
+    let word = route_word(&route);
+    app.run("split", move || api::rules_add(&values, &route, &note), move |app, (r, new)| {
+        app.apply_split(r);
+        let st = &mut app.pages.split;
+        st.value = bad.join(" ");
+        st.list = Default::default();
+        st.note.clear();
+        app.toast(added(total, new, word));
+    });
+}
+
+/// «В списке 12 адресов. Не разобрал: 1.2.3»
+fn about_list((good, bad): &(Vec<(String, String)>, Vec<String>)) -> String {
+    const SHOWN: usize = 5;
+    let n = good.len();
+    let mut s = format!("В списке {} {}", fmt(n), plural(n, "адрес", "адреса", "адресов"));
+    if !bad.is_empty() {
+        s += &format!(". Не разобрал: {}", bad[..bad.len().min(SHOWN)].join(", "));
+        if bad.len() > SHOWN {
+            s += &format!(" и ещё {}", fmt(bad.len() - SHOWN));
+        }
+    }
+    s
+}
+
+/// Что вышло из списка: total — сколько в нём адресов, new — для скольких правила не было.
+fn added(total: usize, new: usize, route: &str) -> String {
+    let rules = format!("{} {}", fmt(new), plural(new, "правило", "правила", "правил"));
+    match total - new {
+        0 => format!("Добавлено {rules}: {route}"),
+        _ if new == 0 => format!("Эти правила уже были. Теперь все они {route}"),
+        old => format!("Добавлено {rules}, ещё {} {} раньше. Теперь все {route}", fmt(old), plural(old, "было", "были", "было")),
+    }
 }
 
 fn route_word(route: &str) -> &'static str {
@@ -523,4 +578,24 @@ fn games(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, busy: bool) -> i32 
         return y + ui.para(x, y, w, f, th.faint, "Под этот фильтр игр не попадает");
     }
     y - ui.px(6.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_said_about_a_list() {
+        let list = |text: &str| about_list(&split::parse_values(text));
+        assert_eq!(list("a.com b.com"), "В списке 2 адреса");
+        assert_eq!(list("a.com b.com 1.2.3 x.y!z"), "В списке 2 адреса. Не разобрал: 1.2.3, x.y!z");
+        assert_eq!(list("a.com b.com 1.1 1.2 1.3 1.4 1.5 1.6 1.7"), "В списке 2 адреса. Не разобрал: 1.1, 1.2, 1.3, 1.4, 1.5 и ещё 2");
+    }
+
+    #[test]
+    fn what_is_said_when_a_list_is_added() {
+        assert_eq!(added(12, 12, "через запрет"), "Добавлено 12 правил: через запрет");
+        assert_eq!(added(12, 10, "напрямую"), "Добавлено 10 правил, ещё 2 были раньше. Теперь все напрямую");
+        assert_eq!(added(3, 0, "напрямую"), "Эти правила уже были. Теперь все они напрямую");
+    }
 }

@@ -188,6 +188,13 @@ pub fn rule_add(value: &str, route: &str, note: &str, kind: Option<&str>) -> Res
     split_resp()
 }
 
+/// Правила сразу для целого списка. → (снимок, сколько правил новых).
+pub fn rules_add(values: &[(String, String)], route: &str, note: &str) -> Res<((split::Snapshot, bool), usize)> {
+    change()?;
+    let new = split::add_rules(&zdir(), values, route, note)?;
+    Ok((split_resp()?, new))
+}
+
 pub fn rule_patch(rule_id: &str, patch: split::RulePatch) -> Res<(split::Snapshot, bool)> {
     change()?;
     split::update_rule(&zdir(), rule_id, &patch)?;

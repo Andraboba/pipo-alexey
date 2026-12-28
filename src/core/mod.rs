@@ -15,6 +15,7 @@ pub mod gamecheck;
 pub mod gamelink;
 pub mod hosts;
 pub mod jobs;
+pub mod lineage;
 pub mod lights;
 pub mod lists;
 pub mod logfile;

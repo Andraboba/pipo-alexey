@@ -20,6 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::de::{DeserializeOwned, MapAccess, Visitor};
@@ -27,6 +28,7 @@ use serde::ser::{SerializeMap, SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::jobs::{Job, Output};
+use super::lineage::Tree;
 use super::scan::{self, latency_penalty, py_round, py_round_int, CheckRes, Target};
 use super::{settings, split, suspend, winutil, zapret, Error, Res, Rng};
 use crate::bail;
@@ -77,6 +79,9 @@ pub struct Summary {
     pub blocked_count: usize,
     pub best: Vec<Top>,
     pub history: Vec<Hist>,
+    /// кто от кого произошёл; на диске её заменяет сам пул
+    #[serde(skip)]
+    pub tree: Arc<Tree>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -126,7 +131,8 @@ pub const FUNCS: [&str; 6] = ["fake", "multisplit", "multidisorder", "fakedsplit
 pub const TERMINALS: [&str; 5] = ["multisplit", "multidisorder", "fakedsplit", "fakeddisorder", "hostfakesplit"];
 pub const MAX_FAKES: usize = 2;
 const FOOL_KEYS: [&str; 7] = ["tcp_md5", "tcp_seq", "tcp_ack", "tcp_ts", "badsum", "ip_ttl", "ip_autottl"];
-const ORDER: [&str; 9] = ["blob", "pos", "host", "midhost", "seqovl", "seqovl_pattern", "repeats", "fool", "tls_mod"];
+/// Гены в порядке записи.
+pub const GENES: [&str; 9] = ["blob", "pos", "host", "midhost", "seqovl", "seqovl_pattern", "repeats", "fool", "tls_mod"];
 
 /// Гены одной функции: имя → допустимые значения (в порядке SPACE Python-версии).
 pub type Genes = Vec<(&'static str, Vec<String>)>;
@@ -166,7 +172,7 @@ impl Space {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Step {
     pub func: String,
-    /// (имя, значение) в порядке ORDER, без пустых
+    /// (имя, значение) в порядке GENES, без пустых
     pub genes: Vec<(String, String)>,
     /// чужие аргументы из готовых стратегий — переносим как есть
     pub extra: Vec<String>,
@@ -206,20 +212,20 @@ impl fmt::Display for Step {
 }
 
 /// Как _norm в Python: последнее значение гена побеждает, пустые выбрасываются, узор без
-/// перекрытия ничего не значит, порядок — ORDER.
+/// перекрытия ничего не значит, порядок — GENES.
 fn norm(pairs: impl IntoIterator<Item = (String, String)>) -> Vec<(String, String)> {
-    let mut slots: [Option<String>; ORDER.len()] = Default::default();
+    let mut slots: [Option<String>; GENES.len()] = Default::default();
     for (k, v) in pairs {
-        if let Some(i) = ORDER.iter().position(|o| *o == k) {
+        if let Some(i) = GENES.iter().position(|o| *o == k) {
             slots[i] = Some(v);
         }
     }
-    let seqovl = ORDER.iter().position(|o| *o == "seqovl").unwrap();
-    let pattern = ORDER.iter().position(|o| *o == "seqovl_pattern").unwrap();
+    let seqovl = GENES.iter().position(|o| *o == "seqovl").unwrap();
+    let pattern = GENES.iter().position(|o| *o == "seqovl_pattern").unwrap();
     if slots[seqovl].as_deref().is_none_or(str::is_empty) {
         slots[pattern] = None;
     }
-    ORDER
+    GENES
         .iter()
         .zip(slots)
         .filter_map(|(k, v)| v.filter(|v| !v.is_empty()).map(|v| (k.to_string(), v)))
@@ -239,7 +245,7 @@ pub fn parse_step(text: &str) -> Option<Step> {
         let (key, val) = tok.split_once('=').unwrap_or((tok, ""));
         if FOOL_KEYS.contains(&key) && !genes.iter().any(|(k, _)| k == "fool") {
             genes.push(("fool".into(), tok.into()));
-        } else if ORDER.contains(&key) && key != "fool" && !val.is_empty() {
+        } else if GENES.contains(&key) && key != "fool" && !val.is_empty() {
             genes.push((key.into(), val.into()));
         } else {
             extra.push(tok.to_string());
@@ -577,6 +583,18 @@ impl Grader {
     }
 }
 
+/// (оценка, место в пуле) всех проверенных, лучшие первыми.
+pub fn ranked(pool: &[(String, Cand)], grader: &Grader) -> Vec<(Score, usize)> {
+    let tested = pool.iter().enumerate().filter(|(_, (_, c))| !c.evals.is_empty() || c.invalid);
+    let mut sc: Vec<(Score, usize)> = tested.map(|(i, (_, c))| (grader.score(c), i)).collect();
+    // при равенстве выше тот, кого чаще перепроверяли: ему больше веры
+    let trust = |i: usize| pool[i].1.evals.len().min(RETESTS);
+    sc.sort_by(|a, b| {
+        b.0.fitness.total_cmp(&a.0.fitness).then_with(|| trust(b.1).cmp(&trust(a.1))).then_with(|| pool[a.1].0.cmp(&pool[b.1].0))
+    });
+    sc
+}
+
 // ---------- состояние на диске ----------
 
 /// Словарь JSON с сохранённым порядком ключей (как dict в Python).
@@ -695,15 +713,11 @@ pub struct State {
     pub targets: Option<Vec<Target>>,
 }
 
-/// То же без пула — чтобы ради сводки не держать в памяти все варианты.
+/// То же без пула — чтобы ради целей не держать в памяти все варианты.
 #[derive(Deserialize)]
 struct StateHead {
     #[serde(default, deserialize_with = "lenient")]
-    summary: Option<Summary>,
-    #[serde(default, deserialize_with = "lenient")]
     targets: Option<Vec<Target>>,
-    #[serde(default, deserialize_with = "lenient")]
-    pool: Option<HashMap<String, serde::de::IgnoredAny>>,
 }
 
 // ---------- движок ----------
@@ -851,23 +865,8 @@ impl Engine<'_, '_> {
         }
     }
 
-    /// (оценка, индекс в пуле), лучшие первыми.
     fn ranked(&self) -> Vec<(Score, usize)> {
-        let mut sc: Vec<(Score, usize)> = self
-            .pool
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, c))| !c.evals.is_empty() || c.invalid)
-            .map(|(i, (_, c))| (self.grader.score(c), i))
-            .collect();
-        // при равенстве выше тот, кого чаще перепроверяли: ему больше веры
-        sc.sort_by(|a, b| {
-            b.0.fitness
-                .total_cmp(&a.0.fitness)
-                .then_with(|| self.pool[b.1].1.evals.len().min(RETESTS).cmp(&self.pool[a.1].1.evals.len().min(RETESTS)))
-                .then_with(|| self.pool[a.1].0.cmp(&self.pool[b.1].0))
-        });
-        sc
+        ranked(&self.pool, &self.grader)
     }
 
     fn name(&self, t: usize) -> String {
@@ -917,6 +916,7 @@ impl Engine<'_, '_> {
             blocked_count: b.len(),
             best: top,
             history: self.history[hist_from..].to_vec(),
+            tree: Arc::new(Tree::grow(&self.pool, &self.grader, self.gen)),
         }
     }
 
@@ -1270,8 +1270,15 @@ pub fn load_state() -> Option<State> {
     load_state_from(&state_file_in(&settings::data_dir()))
 }
 
+/// Итог прошлого поиска вместе с родословной.
+fn last_of(st: &State) -> Option<Summary> {
+    let (pool, grader) = tested(st);
+    let tree = Tree::grow(&pool, &grader, st.generation);
+    Some(Summary { tree: Arc::new(tree), ..st.summary.clone()? })
+}
+
 pub fn load_last() -> Option<Summary> {
-    load_head_from(&state_file_in(&settings::data_dir()))?.summary
+    last_of(&load_state()?)
 }
 
 /// Есть сохранённое состояние с целями — можно продолжить.
@@ -2166,6 +2173,36 @@ mod tests {
     }
 
     #[test]
+    fn family_line_of_every_variant_can_be_drawn() {
+        let mut p = params(toy_dpi, 5, Some(500));
+        p.stop_when_ideal = false;
+        let tree = evolve(&job(), p).unwrap().tree;
+        assert_eq!((tree.nodes.len(), tree.testing, tree.guessed), (tree.nodes.iter().filter(|n| n.evals > 0).count(), None, false));
+        assert_eq!((0..tree.nodes.len()).filter(|&i| tree.alive(i, tree.generation)).count(), POP);
+        let mut widest = 0;
+        for i in 0..tree.nodes.len() {
+            let rows = tree.line(i, usize::MAX);
+            assert_eq!(rows.last().map(|r| r.node), Some(i));
+            assert!(rows.is_sorted_by_key(|r| r.node), "предки идут раньше потомков");
+            let at = |node: usize| rows.iter().position(|r| r.node == node).unwrap();
+            // между родителем и потомком дорожка линии свободна: на ней никто не стоит и по ней не идёт чужая линия
+            for (y, row) in rows.iter().enumerate() {
+                assert_eq!(row.links.len(), tree.nodes[row.node].from.map_or(0, |f| if f[0] == f[1] { 1 } else { 2 }));
+                for link in &row.links {
+                    widest = widest.max(link.lane + 1);
+                    let top = at(link.parent);
+                    assert!((top + 1..y).all(|m| rows[m].lane != link.lane), "№{i}: на дорожке {} стоит вариант", link.lane);
+                    let others = rows.iter().enumerate().flat_map(|(z, r)| r.links.iter().map(move |l| (z, l)));
+                    let alien = others.filter(|(_, l)| l.lane == link.lane && l.parent != link.parent);
+                    let mut crossed = alien.filter(|(z, l)| at(l.parent) < y && top < *z);
+                    assert_eq!(crossed.next(), None, "№{i}: две линии на дорожке {}", link.lane);
+                }
+            }
+        }
+        assert!(widest > 1, "скрещиваний не было");
+    }
+
+    #[test]
     fn parents_keep_their_children_when_some_variants_are_gone() {
         let entry = |steps: &[&str], born, from| PoolEntry {
             steps: strs(steps),
@@ -2574,8 +2611,9 @@ mod tests {
         let st = load_state_from(&state_file_in(&dir)).unwrap();
         assert_eq!(st.baseline.0, vec![("b".to_string(), 0.0), ("a".to_string(), 1.0)]); // порядок как в файле
         assert_eq!(st.summary.as_ref().unwrap().best[0].ms, None);
-        let head = load_head_from(&state_file_in(&dir)).unwrap();
-        assert_eq!(head.summary.unwrap().phase, "running");
+        assert!(load_head_from(&state_file_in(&dir)).unwrap().targets.is_some());
+        let last = last_of(&st).unwrap();
+        assert_eq!((last.phase.as_str(), last.tree.nodes.len(), last.tree.goal), ("running", 1, 1));
         assert_eq!(
             saved_candidate_in(&dir, "multisplit:pos=2"),
             Some((strs(&["multisplit:pos=2"]), strs(&["x.com"])))

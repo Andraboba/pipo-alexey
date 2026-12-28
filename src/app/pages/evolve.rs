@@ -478,8 +478,11 @@ fn leaders(app: &mut App, ui: &mut Ui, x: i32, mut y: i32, w: i32, res: &Summary
             ui.tooltip(id2(id("evo-lat"), &b.key), lr, "Сколько занимает установка защищённого соединения через эту стратегию: на медленных сайтах (один случайный выброс не в счёт), в среднем по проверкам. Меряется и как у curl, и как у браузера или Discord.
 Чем меньше, тем быстрее открываются сайты. Секунды — это выпадение из звонка, когда Discord переподключается");
         }
-        let ev = format!("проверено {} {}", b.evals, plural(b.evals as usize, "раз", "раза", "раз"));
-        ui.text_fit(mx, my, sx0 + steps_w - mx, f, th.faint, &format!("{ev} · {}", b.origin));
+        let ev = format!("проверено {} {} · {}", b.evals, plural(b.evals as usize, "раз", "раза", "раз"), b.origin);
+        if mx + ui.tw(f, &ev) > sx0 + steps_w {
+            (mx, my) = (sx0, my + ui.lh(f));
+        }
+        ui.text_fit(mx, my, sx0 + steps_w - mx, f, th.faint, &ev);
         my += ui.lh(f);
         let by = y;
         let (ar, go) = ui.button(id2(id("evo-apply"), &b.key), x + w - aw, by, "Применить", if i == 0 { Btn::Solid } else { Btn::Normal }, block.is_none(), true);

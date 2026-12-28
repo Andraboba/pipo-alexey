@@ -962,9 +962,38 @@ pub fn stop_winws(proc: Option<Child>) {
 /// Всё, что подбор делает с внешним миром, — для тестов без winws и сети.
 struct Deps<'a> {
     check: &'a dyn Fn(&[Target]) -> BTreeMap<String, CheckRes>,
+    /// сколько приёмов у стратегии и сколько неудач терпит каждый (zapret::tricks)
+    tricks: &'a dyn Fn(&str) -> (usize, usize),
     start: &'a dyn Fn(&str) -> Res<Option<Child>>,
     stop: &'a dyn Fn(Option<Child>),
     save: &'a dyn Fn(&ScanResult) -> Res<()>,
+    last: &'a dyn Fn() -> Option<ScanResult>,
+}
+
+/// Проверить цели с запущенной стратегией. Если приёмов у неё несколько, следующий она пробует только после неудач:
+/// кто не прошёл, того спрашиваем снова, пока она не обойдёт их все. Иначе судили бы по одному первому приёму.
+fn check_with(d: &Deps, targets: &[Target], strategy: &str) -> BTreeMap<String, CheckRes> {
+    let mut got = (d.check)(targets);
+    let (tricks, fails) = (d.tricks)(strategy);
+    for turn in 1..=tricks.saturating_sub(1) * fails {
+        let shut = |t: &&Target| got.get(&t.id).is_some_and(|r| r.points() == 0.0 || r.stuck());
+        let again: Vec<Target> = targets.iter().filter(shut).cloned().collect();
+        if again.is_empty() {
+            break;
+        }
+        for (id, mut r) in (d.check)(&again) {
+            if got.get(&id).is_some_and(|was| r.points() > was.points()) {
+                r.detail = format!("{}; открылся с {}-го захода, когда стратегия сменила приём", r.detail, turn + 1);
+                got.insert(id, r);
+            }
+        }
+    }
+    got
+}
+
+/// Сколько стратегий проверено до конца.
+fn checked(res: &ScanResult) -> usize {
+    res.rows.iter().filter(|r| r.state == "done").count()
 }
 
 fn new_result(targets: Vec<Target>, strategies: &[String]) -> ScanResult {
@@ -1012,7 +1041,7 @@ fn scan_body(job: &Job, res: &mut ScanResult, d: &Deps) -> Res<()> {
         let strategy = res.rows[i].strategy.clone();
         match (d.start)(&strategy) {
             Ok(proc) => {
-                let results = (d.check)(&res.targets);
+                let results = check_with(d, &res.targets, &strategy);
                 (d.stop)(proc);
                 let row = &mut res.rows[i];
                 row.score = py_round(results.values().map(CheckRes::points).sum(), 2);
@@ -1032,10 +1061,10 @@ fn scan_body(job: &Job, res: &mut ScanResult, d: &Deps) -> Res<()> {
         publish(res);
     }
 
-    for row in &mut res.rows {
-        if row.state == "pending" {
-            row.state = "skipped".into(); // остановили раньше — в сохранённом результате не «в очереди»
-        }
+    let mut stopped = false;
+    for row in res.rows.iter_mut().filter(|r| r.state == "pending") {
+        row.state = "skipped".into(); // остановили раньше — в сохранённом результате не «в очереди»
+        stopped = true;
     }
     grade(res);
     if let Some(top) = first(res) {
@@ -1058,7 +1087,20 @@ fn scan_body(job: &Job, res: &mut ScanResult, d: &Deps) -> Res<()> {
         job.warn(format!("Не отвечают ни без запрета, ни с одной стратегией — в оценке не учтены: {}", dead.join(", ")));
     }
     res.finished_at = Some(super::now());
-    (d.save)(res)?;
+    // остановленный не стирает прошлый, в котором проверено больше: на него ушёл не один десяток минут
+    match (d.last)().filter(|old| stopped && checked(old) > checked(res)) {
+        Some(old) => {
+            let n = checked(&old);
+            if checked(res) == 0 {
+                *res = old;
+                job.say(format!("Проверить ничего не успел, показываю прошлый подбор: в нём проверено стратегий: {n}"));
+            } else {
+                job.say(format!("Сохранённым остался прошлый подбор, в нём проверено больше стратегий: {n}. Этот виден, пока окно открыто"));
+            }
+        }
+        None if stopped && checked(res) == 0 => {}
+        None => (d.save)(res)?,
+    }
     publish(res);
     job.set_progress(Some(1.0));
     Ok(())
@@ -1094,9 +1136,11 @@ pub fn run_scan(job: &Job, zdir: &Path, strategies: &[String], targets: Vec<Targ
         let p = payload.as_path();
         let deps = Deps {
             check: &|t| check_all(t, p),
+            tricks: &|s| zapret::build_args(zdir, s, &zapret::read_game_filter(zdir)).map_or((1, 0), |a| zapret::tricks(&a)),
             start: &|s| start_winws(zdir, s).map(Some),
             stop: &stop_winws,
             save: &save_last,
+            last: &load_last,
         };
         scan_body(job, &mut res, &deps)
     });
@@ -1665,7 +1709,28 @@ mod tests {
         assert!(check_all_with(&[], &|_| cr(0.0, 0)).is_empty());
     }
 
-    fn run_with(checks: Vec<BTreeMap<String, CheckRes>>, start_fail: &[&str]) -> (ScanResult, Job, Option<ScanResult>) {
+    /// Подбор из двух стратегий и двух целей без winws и сети.
+    #[derive(Default)]
+    struct World<'a> {
+        /// ответы проверок по порядку: первая — без запрета
+        checks: Vec<BTreeMap<String, CheckRes>>,
+        start_fail: &'a [&'a str],
+        /// у «general (ALT)»: сколько приёмов и сколько неудач терпит каждый
+        tricks: Option<(usize, usize)>,
+        /// после которой проверки нажали «Остановить»
+        stop_after: Option<usize>,
+        last: Option<ScanResult>,
+    }
+
+    struct Ran {
+        res: ScanResult,
+        job: Job,
+        saved: Option<ScanResult>,
+        /// какие цели спрашивали в каждой проверке
+        asked: Vec<Vec<String>>,
+    }
+
+    fn run_in(w: World) -> Ran {
         let targets: Vec<Target> = ["a", "b"].iter().map(|i| {
             let mut t = target(i, i, "url", "g");
             t.url = Some(format!("https://{i}"));
@@ -1673,19 +1738,66 @@ mod tests {
         }).collect();
         let mut res = new_result(targets, &["general".into(), "general (ALT)".into()]);
         let job = Job::detached(super::super::jobs::Kind::Scan);
-        let checks = RefCell::new(checks.into_iter());
+        let checks = RefCell::new(w.checks.into_iter());
+        let asked = RefCell::new(Vec::new());
         let saved = RefCell::new(None);
         let deps = Deps {
-            check: &|_| checks.borrow_mut().next().expect("лишняя проверка"),
-            start: &|s| if start_fail.contains(&s) { Err(Error("winws завершился с кодом 1".into())) } else { Ok(None) },
+            check: &|t| {
+                asked.borrow_mut().push(t.iter().map(|t| t.id.clone()).collect::<Vec<_>>());
+                if w.stop_after == Some(asked.borrow().len()) {
+                    job.cancel();
+                }
+                checks.borrow_mut().next().expect("лишняя проверка")
+            },
+            tricks: &|s| w.tricks.filter(|_| s == "general (ALT)").unwrap_or((1, 0)),
+            start: &|s| if w.start_fail.contains(&s) { Err(Error("winws завершился с кодом 1".into())) } else { Ok(None) },
             stop: &|_| {},
             save: &|r| {
                 *saved.borrow_mut() = Some(r.clone());
                 Ok(())
             },
+            last: &|| w.last.clone(),
         };
         scan_body(&job, &mut res, &deps).unwrap();
-        (res, job, saved.into_inner())
+        Ran { res, job, saved: saved.into_inner(), asked: asked.into_inner() }
+    }
+
+    fn run_with(checks: Vec<BTreeMap<String, CheckRes>>, start_fail: &[&str]) -> (ScanResult, Job, Option<ScanResult>) {
+        let r = run_in(World { checks, start_fail, ..Default::default() });
+        (r.res, r.job, r.saved)
+    }
+
+    #[test]
+    fn stopped_scan_keeps_the_fuller_result_on_disk() {
+        let (full, ..) = run_with(vec![ab(0.0, 1.0), ab(1.0, 0.0), ab(1.0, 1.0)], &[]);
+        // остановили на прогоне без запрета: показывать нечего, остаётся прошлый
+        let r = run_in(World { checks: vec![ab(0.0, 1.0)], stop_after: Some(1), last: Some(full.clone()), ..Default::default() });
+        assert_eq!((r.saved.is_none(), r.res.best.as_deref()), (true, Some("general (ALT)")));
+        // проверили одну из двух: её видно, но на диске остаётся прошлый
+        let one = World { checks: vec![ab(0.0, 1.0), ab(1.0, 1.0)], stop_after: Some(2), last: Some(full.clone()), ..Default::default() };
+        let r = run_in(one);
+        assert_eq!((r.saved.is_none(), r.res.best.as_deref(), r.res.rows[1].state.as_str()), (true, Some("general"), "skipped"));
+        // прошлого нет — сохраняем, что есть, но не пустой
+        let r = run_in(World { checks: vec![ab(0.0, 1.0), ab(1.0, 1.0)], stop_after: Some(2), ..Default::default() });
+        assert_eq!(r.saved.unwrap().best.as_deref(), Some("general"));
+        assert!(run_in(World { checks: vec![ab(0.0, 1.0)], stop_after: Some(1), ..Default::default() }).saved.is_none());
+        // доведённый до конца заменяет прошлый, даже если проверил меньше: столько стратегий и выбрали
+        let r = run_in(World { checks: vec![ab(0.0, 1.0), ab(1.0, 1.0)], start_fail: &["general"], last: Some(full), ..Default::default() });
+        assert!(r.saved.is_some());
+    }
+
+    #[test]
+    fn strategy_with_several_tricks_gets_a_turn_for_each() {
+        // «a» открывается вторым приёмом: до него нужны две неудачи, спрашиваем только её
+        let checks = vec![ab(0.0, 1.0), ab(0.0, 1.0), ab(0.0, 1.0), ab(0.0, 1.0), ab(1.0, 1.0)];
+        let r = run_in(World { checks, tricks: Some((3, 2)), ..Default::default() });
+        assert_eq!(r.asked[2..], [vec!["a".to_string(), "b".into()], vec!["a".into()], vec!["a".into()]]);
+        assert_eq!((r.res.best.as_deref(), r.res.rows[1].score), (Some("general (ALT)"), 2.0));
+        assert!(r.res.rows[1].results["a"].detail.contains("с 3-го захода"), "{:?}", r.res.rows[1].results["a"]);
+        // не открылась ни с одним — после полного круга хватит
+        let checks = vec![ab(0.0, 1.0); 3 + 4];
+        let r = run_in(World { checks, tricks: Some((3, 2)), ..Default::default() });
+        assert_eq!((r.asked.len(), r.res.rows[1].score), (7, 1.0));
     }
 
     fn ab(a: f64, b: f64) -> BTreeMap<String, CheckRes> {

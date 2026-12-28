@@ -406,6 +406,11 @@ pub fn human_detail(detail: &str) -> String {
             Some(why) => format!("браузер: {} · {head}", browser_error(why)),
             None => head,
         };
+        // дописал «Подбор»: стратегия сменила приём, и сайт открылся не сразу
+        let head = match chunks.iter().find(|c| c.starts_with("открылся с ")) {
+            Some(turn) => format!("{head}, {turn}"),
+            None => head,
+        };
         let freeze = chunks.iter().find_map(|c| c.strip_prefix("заморозка: отправлено ").and_then(|r| r.strip_suffix(" КБ, ответа нет")));
         return match freeze {
             Some(kb) => format!("{head}, но соединение замерзло: {kb} КБ ушли, ответа нет"),

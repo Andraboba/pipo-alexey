@@ -31,8 +31,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_NOEXPAND,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_NOEXPAND,
     RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
@@ -783,6 +783,29 @@ pub fn reg_get_string(hklm: bool, key: &str, value: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Все строковые значения раздела. Раздела нет — пусто.
+pub fn reg_strings(hklm: bool, key: &str) -> Vec<String> {
+    let k = wide(key);
+    let mut out = Vec::new();
+    let (mut name, mut data) = (vec![0u16; 16 * 1024], vec![0u16; 32 * 1024]);
+    unsafe {
+        let mut hk: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(root(hklm), k.as_ptr(), 0, KEY_QUERY_VALUE, &mut hk) != ERROR_SUCCESS {
+            return out;
+        }
+        for i in 0.. {
+            let (mut n, mut cb, mut kind) = (name.len() as u32, (data.len() * 2) as u32, 0);
+            match RegEnumValueW(hk, i, name.as_mut_ptr(), &mut n, std::ptr::null_mut(), &mut kind, data.as_mut_ptr().cast(), &mut cb) {
+                ERROR_SUCCESS if kind == REG_SZ => out.push(String::from_utf16_lossy(&data[..cb as usize / 2]).trim_end_matches('\0').to_owned()),
+                ERROR_SUCCESS | ERROR_MORE_DATA => {} // не строка или не влезла
+                _ => break,
+            }
+        }
+        RegCloseKey(hk);
+    }
+    out
 }
 
 /// Числовое (REG_DWORD) значение реестра.

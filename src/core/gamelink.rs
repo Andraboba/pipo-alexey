@@ -340,12 +340,18 @@ fn exit(cards: &[NetCard], best: Option<u32>) -> Option<Exit> {
 }
 
 /// Карта, которой компьютер подключён к провайдеру: своя, а не нарисованная VPN.
-pub fn own_card(to: Ipv4Addr) -> Option<u32> {
+pub fn own_card(to: Ipv4Addr) -> Option<NetCard> {
     let (cards, best) = (winutil::cards_to(to), winutil::card_for(to));
-    match exit(&cards, best)? {
-        Exit::Usual => best,
-        Exit::Past(ip) | Exit::Dialup(ip) => cards.iter().find(|c| c.ip == ip).map(|c| c.index),
-    }
+    let exit = exit(&cards, best)?;
+    cards.into_iter().find(|c| match exit {
+        Exit::Usual => Some(c.index) == best,
+        Exit::Past(ip) | Exit::Dialup(ip) => c.ip == ip,
+    })
+}
+
+/// Адрес компьютера за роутером. None — сети нет или провайдер подключён прямо к компьютеру: соседей у него нет.
+pub fn home_address() -> Option<Ipv4Addr> {
+    own_card(Ipv4Addr::new(8, 8, 8, 8)).map(|c| c.ip).filter(Ipv4Addr::is_private)
 }
 
 /// Идёт ли к этому адресу через VPN всё, что Windows шлёт сейчас.

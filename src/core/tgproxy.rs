@@ -1,12 +1,14 @@
 //! TG WS Proxy (Flowseal/tg-ws-proxy) — локальный MTProto-прокси для Telegram Desktop.
 //! Перенесено из app/tgproxy.py.
 
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Map, Value};
 
-use super::{settings, winutil, Res};
+use super::{firewall, gamelink, settings, winutil, Res};
+use crate::bail;
 
 pub const APP_NAME: &str = "TgWsProxy";
 pub const EXE_NAME: &str = "TgWsProxy.exe";
@@ -85,13 +87,52 @@ fn truthy(v: Option<&Value>) -> Option<&Value> {
 }
 
 fn proxy_link(cfg: &Map<String, Value>) -> Option<String> {
+    let host = own_host(cfg).unwrap_or_else(|| "127.0.0.1".into());
+    link_to(cfg, &host)
+}
+
+/// Адрес, вписанный в настройки прокси. None — слушает все сразу.
+fn own_host(cfg: &Map<String, Value>) -> Option<String> {
+    let host = truthy(cfg.get("host")).map_or_else(|| "127.0.0.1".into(), plain);
+    (host != "0.0.0.0" && host != "::").then_some(host)
+}
+
+fn link_to(cfg: &Map<String, Value>, host: &str) -> Option<String> {
     let secret = plain(truthy(cfg.get("secret"))?);
-    let mut host = truthy(cfg.get("host")).map(plain).unwrap_or_else(|| "127.0.0.1".into());
-    if host == "0.0.0.0" || host == "::" {
-        host = "127.0.0.1".into();
-    }
     let port = cfg.get("port").map(plain).unwrap_or_else(|| "1443".into());
     Some(format!("tg://proxy?server={host}&port={port}&secret=dd{secret}"))
+}
+
+/// Telegram на телефоне в домашней сети через этот компьютер.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Phone {
+    /// прокси слушает не только сам компьютер
+    pub on: bool,
+    /// ссылка для телефона; None — компьютер сейчас не за роутером
+    pub link: Option<String>,
+    /// брандмауэр Windows пускает телефон
+    pub let_in: bool,
+}
+
+/// home — адрес компьютера за роутером, let_in — пускает ли к прокси брандмауэр. Спрашиваем, только если есть зачем:
+/// состояние снимают каждые три секунды.
+fn phone(cfg: &Map<String, Value>, home: impl Fn() -> Option<Ipv4Addr>, let_in: impl Fn() -> bool) -> Phone {
+    let own = own_host(cfg);
+    if own.as_deref().is_some_and(|h| matches!(h, "127.0.0.1" | "::1" | "localhost")) {
+        return Phone::default();
+    }
+    let host = own.or_else(|| home().map(|ip| ip.to_string()));
+    Phone { on: true, link: host.and_then(|h| link_to(cfg, &h)), let_in: let_in() }
+}
+
+/// Слушать домашнюю сеть или только сам компьютер. Прокси прочтёт это, когда запустится.
+pub fn listen(exe: &Path, home: bool) -> Res<()> {
+    let mut cfg = read_config(Some(exe));
+    if truthy(cfg.get("secret")).is_none() {
+        bail!("сначала запустите прокси: он создаст ключ для ссылки");
+    }
+    cfg.insert("host".into(), if home { "0.0.0.0" } else { "127.0.0.1" }.into());
+    settings::write_text_atomic(&config_dir(Some(exe)).join("config.json"), &serde_json::to_string_pretty(&cfg)?)
 }
 
 fn autostart_matches(val: Option<String>, exe: Option<&Path>) -> bool {
@@ -152,6 +193,7 @@ pub struct Status {
     pub port: u16,
     /// tg://proxy?… или None, если в конфиге нет secret
     pub link: Option<String>,
+    pub phone: Phone,
     pub autostart: bool,
     pub config_dir: String,
 }
@@ -180,6 +222,7 @@ pub fn status() -> Status {
         // закрытый порт Windows проверяет все 400 мс, а не работает прокси — и слушать некому
         listening: running && winutil::port_open(&host, port, Duration::from_millis(400)),
         link: proxy_link(&cfg),
+        phone: phone(&cfg, gamelink::home_address, || exe.is_some_and(|e| firewall::lets_in(e, port))),
         autostart: autostart_enabled(exe),
         config_dir: config_dir(exe).display().to_string(),
         host,
@@ -210,6 +253,38 @@ mod tests {
         );
         assert_eq!(host_port(&cfg(serde_json::json!({"host": "::", "port": 99999}))), ("::".into(), 1443));
         assert_eq!(host_port(&cfg(serde_json::json!({"port": 2000}))), ("127.0.0.1".into(), 2000));
+    }
+
+    #[test]
+    fn phone_goes_to_the_address_behind_the_router() {
+        let home = || Some(Ipv4Addr::new(192, 168, 1, 50));
+        let ask = |host: &str| phone(&cfg(serde_json::json!({"secret": "abc", "host": host})), home, || true);
+        assert_eq!(ask("0.0.0.0"), Phone { on: true, link: Some("tg://proxy?server=192.168.1.50&port=1443&secret=ddabc".into()), let_in: true });
+        assert_eq!(ask("10.0.0.7").link.as_deref(), Some("tg://proxy?server=10.0.0.7&port=1443&secret=ddabc"), "вписали адрес руками");
+        // слушает только себя: ни сеть, ни брандмауэр не спрашиваем
+        let own = phone(&cfg(serde_json::json!({"secret": "abc"})), || panic!("лишний вопрос"), || panic!("лишний вопрос"));
+        assert_eq!(own, Phone::default());
+        let nowhere = phone(&cfg(serde_json::json!({"secret": "abc", "host": "0.0.0.0"})), || None, || false);
+        assert_eq!(nowhere, Phone { on: true, link: None, let_in: false });
+    }
+
+    #[test]
+    fn listening_changes_only_the_address() {
+        let tmp = temp_dir("tg-listen");
+        let exe = tmp.join(EXE_NAME);
+        std::fs::create_dir_all(tmp.join("TgWsProxy_data")).unwrap();
+        let file = tmp.join("TgWsProxy_data").join("config.json");
+        assert!(listen(&exe, true).is_err(), "прокси ещё не запускали: ключа нет");
+        assert!(!file.exists());
+        std::fs::write(&file, r#"{"secret": "s", "port": 1500, "host": "127.0.0.1", "dc_ip": ["2:149.154.167.220"], "language": "ru"}"#).unwrap();
+        listen(&exe, true).unwrap();
+        let want = serde_json::json!({"secret": "s", "port": 1500, "host": "0.0.0.0", "dc_ip": ["2:149.154.167.220"], "language": "ru"});
+        assert_eq!(Value::Object(read_config(Some(&exe))), want);
+        listen(&exe, false).unwrap();
+        assert_eq!(host_port(&read_config(Some(&exe))), ("127.0.0.1".into(), 1500));
+        std::fs::write(&file, "{ сломан").unwrap();
+        assert!(listen(&exe, true).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ сломан", "чужое не затираем");
     }
 
     #[test]

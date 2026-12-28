@@ -14,7 +14,7 @@ use super::closed::{Closed, Judged};
 use super::jobs::{self, Job, Kind, Output};
 use super::lists::{under, Lists, Way};
 use super::{
-    autorun, dnscheck, dnsset, doctor, evolve, gamecheck, gamelink, hosts, lights, logfile, netwatch, places, presets, programs, scan, selfupdate,
+    autorun, dnscheck, dnsset, doctor, evolve, firewall, gamecheck, gamelink, hosts, lights, logfile, netwatch, places, presets, programs, scan, selfupdate,
     settings, split, suspend, tgproxy, transfer, updater, winutil, zapret, Error, Res,
 };
 use crate::bail;
@@ -426,12 +426,7 @@ pub fn tg_action(a: TgAction) -> Res<tgproxy::Status> {
     match a {
         TgAction::Start => {
             tgproxy::start(&exe)?;
-            for _ in 0..16 {
-                if tgproxy::running(Some(&exe)) {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(250));
-            }
+            wait_tg(&exe, true);
         }
         TgAction::Stop => tgproxy::stop(Some(&exe)),
         TgAction::OpenLink => {
@@ -442,6 +437,41 @@ pub fn tg_action(a: TgAction) -> Res<tgproxy::Status> {
         }
     }
     Ok(tgproxy::status())
+}
+
+/// Пускать ли в прокси телефоны из домашней сети. Работающий прокси перезапускаем: адрес он читает при запуске.
+pub fn tg_phone(on: bool) -> Res<tgproxy::Status> {
+    change()?;
+    let exe = tg_exe()?;
+    let was = tgproxy::status();
+    let change = was.phone.on != on;
+    if change {
+        tgproxy::listen(&exe, on)?;
+    }
+    // раньше, чем прокси запустится: иначе Windows сама спросит, пускать ли к нему
+    let door = if on { firewall::let_in(&exe, was.port) } else { firewall::shut() };
+    if let Err(e) = door {
+        if change {
+            tgproxy::listen(&exe, !on)?;
+        }
+        return Err(e);
+    }
+    if change && was.running {
+        tgproxy::stop(Some(&exe));
+        wait_tg(&exe, false);
+        tgproxy::start(&exe)?;
+        wait_tg(&exe, true);
+    }
+    Ok(tgproxy::status())
+}
+
+fn wait_tg(exe: &Path, running: bool) {
+    for _ in 0..16 {
+        if tgproxy::running(Some(exe)) == running {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
 }
 
 pub fn tg_autostart(enabled: bool) -> Res<tgproxy::Status> {

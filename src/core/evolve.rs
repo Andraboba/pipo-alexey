@@ -356,12 +356,30 @@ pub fn mutate(g: &[Step], rng: &mut Rng, space: &Space) -> Genome {
     g.to_vec()
 }
 
+/// Фейки и разрезатель: по этим половинам варианты и скрещиваются.
+pub fn halves(g: &[Step]) -> (&[Step], &[Step]) {
+    g.split_at(g.iter().take_while(|s| s.func == "fake").count())
+}
+
 /// Фейки одного родителя + разрезатель другого.
 pub fn crossover(a: &[Step], b: &[Step], rng: &mut Rng) -> Genome {
-    let part = |g: &[Step], fake: bool| -> Vec<Step> { g.iter().filter(|s| (s.func == "fake") == fake).cloned().collect() };
-    let mut child = if rng.float() < 0.5 { part(a, true) } else { part(b, true) };
-    child.extend(if rng.float() < 0.5 { part(b, false) } else { part(a, false) });
+    let ((fakes_a, cut_a), (fakes_b, cut_b)) = (halves(a), halves(b));
+    let mut child = if rng.float() < 0.5 { fakes_a } else { fakes_b }.to_vec();
+    child.extend_from_slice(if rng.float() < 0.5 { cut_b } else { cut_a });
     if valid(&child) { child } else { a.to_vec() }
+}
+
+/// Чьи половины достались потомку. Вышел точной копией одного из родителей — второй ни при чём.
+fn donors(child: &[Step], (a, ga): (usize, &[Step]), (b, gb): (usize, &[Step])) -> Parents {
+    if child == ga {
+        [a, a]
+    } else if child == gb {
+        [b, b]
+    } else if halves(child).0 == halves(ga).0 {
+        [a, b]
+    } else {
+        [b, a]
+    }
 }
 
 // ---------- семена из готовых стратегий ----------
@@ -477,11 +495,16 @@ pub struct Cand {
     /// «general (ALT14)» для семян, «мутация», «скрещивание», «случайная»
     pub origin: String,
     pub born: u32,
+    /// None — родителей нет (готовая, случайная) или их не записал прежний выпуск
+    pub from: Option<Parents>,
 }
+
+/// Кто дал фейки и кто — разрезатель: места в пуле. Одно и то же место — мутация одного родителя.
+pub type Parents = [usize; 2];
 
 impl Cand {
     pub fn new(genome: Genome, origin: &str, born: u32) -> Cand {
-        Cand { genome, evals: Vec::new(), ms: Vec::new(), invalid: false, origin: origin.into(), born }
+        Cand { genome, evals: Vec::new(), ms: Vec::new(), invalid: false, origin: origin.into(), born, from: None }
     }
 
     /// Балл цели по прогонам. С трёх прогонов — медиана: одна случайная неудача сети (или удача)
@@ -612,6 +635,30 @@ pub struct PoolEntry {
     pub origin: String,
     #[serde(default)]
     pub born: u32,
+    /// места родителей в этом же списке
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<Parents>,
+}
+
+/// Варианты из файла. Те, что не проходят keep, в пул не попадают, поэтому места родителей пересчитываются.
+fn revive(pool: &Ordered<PoolEntry>, ids: &[String], keep: impl Fn(&[Step]) -> bool) -> Vec<(String, Cand)> {
+    let mut place: Vec<Option<usize>> = Vec::with_capacity(pool.0.len());
+    let mut out = Vec::with_capacity(pool.0.len());
+    for (k, d) in &pool.0 {
+        let genome = d.steps.iter().map(|s| parse_step(s)).collect::<Option<Genome>>().filter(|g| keep(g));
+        let now = |i: usize| place.get(i).copied().flatten();
+        let from = d.from.and_then(|[fakes, cut]| Some([now(fakes)?, now(cut)?]));
+        place.push(genome.is_some().then_some(out.len()));
+        let Some(genome) = genome else { continue };
+        let evals = d.evals.iter().map(|r| aligned(ids, r)).collect();
+        out.push((k.clone(), Cand { evals, ms: d.ms.clone(), invalid: d.invalid, from, ..Cand::new(genome, &d.origin, d.born) }));
+    }
+    out
+}
+
+/// Баллы целей в порядке ids.
+fn aligned(ids: &[String], res: &BTreeMap<String, f64>) -> Vec<f64> {
+    ids.iter().map(|t| res.get(t).copied().unwrap_or(0.0)).collect()
 }
 
 /// Поле, которое не разобралось, — None, а не отказ от всего файла.
@@ -770,10 +817,6 @@ impl Engine<'_, '_> {
         }
     }
 
-    fn aligned(&self, res: &BTreeMap<String, f64>) -> Vec<f64> {
-        self.ids.iter().map(|t| res.get(t).copied().unwrap_or(0.0)).collect()
-    }
-
     fn run_one(&mut self, k: &str) {
         loop {
             let Some(&i) = self.index.get(k) else { return };
@@ -787,7 +830,7 @@ impl Engine<'_, '_> {
             // не открылся сайт, который без запрета открывается (или вообще ничего), — прежде чем
             // записать варианту «ломает», убедимся, что это не мигнул интернет
             let ctl = self.grader.controls();
-            let vals = self.aligned(&res);
+            let vals = aligned(&self.ids, &res);
             let suspicious = !res.values().any(|v| *v != 0.0) || ctl.iter().any(|&t| vals[t] == 0.0);
             if self.p.net_ok.is_some() && !ctl.is_empty() && suspicious && !(self.p.net_ok.as_mut().unwrap())() {
                 self.job.warn("Похоже, пропал интернет — жду и проверю этот вариант заново");
@@ -902,8 +945,8 @@ impl Engine<'_, '_> {
         !b.is_empty() && s.fixed == b.len() && s.broke == 0 && self.pool[*i].1.evals.len() >= RETESTS
     }
 
-    /// Турнир из трёх: лучший (по месту в рейтинге) из случайных родителей.
-    fn pick(&mut self, parents: &[String]) -> Genome {
+    /// Турнир из трёх: лучший (по месту в рейтинге) из случайных родителей. Возвращает его место в пуле.
+    fn pick(&mut self, parents: &[String]) -> usize {
         let n = parents.len();
         let k = n.min(3);
         let mut idx: Vec<usize> = (0..n).collect();
@@ -912,7 +955,22 @@ impl Engine<'_, '_> {
             idx.swap(j, r);
         }
         let best = *idx[..k].iter().min().unwrap();
-        self.pool[self.index[&parents[best]]].1.genome.clone()
+        self.index[&parents[best]]
+    }
+
+    /// Потомок: скрещивание двух родителей (через раз ещё и с мутацией) или мутация одного.
+    fn child(&mut self, parents: &[String]) -> (Genome, Parents) {
+        if self.p.rng.float() < 0.5 && parents.len() > 1 {
+            let (a, b) = (self.pick(parents), self.pick(parents));
+            let (ga, gb) = (&self.pool[a].1.genome, &self.pool[b].1.genome);
+            let g = crossover(ga, gb, &mut self.p.rng);
+            let from = donors(&g, (a, ga), (b, gb));
+            let g = if self.p.rng.float() < 0.5 { mutate(&g, &mut self.p.rng, &self.space) } else { g };
+            (g, from)
+        } else {
+            let a = self.pick(parents);
+            (mutate(&self.pool[a].1.genome, &mut self.p.rng, &self.space), [a, a])
+        }
     }
 
     fn run(&mut self) -> Res<()> {
@@ -986,35 +1044,27 @@ impl Engine<'_, '_> {
                 }
                 let mut found = None;
                 for _ in 0..30 {
-                    let (g, origin) = if self.p.rng.float() < 0.5 && parents.len() > 1 {
-                        let (a, b) = (self.pick(&parents), self.pick(&parents));
-                        let mut g = crossover(&a, &b, &mut self.p.rng);
-                        if self.p.rng.float() < 0.5 {
-                            g = mutate(&g, &mut self.p.rng, &self.space);
-                        }
-                        (g, "скрещивание")
-                    } else {
-                        let a = self.pick(&parents);
-                        (mutate(&a, &mut self.p.rng, &self.space), "мутация")
-                    };
+                    let (g, from) = self.child(&parents);
                     if !self.index.contains_key(&key(&g)) && genome_ok(&g, self.p.blobs.as_ref()) {
-                        found = Some((g, origin));
+                        found = Some((g, from));
                         break;
                     }
                 }
-                let (g, origin) = match found {
-                    Some(x) => x,
+                let cand = match found {
+                    Some((g, from)) => {
+                        let origin = if from[0] == from[1] { "мутация" } else { "скрещивание" };
+                        Cand { from: Some(from), ..Cand::new(g, origin, self.gen) }
+                    }
                     None => {
                         let g = random_genome(&mut self.p.rng, &self.space);
                         if self.index.contains_key(&key(&g)) {
                             continue;
                         }
-                        (g, "случайная")
+                        Cand::new(g, "случайная", self.gen)
                     }
                 };
-                let k = key(&g);
-                let gen = self.gen;
-                self.insert(k.clone(), Cand::new(g, origin, gen));
+                let k = key(&cand.genome);
+                self.insert(k.clone(), cand);
                 self.run_one(&k);
                 born += 1;
             }
@@ -1089,13 +1139,16 @@ impl Serialize for CandView<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let c = self.c;
         let steps: Vec<String> = c.genome.iter().map(|x| x.to_string()).collect();
-        let mut st = s.serialize_struct("Cand", 6)?;
+        let mut st = s.serialize_struct("Cand", 6 + usize::from(c.from.is_some()))?;
         st.serialize_field("steps", &steps)?;
         st.serialize_field("evals", &EvalsView(&c.evals, self.ids))?;
         st.serialize_field("ms", &c.ms)?;
         st.serialize_field("invalid", &c.invalid)?;
         st.serialize_field("origin", &c.origin)?;
         st.serialize_field("born", &c.born)?;
+        if let Some(from) = &c.from {
+            st.serialize_field("from", from)?;
+        }
         st.end()
     }
 }
@@ -1152,14 +1205,9 @@ pub fn evolve(job: &Job, mut p: Params) -> Res<Summary> {
     if let Some(st) = state {
         // продолжаем прошлый запуск; ms, измеренные по-старому, с новыми не сравнить — перемерим
         let old_ms = !st.lat || st.lat_v < LAT_VERSION;
-        for (k, d) in st.pool.0 {
-            let genome: Option<Genome> = d.steps.iter().map(|s| parse_step(s)).collect();
-            let Some(genome) = genome else { continue };
-            if !genome_ok(&genome, e.p.blobs.as_ref()) {
-                continue;
-            }
-            let evals = d.evals.iter().map(|m| e.aligned(m)).collect();
-            e.insert(k, Cand { genome, evals, ms: if old_ms { Vec::new() } else { d.ms }, invalid: d.invalid, origin: d.origin, born: d.born });
+        let blobs = e.p.blobs.clone();
+        for (k, c) in revive(&st.pool, &e.ids, |g| genome_ok(g, blobs.as_ref())) {
+            e.insert(k, if old_ms { Cand { ms: Vec::new(), ..c } } else { c });
         }
         e.gen = st.generation;
         e.history = st.history;
@@ -1261,18 +1309,20 @@ fn apart(a: &[Step], b: &[Step]) -> bool {
     fools(a).is_disjoint(&fools(b)) && (fools(a), parts(a)) != (fools(b), parts(b))
 }
 
+/// Варианты сохранённого поиска и мерка к ним.
+fn tested(st: &State) -> (Vec<(String, Cand)>, Grader) {
+    let ids: Vec<String> = st.baseline.0.iter().map(|(id, _)| id.clone()).collect();
+    let pool = revive(&st.pool, &ids, |_| true);
+    let mut grader = Grader::new(st.baseline.0.iter().map(|(_, v)| *v).collect());
+    pool.iter().for_each(|(_, c)| grader.see(c));
+    (pool, grader)
+}
+
 /// Приёмы про запас к выбранному варианту, из того же поиска. Первым — кто открывает то, что ему не открыть, потом —
 /// самые непохожие: если провайдер научится узнавать выбранный, их он не заметит.
 fn spares(st: &State, key: &str) -> Vec<Vec<String>> {
-    let ids: Vec<&String> = st.baseline.0.iter().map(|(id, _)| id).collect();
-    let cand = |(k, e): &(String, PoolEntry)| -> Option<(String, Cand)> {
-        let genome = e.steps.iter().map(|s| parse_step(s)).collect::<Option<Genome>>()?;
-        let evals = e.evals.iter().map(|r| ids.iter().map(|id| r.get(*id).copied().unwrap_or(0.0)).collect()).collect();
-        (!e.invalid && !e.evals.is_empty()).then(|| (k.clone(), Cand { evals, ms: e.ms.clone(), ..Cand::new(genome, "", 0) }))
-    };
-    let pool: Vec<(String, Cand)> = st.pool.0.iter().filter_map(cand).collect();
-    let mut grader = Grader::new(st.baseline.0.iter().map(|(_, v)| *v).collect());
-    pool.iter().for_each(|(_, c)| grader.see(c));
+    let (mut pool, grader) = tested(st);
+    pool.retain(|(_, c)| !c.invalid && !c.evals.is_empty());
     let blocked = grader.blocked();
     let opens = |c: &Cand| -> HashSet<usize> { blocked.iter().copied().filter(|&t| c.mean(t) >= grader.cap[t] - 1e-9).collect() };
     let Some((_, main)) = pool.iter().find(|(k, _)| k == key) else { return Vec::new() };
@@ -2070,6 +2120,84 @@ mod tests {
         assert_eq!(res.best[0].fixed, 2);
     }
 
+    /// Состояние, которое поиск записал последним.
+    fn saved_by(mut p: Params) -> State {
+        let saved = Rc::new(RefCell::new(String::new()));
+        let s2 = saved.clone();
+        p.save = Some(Box::new(move |t: &str| {
+            *s2.borrow_mut() = t.to_string();
+            Ok(())
+        }));
+        evolve(&job(), p).unwrap();
+        let text = saved.borrow().clone();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// Отличаются не больше чем на одну мутацию: один шаг поменяли, добавили или убрали.
+    fn one_mutation_apart(a: &[Step], b: &[Step]) -> bool {
+        let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
+        match long.len() - short.len() {
+            0 => a.iter().zip(b).filter(|(x, y)| x != y).count() <= 1,
+            1 => (0..long.len()).any(|i| [&long[..i], &long[i + 1..]].concat() == short),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn children_remember_who_gave_fakes_and_who_gave_the_cut() {
+        let mut p = params(toy_dpi, 11, Some(400));
+        p.stop_when_ideal = false;
+        let st = saved_by(p);
+        let genome = |i: usize| -> Genome { st.pool.0[i].1.steps.iter().map(|s| ps(s)).collect() };
+        let mut seen = HashSet::new();
+        for (i, (k, c)) in st.pool.0.iter().enumerate() {
+            seen.insert(c.origin.as_str());
+            let Some([fakes, cut]) = c.from else {
+                assert!(c.born == 0 || c.origin == "случайная", "{k}: родителей нет");
+                continue;
+            };
+            assert!(fakes < i && cut < i, "{k}: родители старше потомка");
+            assert_eq!(c.origin, if fakes == cut { "мутация" } else { "скрещивание" });
+            let (a, b) = (genome(fakes), genome(cut));
+            let start = [halves(&a).0, halves(&b).1].concat();
+            assert!(one_mutation_apart(&start, &genome(i)), "{k} из {} и {}", key(&a), key(&b));
+        }
+        assert!(seen.contains("мутация") && seen.contains("скрещивание"));
+    }
+
+    #[test]
+    fn parents_keep_their_children_when_some_variants_are_gone() {
+        let entry = |steps: &[&str], born, from| PoolEntry {
+            steps: strs(steps),
+            evals: vec![res_of(0.5, 1.0)],
+            ms: vec![100],
+            invalid: false,
+            origin: String::new(),
+            born,
+            from,
+        };
+        let pool = [
+            entry(&["fake:blob=tls_gone:tcp_md5"], 0, None),
+            entry(&["fake:blob=tls_google:tcp_md5"], 0, None),
+            entry(&["multisplit:pos=2"], 0, None),
+            entry(&["fake:blob=tls_google:tcp_md5", "multisplit:pos=2"], 1, Some([1, 2])),
+            entry(&["fake:blob=tls_google:badsum"], 1, Some([0, 1])),
+        ];
+        let pool = Ordered(pool.map(|e| (e.steps.join(" → "), e)).to_vec());
+        let st = State { pool, baseline: Ordered(baseline()), lat: true, lat_v: LAT_VERSION, score_v: SCORE_VERSION, ..State::default() };
+        let mut p = params(toy_dpi, 1, Some(0));
+        p.state = Some(st);
+        p.blobs = Some(HashSet::from(["tls_google".to_string()]));
+        let now = saved_by(p).pool.0;
+        let from: Vec<(&str, Option<Parents>)> = now.iter().map(|(k, c)| (k.as_str(), c.from)).collect();
+        assert_eq!(from, [
+            ("fake:blob=tls_google:tcp_md5", None),
+            ("multisplit:pos=2", None),
+            ("fake:blob=tls_google:tcp_md5 → multisplit:pos=2", Some([0, 1])),
+            ("fake:blob=tls_google:badsum", None), // одного из родителей больше нет
+        ]);
+    }
+
     #[test]
     fn deadline_stops() {
         let mut p = params(toy_dpi, 7, None);
@@ -2377,6 +2505,7 @@ mod tests {
                 invalid: false,
                 origin: String::new(),
                 born: 0,
+                from: None,
             };
             State {
                 baseline: Ordered(ids.iter().map(|id| (id.to_string(), f64::from(u8::from(*id == "ok")))).collect()),
@@ -2501,7 +2630,7 @@ mod tests {
     fn resumed(mut p: Params, pool: &[(&str, Vec<BTreeMap<String, f64>>)]) -> Vec<Vec<BTreeMap<String, f64>>> {
         let entry = |(step, evals): &(&str, Vec<_>)| {
             let ms = vec![1; evals.len()];
-            (step.to_string(), PoolEntry { steps: strs(&[step]), evals: evals.clone(), ms, invalid: false, origin: String::new(), born: 0 })
+            (step.to_string(), PoolEntry { steps: strs(&[step]), evals: evals.clone(), ms, invalid: false, origin: String::new(), born: 0, from: None })
         };
         p.state = Some(State { pool: Ordered(pool.iter().map(entry).collect()), ..Default::default() });
         let saved = Rc::new(RefCell::new(String::new()));
@@ -2538,6 +2667,7 @@ mod tests {
         let st = State {
             pool: Ordered(vec![("multisplit:pos=2".into(), PoolEntry {
                 steps: strs(&["multisplit:pos=2"]), evals: vec![res_of(0.0, 1.0)], ms: vec![1], invalid: false, origin: String::new(), born: 0,
+                from: None,
             })]),
             generation: 400,
             history: (0..400).map(|g| Hist { gen: g, t: 0.0, fitness: 0.0, fixed: 0, broke: 0 }).collect(),

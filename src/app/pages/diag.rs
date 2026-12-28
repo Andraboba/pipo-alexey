@@ -8,6 +8,7 @@ use crate::ui::gfx::Rect;
 use crate::ui::ui::{id, id2, Btn, Ui};
 
 use super::panel::big_lamp;
+use super::site::Say;
 use super::{card, domains, hint, inline_banner, intro, site, title, when, GAP};
 
 #[derive(Default)]
@@ -63,11 +64,11 @@ fn dns(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let bw = button.map_or(0, |(_, l)| ui.btn_w(l, false) + ui.px(16.0));
     let (fb, f) = (ui.font(14.0, true), ui.font(13.0, false));
     let (tx, tw) = (x + ui.px(48.0), w - ui.px(48.0) - bw);
-    let (h1, h2) = (ui.para_h(tw, fb, say.1), ui.para_h(tw, f, &say.2));
+    let (h1, h2) = (ui.para_h(tw, fb, &say.title), ui.para_h(tw, f, &say.text));
     let h = (h1 + ui.px(2.0) + h2).max(ui.btn_h(false));
-    big_lamp(ui, x, y + (h - ui.px(32.0)) / 2, say.0, true);
-    ui.para(tx, y, tw, fb, th.text, say.1);
-    ui.para(tx, y + h1 + ui.px(2.0), tw, f, th.muted, &say.2);
+    big_lamp(ui, x, y + (h - ui.px(32.0)) / 2, say.lamp, true);
+    ui.para(tx, y, tw, fb, th.text, &say.title);
+    ui.para(tx, y + h1 + ui.px(2.0), tw, f, th.muted, &say.text);
     if let Some((on, label)) = button {
         let can = admin && !busy && !(on && vpn) && !app.is_busy("site");
         if ui.button(id("dns-set"), x + w - bw + ui.px(16.0), y + (h - ui.btn_h(false)) / 2, label, Btn::Normal, can, false).1 {
@@ -77,18 +78,18 @@ fn dns(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     y + h
 }
 
-/// Лампа, что сейчас и почему.
-fn say_dns(s: &dnsset::State, vpn: bool) -> (&'static str, &'static str, String) {
+fn say_dns(s: &dnsset::State, vpn: bool) -> Say {
     let list = |names: &[String]| names.iter().map(|n| server(n)).collect::<Vec<_>>().join(" и ");
+    let say = |lamp, title: &str, text| Say { lamp, title: title.into(), text };
     if !s.secure.is_empty() && (s.plain.is_empty() || vpn) {
         let now = if vpn { ". Пока включён VPN, адреса выдаёт он" } else { ". Провайдер этих запросов не видит и подменить ответ не может" };
-        return ("green", "Windows узнаёт адреса сайтов по HTTPS", format!("Серверы: {}{now}", list(&s.secure)));
+        return say("green", "Windows узнаёт адреса сайтов по HTTPS", format!("Серверы: {}{now}", list(&s.secure)));
     }
     if !s.secure.is_empty() {
-        return ("half", "Шифруются не все запросы", format!("По HTTPS — {}, открытым текстом — {}", list(&s.secure), list(&s.plain)));
+        return say("half", "Шифруются не все запросы", format!("По HTTPS — {}, открытым текстом — {}", list(&s.secure), list(&s.plain)));
     }
     if vpn {
-        return ("", "Адреса сайтов сейчас выдаёт VPN", "Включить шифрованный DNS можно без VPN: я проверю, какие серверы отвечают у вашего провайдера".into());
+        return say("", "Адреса сайтов сейчас выдаёт VPN", "Включить шифрованный DNS можно без VPN: я проверю, какие серверы отвечают у вашего провайдера".into());
     }
     let who = match s.plain.len() {
         0 => String::new(),
@@ -96,7 +97,7 @@ fn say_dns(s: &dnsset::State, vpn: bool) -> (&'static str, &'static str, String)
         _ => format!("Отвечают {}. ", list(&s.plain)),
     };
     let how = if s.can { "" } else { ". Windows 10 не умеет их шифровать: включите «Безопасный DNS» в настройках браузера" };
-    ("", "Windows узнаёт адреса сайтов открытым текстом", format!("{who}Провайдер видит эти запросы и может подменить ответ{how}"))
+    say("", "Windows узнаёт адреса сайтов открытым текстом", format!("{who}Провайдер видит эти запросы и может подменить ответ{how}"))
 }
 
 /// «Роутер 192.168.1.1» понятнее голого адреса.
@@ -126,14 +127,16 @@ fn verdict(v: &str) -> (&'static str, u8) {
     }
 }
 
-fn summary(v: &str) -> (bool, &'static str, &'static str) {
+/// can — эта Windows умеет шифровать DNS сама, и кнопка для этого есть.
+fn summary(v: &str, can: bool) -> (bool, &'static str, String) {
     // (предупреждение красное?, заголовок, текст)
+    let secure = if can { "шифрованный DNS, кнопка выше" } else { "«Безопасный DNS» в настройках браузера" };
     match v {
-        "system" => (true, "Провайдер подменяет ваш DNS", "Windows получает неправильные адреса заблокированных сайтов. Запрет тут не поможет: браузер идёт не туда ещё до него. Включите шифрованный DNS, кнопка выше"),
-        "udp" => (false, "Ваш DNS честный, но обычные DNS-запросы портят по дороге", "Сейчас всё в порядке, но если вы впишете в настройки сети 8.8.8.8 или 1.1.1.1 без шифрования, ответы могут подменяться. Надёжнее шифрованный DNS, кнопка выше"),
-        "offline" => (true, "Не ответил ни один DNS-сервер", "Похоже, сейчас нет интернета, и проверить подмену не с чем. Проверьте подключение и запустите ещё раз"),
-        "fakeip" => (false, "Включён VPN-клиент с FakeIP", "Windows получает адреса 198.18.x.x от вашего VPN (sing-box, Clash и т. п.), а не от провайдера. Подмену провайдером так не проверить: выключите VPN и повторите"),
-        _ => (false, "DNS не подменяется", "Адреса заблокированных сайтов приходят настоящие. Если сайт не открывается, дело в DPI: тогда поможет запрет и «Подбор»"),
+        "system" => (true, "Провайдер подменяет ваш DNS", format!("Windows получает неправильные адреса заблокированных сайтов. Запрет тут не поможет: браузер идёт не туда ещё до него. Включите {secure}")),
+        "udp" => (false, "Ваш DNS честный, но обычные DNS-запросы портят по дороге", format!("Сейчас всё в порядке, но если вы впишете в настройки сети 8.8.8.8 или 1.1.1.1 без шифрования, ответы могут подменяться. Надёжнее {secure}")),
+        "offline" => (true, "Не ответил ни один DNS-сервер", "Похоже, сейчас нет интернета, и проверить подмену не с чем. Проверьте подключение и запустите ещё раз".into()),
+        "fakeip" => (false, "Включён VPN-клиент с FakeIP", "Windows получает адреса 198.18.x.x от вашего VPN (sing-box, Clash и т. п.), а не от провайдера. Подмену провайдером так не проверить: выключите VPN и повторите".into()),
+        _ => (false, "DNS не подменяется", "Адреса заблокированных сайтов приходят настоящие. Если сайт не открывается, дело в DPI: тогда поможет запрет и «Подбор»".into()),
     }
 }
 
@@ -177,7 +180,8 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
 
     let Some(r) = app.pages.diag.report.clone() else { return y };
     // итог
-    let (warn, t, text) = summary(&r.verdict);
+    let can = app.pages.diag.dns.as_ref().is_none_or(|s| s.can);
+    let (warn, t, text) = summary(&r.verdict, can);
     let mut body = format!("{t}\n{text}");
     if !r.stubs.is_empty() {
         body += &format!("\nАдрес заглушки: {}", r.stubs.join(", "));
@@ -192,7 +196,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     y = card(app, ui, x, y, w, |_, ui, x, y, w| table(ui, x, y, w, &r)) + gap;
 
     // рабочий шифрованный DNS
-    y = card(app, ui, x, y, w, |_, ui, x, y, w| {
+    y = card(app, ui, x, y, w, move |_, ui, x, y, w| {
         let th = ui.th;
         let mut y = title(ui, x, y, "Шифрованный DNS, который у вас работает", &r.working_encrypted.len().to_string()) + ui.px(8.0);
         if r.working_encrypted.is_empty() {
@@ -213,7 +217,12 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
             ui.text_fit(cx, y + ui.px(1.0), x + w - cx, fs, th.faint, &sub);
             y += ui.px(28.0);
         }
-        y = hint(ui, x, y + ui.px(4.0), w, "Для всего компьютера включается кнопкой выше, для одного браузера — в его настройках: «Конфиденциальность» → «Безопасный DNS»");
+        let how = if can {
+            "Для всего компьютера включается кнопкой выше, для одного браузера — в его настройках: «Конфиденциальность» → «Безопасный DNS»"
+        } else {
+            "Включается в настройках браузера: «Конфиденциальность» → «Безопасный DNS»"
+        };
+        y = hint(ui, x, y + ui.px(4.0), w, how);
         if !r.no_truth.is_empty() {
             let n = r.no_truth.len();
             y = hint(ui, x, y, w, &format!("Не с чем сравнить ({n} {} {}): шифрованный DNS не вернул по ним адресов", domains(n), r.no_truth.join(", ")));

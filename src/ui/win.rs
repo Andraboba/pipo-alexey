@@ -219,10 +219,9 @@ fn tray_update(m: &mut Main) {
 }
 
 fn tray_menu() {
-    // свежее состояние: последнему взгляду может быть уже несколько секунд
-    let s = api::status();
+    // первого взгляда ещё не было — меню откроется со следующего щелчка
+    let Some(s) = with(|m| m.app.status.clone()).flatten() else { return };
     let (z, t) = (zapret_view(&s.zapret), tg_view(&s.tg));
-    with(|m| m.app.status = Some(s.clone()));
     // своё меню в стиле окна вместо серого системного
     let (th, scale) = with(|m| (theme::pick(&m.app.settings.ui_theme), m.app.settings.scale())).unwrap_or((theme::DARK, 1.0));
     let state = |on: bool| if on { "вкл" } else { "выкл" }.to_string();

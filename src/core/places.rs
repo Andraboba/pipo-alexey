@@ -5,7 +5,7 @@ use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Networking::NetworkListManager::{INetwork, INetworkConnection, INetworkListManager, NetworkListManager, NLM_ENUM_NETWORK_CONNECTED};
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
 use super::{gamelink, winutil};
 
@@ -20,14 +20,7 @@ pub struct Network {
 /// Сеть провайдера, даже если всё идёт через VPN. None — компьютер ни к чему не подключён или Windows не знает эту сеть.
 pub fn network() -> Option<Network> {
     let card = winutil::card_id(gamelink::own_card(Ipv4Addr::new(8, 8, 8, 8))?.index)?;
-    unsafe {
-        let ours = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-        let found = network_of(card);
-        if ours {
-            CoUninitialize();
-        }
-        found.ok().flatten()
-    }
+    winutil::with_com(|| unsafe { network_of(card) }).ok().flatten()
 }
 
 unsafe fn network_of(card: u128) -> windows::core::Result<Option<Network>> {

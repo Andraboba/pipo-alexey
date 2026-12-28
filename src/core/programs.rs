@@ -45,8 +45,8 @@ impl Programs {
     /// Команда стратегии, которая знает эти программы. Соединения первых ловит пустой профиль впереди остальных. Для
     /// вторых у каждого профиля по IPSet рядом встаёт двойник: приёмы те же, но адрес может быть любым.
     pub fn teach(&self, args: Vec<String>) -> Vec<String> {
-        // без учёта соединений winws2 не узнаёт программы и с такими профилями не запускается
-        if (self.direct.is_empty() && self.through.is_empty()) || args.iter().any(|a| a == "--ctrack-disable" || a == "--ctrack-disable=1") {
+        // без учёта соединений winws2 с такими профилями не запускается
+        if (self.direct.is_empty() && self.through.is_empty()) || zapret::untracked(&args) {
             return args;
         }
         let mut out = Vec::with_capacity(args.len() + 32);
@@ -104,11 +104,11 @@ pub(super) fn quoted(arg: String) -> String {
 }
 
 /// «C:\Program Files\Happ\Happ.exe» и «Happ.exe» → «happ.exe». None — это не программа. Запятую winws2 принял бы за
-/// начало следующего имени.
+/// начало следующего имени, а «%…%» Windows подменила бы в команде службы.
 pub fn exe_name(raw: &str) -> Option<String> {
     let v = raw.trim().trim_matches('"').trim();
     let name = v.rsplit('\\').next()?.trim().to_lowercase();
-    let odd = |c: char| c.is_control() || matches!(c, '/' | ':' | ',' | '"' | '<' | '>' | '|' | '*' | '?');
+    let odd = |c: char| c.is_control() || matches!(c, '/' | ':' | ',' | '%' | '"' | '<' | '>' | '|' | '*' | '?');
     let stem = name.strip_suffix(".exe")?;
     (!stem.is_empty() && !name.contains(odd) && !v.contains('/') && name.chars().count() <= 120).then_some(name)
 }
@@ -222,7 +222,7 @@ mod tests {
     fn exe_is_told_from_sites_and_paths() {
         assert_eq!(exe_name(r#" "C:\Program Files\Happ\Happ.exe" "#).as_deref(), Some("happ.exe"));
         assert_eq!(exe_name("Мир Танков.EXE").as_deref(), Some("мир танков.exe"));
-        for no in ["example.com", "https://site.com/setup.exe", "site.com/setup.exe", ".exe", "a,b.exe", "", "exe", "*.exe"] {
+        for no in ["example.com", "https://site.com/setup.exe", "site.com/setup.exe", ".exe", "a,b.exe", "%temp%.exe", "", "exe", "*.exe"] {
             assert_eq!(exe_name(no), None, "{no}");
         }
     }

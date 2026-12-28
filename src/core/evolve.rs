@@ -1627,10 +1627,12 @@ pub fn custom_domains(targets: &[Target]) -> Vec<String> {
 
 // ---------- найденное — в .bat ----------
 
+/// Строка .bat, по которой стратегию потом узнают: приёмы шагами, за первым те, что про запас.
+const ABOUT: &str = ":: Создано Пипо Алексеем (эволюция стратегий): ";
+const SPARE_MARK: &str = "; про запас: ";
+
 // По образцу general (SIMPLE FAKE) сборки kinlay0: QUIC, Discord и игры — как там,
 // а для TLS (YouTube, домены из списков, IP из ipset) — найденная цепочка.
-const ABOUT: &str = ":: Создано Пипо Алексеем (эволюция стратегий): ";
-const SPARE: &str = "; про запас: ";
 const TEMPLATE: &str = r##"@echo off
 chcp 65001 > nul
 :: 65001 - UTF-8
@@ -1680,7 +1682,7 @@ pub fn render_bat(chains: &[Vec<String>]) -> String {
     let parsed: Genome = chains.iter().flatten().filter_map(|x| parse_step(x)).collect();
     let blobs: String = inline_blob_args(&parsed).iter().map(|a| format!("{a} ^\n")).collect();
     let about: Vec<String> = chains.iter().map(|c| c.join(" → ")).collect();
-    text.replace("{blobs}", &blobs).replace("{about}", &about.join(SPARE))
+    text.replace("{blobs}", &blobs).replace("{about}", &about.join(SPARE_MARK))
 }
 
 /// Профиль шаблона, в котором TLS идёт по приёмам по очереди. Настройки circular — как в general (CIRCULAR) сборки
@@ -1711,7 +1713,7 @@ pub fn found(kdir: &Path) -> Vec<(String, Vec<Vec<String>>)> {
     let tricks = |name: &str| {
         let text = settings::read_text(&kdir.join(format!("{name}.bat"))).ok()?;
         let about = text.lines().find_map(|l| l.strip_prefix(ABOUT))?;
-        let chains: Vec<Vec<String>> = about.split(SPARE).map(|c| c.split(" → ").map(|s| s.trim().to_owned()).collect()).collect();
+        let chains: Vec<Vec<String>> = about.split(SPARE_MARK).map(|c| c.split(" → ").map(|s| s.trim().to_owned()).collect()).collect();
         chains.iter().all(|c| check_steps(c).is_ok()).then_some(chains)
     };
     names.into_iter().filter_map(|(_, n)| tricks(&n).map(|t| (n, t))).collect()
@@ -2342,7 +2344,7 @@ mod tests {
         let bat = render_bat(&[strs(&STEPS), strs(&["fake:blob=hex_00ff:badsum"])]);
         let start = bat.split("winws2.exe\"").nth(1).unwrap().replace("^\n", " ");
         let args: Vec<String> = start.split_whitespace().map(str::to_owned).collect();
-        assert_eq!(zapret::tricks(&args), (2, 2));
+        assert_eq!(zapret::tricks(&args), zapret::Tricks { count: 2, fails: 2 });
         let profiles: Vec<Vec<String>> = args.split(|a| a == "--new").map(<[String]>::to_vec).collect();
         let named = |n: &str| profiles.iter().find(|p| p.join(" ").contains(&format!("--name=\"{n}\""))).unwrap_or_else(|| panic!("нет профиля {n}")).join(" ");
         let tls = " --in-range=-s34228 --out-range=-s34228 --payload=all --lua-desync=circular:key=KEY:nld=2:fails=2:time=120:retrans=2:reset \

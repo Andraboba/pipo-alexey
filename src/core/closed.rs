@@ -11,9 +11,11 @@ use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
+use super::doctor::{Cause, Fix, Report};
+use super::lights::Via;
 use super::lists::under;
 use super::settings::{read_text, write_text_atomic};
-use super::{programs, settings, split, Res};
+use super::{programs, settings, split, zapret, Res};
 
 const LIST: &str = "closed-sites-user.txt";
 const WATCHER: &str = "--name=pipo-closed";
@@ -37,6 +39,19 @@ pub enum Judged {
     Works,
     /// сейчас не понять
     Unclear,
+}
+
+impl Judged {
+    pub fn by(r: &Report) -> Judged {
+        let offered = |f: &Fix| matches!(f, Fix::Cover(hosts) if hosts.contains(&r.asked));
+        if r.found.cause == Cause::Offline || r.road.via == Via::Vpn || !r.road.running {
+            Judged::Unclear
+        } else if !matches!(r.found.cause, Cause::Parts(_)) && r.fixes.iter().any(offered) {
+            Judged::Closed
+        } else {
+            Judged::Works
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,9 +131,8 @@ impl Closed {
         args.iter().any(|a| a == WATCHER) == self.wanted(args)
     }
 
-    /// Без учёта соединений winws2 не знает, ответил ли сайт.
     fn wanted(&self, args: &[String]) -> bool {
-        self.watching() && !args.iter().any(|a| a == "--ctrack-disable" || a == "--ctrack-disable=1")
+        self.watching() && !zapret::untracked(args)
     }
 
     /// Закрытые сайты, которые стоит предложить, новые первыми.
@@ -265,6 +279,21 @@ mod tests {
         c.watch(false).unwrap();
         assert_eq!(c.teach(cmd.clone()), cmd, "следить не просили");
         assert!(c.fits(&cmd) && !c.fits(&got));
+    }
+
+    #[test]
+    fn only_what_the_provider_closed_is_worth_offering() {
+        use crate::core::doctor::{Finding, Road};
+        let road = Road { via: Via::Past, installed: true, running: true, barred: false, bound: false };
+        let cover = |host: &str| vec![Fix::Cover(vec![host.into()])];
+        let by = |cause, road: &Road, fixes| Judged::by(&Report { asked: "a.com".into(), found: Finding::told("a.com", cause), road: road.clone(), fixes, at: 0.0 });
+        assert_eq!(by(Cause::Name, &road, cover("a.com")), Judged::Closed);
+        assert_eq!(by(Cause::Open, &road, vec![]), Judged::Works);
+        assert_eq!(by(Cause::Refused(403), &road, vec![]), Judged::Works, "закрыл сам сайт");
+        assert_eq!(by(Cause::Parts(vec!["cdn.net".into()]), &road, cover("cdn.net")), Judged::Works, "сам он открылся");
+        assert_eq!(by(Cause::Offline, &road, vec![]), Judged::Unclear);
+        assert_eq!(by(Cause::Name, &Road { via: Via::Vpn, ..road.clone() }, vec![]), Judged::Unclear);
+        assert_eq!(by(Cause::Name, &Road { running: false, ..road.clone() }, cover("a.com")), Judged::Unclear, "запрет выключили посреди проверки");
     }
 
     #[test]

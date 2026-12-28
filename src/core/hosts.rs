@@ -660,18 +660,14 @@ pub fn remove() -> Res<()> {
     remove_in(&Ctx::system())
 }
 
-/// Адрес, прописанный для этого домена в hosts: его Windows берёт, не спрашивая DNS.
-pub fn pinned(domain: &str) -> Option<String> {
-    let raw = read_raw(&Ctx::system()).ok()?;
-    pinned_in(&String::from_utf8_lossy(&raw), domain)
+/// Прописан ли адрес этого домена в hosts: его Windows берёт, не спрашивая DNS.
+pub fn pinned(domain: &str) -> bool {
+    read_raw(&Ctx::system()).is_ok_and(|raw| pinned_in(&String::from_utf8_lossy(&raw), domain))
 }
 
-fn pinned_in(text: &str, domain: &str) -> Option<String> {
-    text.lines().find_map(|l| {
-        let mut words = l.split('#').next()?.split_whitespace();
-        let ip = words.next()?;
-        words.any(|w| w.eq_ignore_ascii_case(domain)).then(|| ip.to_owned())
-    })
+fn pinned_in(text: &str, domain: &str) -> bool {
+    let names = |l: &str| l.split('#').next().unwrap_or_default().split_whitespace().skip(1).any(|w| w.eq_ignore_ascii_case(domain));
+    text.lines().any(names)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -714,10 +710,9 @@ mod tests {
     #[test]
     fn address_pinned_in_hosts() {
         let text = "# 1.1.1.1 site.com\r\n127.0.0.1 localhost\r\n  5.6.7.8\tsite.com  www.Site.com # сервис\r\n9.9.9.9 site.com\r\n";
-        assert_eq!(pinned_in(text, "site.com").as_deref(), Some("5.6.7.8")); // Windows берёт первую запись
-        assert_eq!(pinned_in(text, "www.site.com").as_deref(), Some("5.6.7.8"));
-        assert_eq!(pinned_in(text, "sub.site.com"), None);
-        assert_eq!(pinned_in(text, "сервис"), None);
+        assert!(pinned_in(text, "site.com") && pinned_in(text, "www.site.com"));
+        assert!(!pinned_in(text, "sub.site.com") && !pinned_in(text, "сервис") && !pinned_in(text, "5.6.7.8"));
+        assert!(!pinned_in("# 1.1.1.1 site.com", "site.com"));
     }
 
     const SAMPLE: &str = "### example: hosts file

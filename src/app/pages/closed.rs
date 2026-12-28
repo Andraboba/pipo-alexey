@@ -7,6 +7,7 @@ use crate::core::{api, now};
 use crate::ui::gfx::Rect;
 use crate::ui::ui::{id, id2, Btn, Ui};
 
+use super::site::reroute;
 use super::{fmt, hint, title};
 
 /// Столько предложений видно сразу: остальные покажутся, когда решат с этими.
@@ -147,19 +148,17 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     y
 }
 
-/// Завести правила и сразу запустить запрет с ними.
 fn through(app: &mut App, hosts: Vec<String>) {
-    let done = match hosts.as_slice() {
-        [one] => format!("{one} идёт через запрет. Обновите страницу в браузере"),
-        _ => format!("Сайты идут через запрет: {}. Обновите страницы в браузере", fmt(hosts.len())),
-    };
-    app.run("site-fix", move || api::site_route(&hosts, true).map(|r| (hosts, r)), move |app, (hosts, (snap, status))| {
-        app.restart_needed = false; // запрет только что запущен заново
-        app.apply_split((snap, false));
-        app.set_zapret(status);
-        let left = app.closed.list().iter().filter(|h| !hosts.contains(h)).cloned().collect();
+    let ruled = hosts.clone();
+    reroute(app, hosts, true, move |app, on| {
+        let left = app.closed.list().iter().filter(|h| !ruled.contains(h)).cloned().collect();
         app.closed.update(left);
-        app.toast(done);
+        app.toast(match (ruled.as_slice(), on) {
+            ([one], true) => format!("{one} идёт через запрет. Обновите страницу в браузере"),
+            ([one], false) => format!("{one} пойдёт через запрет, когда вы его запустите"),
+            (all, true) => format!("Сайты идут через запрет: {}. Обновите страницы в браузере", fmt(all.len())),
+            (all, false) => format!("Сайты пойдут через запрет, когда вы его запустите: {}", fmt(all.len())),
+        });
     });
 }
 

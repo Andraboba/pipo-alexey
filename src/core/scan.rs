@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::jobs::{Job, Output};
+use super::zapret::Tricks;
 use super::{net, settings, split, suspend, winutil, zapret, Error, Res};
 use crate::bail;
 
@@ -974,8 +975,7 @@ pub fn stop_winws(proc: Option<Child>) {
 /// Всё, что подбор делает с внешним миром, — для тестов без winws и сети.
 struct Deps<'a> {
     check: &'a dyn Fn(&[Target]) -> BTreeMap<String, CheckRes>,
-    /// сколько приёмов у стратегии и сколько неудач терпит каждый (zapret::tricks)
-    tricks: &'a dyn Fn(&str) -> (usize, usize),
+    tricks: &'a dyn Fn(&str) -> Tricks,
     start: &'a dyn Fn(&str) -> Res<Option<Child>>,
     stop: &'a dyn Fn(Option<Child>),
     save: &'a dyn Fn(&ScanResult) -> Res<()>,
@@ -986,8 +986,7 @@ struct Deps<'a> {
 /// кто не прошёл, того спрашиваем снова, пока она не обойдёт их все. Иначе судили бы по одному первому приёму.
 fn check_with(d: &Deps, targets: &[Target], strategy: &str) -> BTreeMap<String, CheckRes> {
     let mut got = (d.check)(targets);
-    let (tricks, fails) = (d.tricks)(strategy);
-    for turn in 1..=tricks.saturating_sub(1) * fails {
+    for turn in 1..=(d.tricks)(strategy).more_tries() {
         let shut = |t: &&Target| got.get(&t.id).is_some_and(|r| r.points() == 0.0 || r.stuck());
         let again: Vec<Target> = targets.iter().filter(shut).cloned().collect();
         if again.is_empty() {
@@ -1148,7 +1147,7 @@ pub fn run_scan(job: &Job, zdir: &Path, strategies: &[String], targets: Vec<Targ
         let p = payload.as_path();
         let deps = Deps {
             check: &|t| check_all(t, p),
-            tricks: &|s| zapret::build_args(zdir, s, &zapret::read_game_filter(zdir)).map_or((1, 0), |a| zapret::tricks(&a)),
+            tricks: &|s| zapret::build_args(zdir, s, &zapret::read_game_filter(zdir)).map_or(Tricks::ONE, |a| zapret::tricks(&a)),
             start: &|s| start_winws(zdir, s).map(Some),
             stop: &stop_winws,
             save: &save_last,
@@ -1727,8 +1726,8 @@ mod tests {
         /// ответы проверок по порядку: первая — без запрета
         checks: Vec<BTreeMap<String, CheckRes>>,
         start_fail: &'a [&'a str],
-        /// у «general (ALT)»: сколько приёмов и сколько неудач терпит каждый
-        tricks: Option<(usize, usize)>,
+        /// у «general (ALT)»
+        tricks: Option<Tricks>,
         /// после которой проверки нажали «Остановить»
         stop_after: Option<usize>,
         last: Option<ScanResult>,
@@ -1761,7 +1760,7 @@ mod tests {
                 }
                 checks.borrow_mut().next().expect("лишняя проверка")
             },
-            tricks: &|s| w.tricks.filter(|_| s == "general (ALT)").unwrap_or((1, 0)),
+            tricks: &|s| w.tricks.filter(|_| s == "general (ALT)").unwrap_or(Tricks::ONE),
             start: &|s| if w.start_fail.contains(&s) { Err(Error("winws завершился с кодом 1".into())) } else { Ok(None) },
             stop: &|_| {},
             save: &|r| {
@@ -1822,13 +1821,13 @@ mod tests {
     fn strategy_with_several_tricks_gets_a_turn_for_each() {
         // «a» открывается вторым приёмом: до него нужны две неудачи, спрашиваем только её
         let checks = vec![ab(0.0, 1.0), ab(0.0, 1.0), ab(0.0, 1.0), ab(0.0, 1.0), ab(1.0, 1.0)];
-        let r = run_in(World { checks, tricks: Some((3, 2)), ..Default::default() });
+        let r = run_in(World { checks, tricks: Some(Tricks { count: 3, fails: 2 }), ..Default::default() });
         assert_eq!(r.asked[2..], [vec!["a".to_string(), "b".into()], vec!["a".into()], vec!["a".into()]]);
         assert_eq!((r.res.best.as_deref(), r.res.rows[1].score), (Some("general (ALT)"), 2.0));
         assert!(r.res.rows[1].results["a"].detail.contains("с 3-го захода"), "{:?}", r.res.rows[1].results["a"]);
         // не открылась ни с одним — после полного круга хватит
         let checks = vec![ab(0.0, 1.0); 3 + 4];
-        let r = run_in(World { checks, tricks: Some((3, 2)), ..Default::default() });
+        let r = run_in(World { checks, tricks: Some(Tricks { count: 3, fails: 2 }), ..Default::default() });
         assert_eq!((r.asked.len(), r.res.rows[1].score), (7, 1.0));
     }
 

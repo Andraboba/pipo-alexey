@@ -348,7 +348,7 @@ const BROKEN: Mark = ("red", "Не работает");
 const OFFLINE: Mark = ("", "Нет интернета");
 const UNKNOWN: Mark = ("", "Не проверено");
 
-const OTHER_VPN: &str = "Попробуйте другой сервер VPN";
+pub(super) const OTHER_VPN: &str = "Попробуйте другой сервер VPN";
 
 fn about_sites(what: &What, sites: &[(Part, Site)], via: Option<Via>) -> (Mark, String) {
     let bad: Vec<&Part> = sites.iter().filter(|(_, s)| *s != Site::Open).map(|(p, _)| p).collect();

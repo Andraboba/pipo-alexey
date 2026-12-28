@@ -268,6 +268,17 @@ pub fn user_folders() -> Vec<PathBuf> {
     [&FOLDERID_Downloads, &FOLDERID_Desktop, &FOLDERID_Documents].into_iter().filter_map(path).collect()
 }
 
+/// Поговорить с частями Windows через COM. Всё, что work от них получила, она должна и отпустить.
+pub fn with_com<T>(work: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    let ours = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) } >= 0;
+    let done = work();
+    if ours {
+        unsafe { CoUninitialize() };
+    }
+    done
+}
+
 /// Обычное окно Windows «Открыть» или «Сохранить как» для файлов .json; save — предложенное имя. None — передумали.
 /// Звать не из потока окна: оно ждёт ответа.
 pub fn ask_file(title: &str, save: Option<&str>) -> Res<Option<PathBuf>> {

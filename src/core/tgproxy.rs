@@ -222,7 +222,7 @@ pub fn status() -> Status {
         // закрытый порт Windows проверяет все 400 мс, а не работает прокси — и слушать некому
         listening: running && winutil::port_open(&host, port, Duration::from_millis(400)),
         link: proxy_link(&cfg),
-        phone: phone(&cfg, gamelink::home_address, || exe.is_some_and(|e| firewall::lets_in(e, port))),
+        phone: phone(&cfg, gamelink::home_address, || exe.is_some_and(|e| firewall::is_open(e, port))),
         autostart: autostart_enabled(exe),
         config_dir: config_dir(exe).display().to_string(),
         host,

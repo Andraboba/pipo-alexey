@@ -172,7 +172,7 @@ impl Parcel {
 
     fn unpack_at(&self, d: &Path, zdir: &Path, kdir: Option<&Path>, geo: Fetch, asn: Fetch) -> Res<Unpacked> {
         let mut out = Unpacked { split: split::merge_at(d, zdir, &self.rules, &self.games, geo, asn)?, ..Default::default() };
-        out.trouble.append(&mut out.split.trouble.clone());
+        out.trouble.append(&mut out.split.trouble);
         let kdir = kdir.filter(|k| zapret::winws_exe(k).is_file());
         if kdir.is_none() && !self.strategies.is_empty() {
             out.trouble.push("найденные стратегии пропущены: они работают на наборе kinlay0. Установите его во вкладке «Обновления» и загрузите файл ещё раз".into());

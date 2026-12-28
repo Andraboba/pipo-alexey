@@ -807,17 +807,37 @@ fn programs_problem(zdir: &Path, kdir: Option<&Path>, strategy: Option<&str>) ->
     ))
 }
 
-/// Сколько приёмов пробует стратегия и сколько неудач терпит каждый. circular из zapret-auto.lua меняет приём сам и
-/// отдельно для каждого сайта; у обычной стратегии приём один.
-pub fn tricks(args: &[String]) -> (usize, usize) {
+/// Сколько приёмов у стратегии и сколько неудач терпит каждый, прежде чем уступит место следующему.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tricks {
+    pub count: usize,
+    pub fails: usize,
+}
+
+impl Tricks {
+    pub const ONE: Tricks = Tricks { count: 1, fails: 0 };
+
+    /// Сколько раз спросить ещё, чтобы очередь дошла до последнего.
+    pub fn more_tries(self) -> usize {
+        self.count.saturating_sub(1) * self.fails
+    }
+}
+
+/// circular из zapret-auto.lua меняет приём сам и отдельно для каждого сайта; у обычной стратегии приём один.
+pub fn tricks(args: &[String]) -> Tricks {
     let steps = || args.iter().filter_map(|a| a.strip_prefix("--lua-desync="));
     let number = |step: &str, key: &str| step.split(':').find_map(|p| p.strip_prefix(key)?.strip_prefix('=')?.parse::<usize>().ok());
     let circles: Vec<&str> = steps().filter(|s| s.split(':').next() == Some("circular")).collect();
     if circles.is_empty() {
-        return (1, 0);
+        return Tricks::ONE;
     }
     let fails = circles.iter().map(|c| number(c, "fails").unwrap_or(3)).max().unwrap_or(3); // 3 — у самого circular
-    (steps().filter_map(|s| number(s, "strategy")).max().unwrap_or(1), fails)
+    Tricks { count: steps().filter_map(|s| number(s, "strategy")).max().unwrap_or(1), fails }
+}
+
+/// Просит ли стратегия winws2 не вести учёт соединений. Тогда он не узнаёт ни программ, ни того, ответил ли сайт.
+pub fn untracked(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--ctrack-disable" || a == "--ctrack-disable=1")
 }
 
 pub fn build_bin_path(zdir: &Path, strategy: &str, gf: &GameFilter) -> Res<String> {
@@ -1199,13 +1219,12 @@ pub const CYGWIN_NOT_LOADED: i32 = 0xC000_0142_u32 as i32;
 
 /// Папку с наборами перенесли — исправить команду службы, не дожидаясь запуска: при автозапуске Windows зовёт её сама.
 /// true — исправлена.
-pub fn repair_moved(zdir: &Path) -> Res<bool> {
-    let Some(s) = installed(zdir) else { return Ok(false) };
-    if command_state(&s.zdir, s.kdir.as_deref(), &s.name, &s.cmd) != CommandState::Moved {
-        return Ok(false);
+pub fn repair_moved(zdir: &Path) -> Res<()> {
+    let moved = |s: &Installed| command_state(&s.zdir, s.kdir.as_deref(), &s.name, &s.cmd) == CommandState::Moved;
+    if installed(zdir).as_ref().is_some_and(moved) {
+        reconfigure_service(zdir)?;
     }
-    reconfigure_service(zdir)?;
-    Ok(true)
+    Ok(())
 }
 
 pub fn start_service() -> Res<()> {
@@ -1565,12 +1584,13 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% 
     #[test]
     fn tricks_are_counted_from_circular_steps() {
         let args = |s: &str| -> Vec<String> { s.split(' ').map(str::to_owned).collect() };
-        assert_eq!(tricks(&args("--payload=all --lua-desync=fake:blob=tls:repeats=6 --lua-desync=multisplit:pos=2")), (1, 0));
+        assert_eq!(tricks(&args("--payload=all --lua-desync=fake:blob=tls:repeats=6 --lua-desync=multisplit:pos=2")), Tricks::ONE);
         let circular = "--lua-desync=circular:key=yt:nld=2:fails=2:time=120:reset --lua-desync=fake:blob=tls:strategy=1 \
              --lua-desync=multisplit:pos=2:strategy=1 --lua-desync=fake:strategy=2 --lua-desync=hostfakesplit:strategy=3:final";
-        assert_eq!(tricks(&args(circular)), (3, 2));
+        assert_eq!(tricks(&args(circular)), Tricks { count: 3, fails: 2 });
+        assert_eq!((Tricks::ONE.more_tries(), tricks(&args(circular)).more_tries()), (0, 4));
         // сколько неудач терпеть, не сказано — столько, сколько терпит сам circular
-        assert_eq!(tricks(&args("--lua-desync=circular:key=yt --lua-desync=fake:strategy=1 --lua-desync=fake:strategy=2")), (2, 3));
+        assert_eq!(tricks(&args("--lua-desync=circular:key=yt --lua-desync=fake:strategy=1 --lua-desync=fake:strategy=2")), Tricks { count: 2, fails: 3 });
     }
 
     struct Fx {

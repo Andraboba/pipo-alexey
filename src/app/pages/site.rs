@@ -8,6 +8,7 @@ use crate::ui::gfx::Rect;
 use crate::ui::ui::{id, id2, Btn, Ui};
 
 use super::panel::big_lamp;
+use super::lights::OTHER_VPN;
 use super::{hint, lights, title, Row};
 
 #[derive(Default)]
@@ -122,8 +123,8 @@ fn label(f: &Fix, r: &Report) -> &'static str {
 
 fn apply(app: &mut App, f: Fix) {
     match f {
-        Fix::Cover(hosts) => reroute(app, hosts, true),
-        Fix::Direct(hosts) => reroute(app, hosts, false),
+        Fix::Cover(hosts) => reroute(app, hosts, true, |app, _| check(app)),
+        Fix::Direct(hosts) => reroute(app, hosts, false, |app, _| check(app)),
         Fix::Scan(hosts) => super::scan::aim(app, &hosts),
         Fix::SecureDns => super::diag::set_dns(app, true, check),
         Fix::UsualDns => super::diag::set_dns(app, false, check),
@@ -133,31 +134,27 @@ fn apply(app: &mut App, f: Fix) {
     }
 }
 
-/// Пустить сайты другой дорогой и проверить ещё раз.
-fn reroute(app: &mut App, hosts: Vec<String>, zapret: bool) {
-    app.run(
-        "site-fix",
-        move || api::site_route(&hosts, zapret),
-        |app, (snap, status)| {
-            app.restart_needed = false; // запрет только что запущен заново
-            app.apply_split((snap, false));
-            app.set_zapret(status);
-            check(app);
-        },
-    );
+/// Пустить сайты через запрет или мимо него. then — что сделать потом; второе значение — работает ли теперь запрет.
+pub(super) fn reroute(app: &mut App, hosts: Vec<String>, through: bool, then: impl FnOnce(&mut App, bool) + Send + 'static) {
+    app.run("site-fix", move || api::site_route(&hosts, through), move |app, (snap, status)| {
+        let on = status.service.as_deref() == Some("running");
+        app.restart_needed &= !on; // он только что запущен заново
+        app.apply_split((snap, false));
+        app.set_zapret(status);
+        then(app, on);
+    });
 }
 
-/// Что написать о причине.
+/// Что сказать рядом с большой лампой.
 #[derive(Debug, PartialEq, Eq)]
-struct Say {
-    lamp: &'static str,
-    title: String,
-    text: String,
+pub(super) struct Say {
+    pub lamp: &'static str,
+    pub title: String,
+    pub text: String,
 }
 
 fn say(r: &Report) -> Say {
     const BROWSER: &str = "Если в браузере его всё равно нет, перезапустите браузер: он мог запомнить неудачу";
-    const OTHER_VPN: &str = "Попробуйте другой сервер VPN";
     let via = r.road.via;
     let vpn = via == Via::Vpn;
     // что делать с тем, что закрыл провайдер

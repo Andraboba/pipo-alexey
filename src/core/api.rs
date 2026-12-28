@@ -47,7 +47,7 @@ fn zdir() -> PathBuf {
     settings::zapret_dir()
 }
 
-/// Карточка связи запускает запрет заново: чужая правка или остановка в эти секунды ей помешала бы.
+/// Кнопка-починка запускает запрет заново: чужая правка или остановка в эти секунды ей помешала бы.
 static COVERING: RwLock<()> = RwLock::new(());
 
 /// Сейчас идёт задача — изменения отклоняются.
@@ -169,8 +169,8 @@ pub fn split_get() -> Res<split::Snapshot> {
     split::snapshot(&zdir())
 }
 
-/// Ответ изменений сплита: снимок и «запрет работает, нужен перезапуск».
-fn split_resp() -> Res<(split::Snapshot, bool)> {
+/// Правила сменились: привести к ним службу и список закрытых сайтов. → снимок и «запрет работает, нужен перезапуск».
+fn split_changed() -> Res<(split::Snapshot, bool)> {
     // программы записаны в самой команде службы, а при входе в Windows её запускаем не мы. Не вышло — скажем при запуске
     if let Err(e) = zapret::refresh_command(&zdir()) {
         logfile::info(&format!("команда службы осталась прежней: {e}"));
@@ -196,40 +196,40 @@ pub fn programs_online() -> Res<Vec<programs::Online>> {
 pub fn rule_add(value: &str, route: &str, note: &str, kind: Option<&str>) -> Res<(split::Snapshot, bool)> {
     change()?;
     split::add_rule(&zdir(), value, route, note, kind)?;
-    split_resp()
+    split_changed()
 }
 
 /// Правила сразу для целого списка. → (снимок, сколько правил новых).
 pub fn rules_add(values: &[(String, String)], route: &str, note: &str) -> Res<((split::Snapshot, bool), usize)> {
     change()?;
     let new = split::add_rules(&zdir(), values, route, note)?;
-    Ok((split_resp()?, new))
+    Ok((split_changed()?, new))
 }
 
 pub fn rule_patch(rule_id: &str, patch: split::RulePatch) -> Res<(split::Snapshot, bool)> {
     change()?;
     split::update_rule(&zdir(), rule_id, &patch)?;
-    split_resp()
+    split_changed()
 }
 
 /// Перекачать диапазоны страны правила GeoIP. → (снимок, что изменилось).
 pub fn geo_refresh(cc: &str) -> Res<((split::Snapshot, bool), String)> {
     change()?;
     let what = split::refresh_geo(&zdir(), cc)?;
-    Ok((split_resp()?, what))
+    Ok((split_changed()?, what))
 }
 
 pub fn rule_delete(rule_id: &str) -> Res<(split::Snapshot, bool)> {
     change()?;
     split::delete_rule(&zdir(), rule_id)?;
-    split_resp()
+    split_changed()
 }
 
 /// Свой профиль игры (из формы).
 pub fn profile_add(new: &split::NewProfile) -> Res<(split::Snapshot, bool)> {
     change()?;
     split::add_profile(&zdir(), new)?;
-    split_resp()
+    split_changed()
 }
 
 /// Профиль из каталога; route=None — маршрут пресета по умолчанию.
@@ -247,19 +247,19 @@ pub fn preset_add(preset_id: &str, route: Option<&str>) -> Res<(split::Snapshot,
         preset: Some(preset_id.into()),
     };
     split::add_profile(&zdir(), &new)?;
-    split_resp()
+    split_changed()
 }
 
 pub fn profile_patch(profile_id: &str, patch: split::ProfilePatch) -> Res<(split::Snapshot, bool)> {
     change()?;
     split::update_profile(&zdir(), profile_id, &patch)?;
-    split_resp()
+    split_changed()
 }
 
 pub fn profile_delete(profile_id: &str) -> Res<(split::Snapshot, bool)> {
     change()?;
     split::delete_profile(&zdir(), profile_id)?;
-    split_resp()
+    split_changed()
 }
 
 pub fn profiles_refresh() -> Res<Job> {
@@ -317,10 +317,14 @@ pub fn cover_games() -> Res<(zapret::Status, Vec<&'static str>)> {
         split::set_ipset_mode(&z, "loaded")?;
         on.push("режим IPSet «По списку»");
     }
+    start_anew()?;
+    Ok((zapret::status(&z), on))
+}
+
+fn start_anew() -> Res<()> {
     zapret::stop_all(false)?;
     start_repaired()?;
-    zapret::settle()?;
-    Ok((zapret::status(&z), on))
+    zapret::settle()
 }
 
 /// Каталог пресетов: (пресет, уже добавлен).
@@ -338,7 +342,8 @@ pub fn site_check(site: &str) -> Res<doctor::Report> {
     doctor::check(&zdir(), site)
 }
 
-/// Пустить сайты через запрет или мимо него и запустить запрет заново: пусть начнёт с новыми списками.
+/// Пустить сайты через запрет или мимо него и запустить запрет заново: пусть начнёт с новыми списками. Выключенный при
+/// VPN так и останется выключенным: вместе они мешают друг другу.
 pub fn site_route(hosts: &[String], through: bool) -> Res<(split::Snapshot, zapret::Status)> {
     change()?;
     let _covering = COVERING.write().unwrap_or_else(|e| e.into_inner());
@@ -356,9 +361,9 @@ pub fn site_route(hosts: &[String], through: bool) -> Res<(split::Snapshot, zapr
     if !new.is_empty() {
         split::add_rules(&z, &new, route, "не открывался")?;
     }
-    zapret::stop_all(false)?;
-    start_repaired()?;
-    zapret::settle()?;
+    if was.winws_running || !lights::Scene::now().vpn {
+        start_anew()?;
+    }
     let snap = split::snapshot(&z)?;
     forget_decided(&snap);
     Ok((snap, zapret::status(&z)))
@@ -383,7 +388,9 @@ pub fn closed_watch(on: bool) -> Res<zapret::Status> {
 pub fn closed_next(can: bool) -> Res<Vec<String>> {
     let closed = Closed::new(&zdir());
     if let Some(host) = can.then(|| closed.next(super::now())).flatten() {
-        closed.judged(&host, judge(&host), super::now())?;
+        // не разобрать даже имени — и предлагать нечего
+        let verdict = doctor::check(&zdir(), &host).map_or(Judged::Works, |r| Judged::by(&r));
+        closed.judged(&host, verdict, super::now())?;
     }
     Ok(closed.offers())
 }
@@ -393,18 +400,6 @@ pub fn closed_hide(host: &str) -> Res<Vec<String>> {
     let closed = Closed::new(&zdir());
     closed.hide(host)?;
     Ok(closed.offers())
-}
-
-fn judge(host: &str) -> Judged {
-    let Ok(r) = doctor::check(&zdir(), host) else { return Judged::Works };
-    let offered = |f: &doctor::Fix| matches!(f, doctor::Fix::Cover(hosts) if hosts.iter().any(|h| h == host));
-    if r.found.cause == doctor::Cause::Offline || r.road.via == lights::Via::Vpn || !r.road.running {
-        Judged::Unclear
-    } else if !matches!(r.found.cause, doctor::Cause::Parts(_)) && r.fixes.iter().any(offered) {
-        Judged::Closed
-    } else {
-        Judged::Works
-    }
 }
 
 // ---------- TG WS Proxy ----------
@@ -449,7 +444,7 @@ pub fn tg_phone(on: bool) -> Res<tgproxy::Status> {
         tgproxy::listen(&exe, on)?;
     }
     // раньше, чем прокси запустится: иначе Windows сама спросит, пускать ли к нему
-    let door = if on { firewall::let_in(&exe, was.port) } else { firewall::shut() };
+    let door = if on { firewall::open(&exe, was.port) } else { firewall::close() };
     if let Err(e) = door {
         if change {
             tgproxy::listen(&exe, !on)?;
@@ -810,7 +805,7 @@ pub fn transfer_apply(p: &transfer::Parcel) -> Res<Transferred> {
         }
     })?;
     logfile::info(&format!("Перенос из файла от {}: {done:?}", p.made));
-    Ok(Transferred { split: split_resp()?, status: zapret::status(&z), settings, done })
+    Ok(Transferred { split: split_changed()?, status: zapret::status(&z), settings, done })
 }
 
 /// Запускает ли Windows программу при входе.
@@ -857,7 +852,7 @@ pub fn on_start() {
     ));
     selfupdate::clean_up();
     if s.admin {
-        for r in [autorun::repair(), tgproxy::repair_autostart(), zapret::repair_moved(&zdir()).map(|_| ())] {
+        for r in [autorun::repair(), tgproxy::repair_autostart(), zapret::repair_moved(&zdir())] {
             if let Err(e) = r {
                 logfile::add(jobs::Level::Warn, &e.0);
             }

@@ -54,7 +54,6 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     })
 }
 
-/// Что программа делает, когда окно закрыто.
 /// Что программа помнит о сетях.
 fn by_network(app: &App) -> String {
     let known = &app.settings.places.known;
@@ -66,6 +65,7 @@ fn by_network(app: &App) -> String {
     format!("{}{}. Чтобы поменять, выберите другую стратегию, пока подключены к этой сети", list.join(", "), if more > 0 { format!(" и ещё {more}") } else { String::new() })
 }
 
+/// Что программа делает, когда окно закрыто.
 fn background(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let y = title(ui, x, y, "Работа в фоне", "") + ui.px(12.0);
     let admin = app.status.as_ref().is_some_and(|s| s.admin);
@@ -90,7 +90,7 @@ fn background(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         app.refresh_status(); // запомнить нынешнюю сеть сразу
     }
     let (y, v) = option(ui, x, y, w, "s-notify", app.settings.notify, true, "Уведомления Windows",
-        "Когда закончился подбор, остановился запрет или вышло обновление. Только если окна программы не видно");
+        "Когда закончился подбор, остановился или переключился запрет, нашёлся закрытый сайт, вышло обновление. Только если окна программы не видно");
     if let Some(on) = v {
         app.settings.notify = on;
         app.save_ui(move |s| s.notify = on);
@@ -161,7 +161,7 @@ fn transfer(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         app.run("transfer", api::transfer_open, |app, parcel| {
             let Some(p) = parcel else { return };
             let body = format!(
-                "В файле от {}: {}.\n\nВсё это добавится к тому, что у вас есть. Если правило уже есть, маршрут станет как в файле. Нынешние правила и настройки сохраню в data\\backups: вернуть их можно этой же кнопкой.",
+                "В файле от {}: {}.\n\nВсё это добавится к тому, что у вас есть. Если правило уже есть, маршрут станет как в файле. Нынешние правила и настройки сохраню в data\\backups. Если загрузить их этой же кнопкой, маршруты и настройки вернутся, а добавленное останется.",
                 p.made,
                 p.contents()
             );

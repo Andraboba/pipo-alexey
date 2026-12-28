@@ -341,7 +341,7 @@ fn whole(ui: &mut Ui, x: i32, y: i32, w: i32, it: &Whole, busy: bool) -> (i32, O
     did = did.or(v.map(Did::Route));
     let own = ui.icon_btn_w(it.add, false);
     let (bx, by) = if wrap { (x + left, y + h + g) } else { (x + w - own, y) };
-    if ui.icon_button(key("add"), bx, by, Icon::Plus, it.add, Btn::Solid, !it.value.is_empty() && !busy, false).1 {
+    if ui.icon_button(key("add"), bx, by, Icon::Plus, it.add, Btn::Normal, !it.value.is_empty() && !busy, false).1 {
         did = Some(Did::Add);
     }
     let hx = r.r() + ui.px(16.0);

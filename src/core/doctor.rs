@@ -138,8 +138,7 @@ fn tries(zdir: &Path) -> usize {
     const USUAL: usize = 2; // одна неудача бывает случайной
     let live = zapret::winws_running().then(|| zapret::installed_strategy(zdir)).flatten();
     let args = live.and_then(|name| zapret::build_args(zdir, &name, &zapret::GameFilter::default()).ok());
-    let (tricks, fails) = args.map_or((1, 0), |a| zapret::tricks(&a));
-    (USUAL + tricks.saturating_sub(1) * fails).min(8)
+    (USUAL + args.map_or(0, |a| zapret::tricks(&a).more_tries())).min(8)
 }
 
 fn road(zdir: &Path, f: &Finding) -> Road {
@@ -499,7 +498,7 @@ impl World for System {
         dnscheck::truth(host)
     }
     fn pinned(&self, host: &str) -> bool {
-        hosts::pinned(host).is_some()
+        hosts::pinned(host)
     }
     fn connects(&self, ip: &str) -> bool {
         at(ip).is_some_and(|a| TcpStream::connect_timeout(&a, Duration::from_secs(3)).is_ok())

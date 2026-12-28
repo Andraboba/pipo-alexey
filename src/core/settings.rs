@@ -13,7 +13,7 @@ use super::{winutil, Res};
 
 /// Где программа держит своё.
 #[derive(Debug, Clone, PartialEq)]
-struct Place {
+struct Home {
     data: PathBuf,
     /// папка с exe
     home: PathBuf,
@@ -24,10 +24,10 @@ struct Place {
 const FLOWSEAL: (&str, &str) = ("flowseal", r"C:\Zapret");
 const KINLAY0: (&str, &str) = ("kinlay0", r"C:\Zapret2");
 
-impl Place {
+impl Home {
     /// Кто уже работал с программой, у того всё остаётся где было: сменись папка данных, пропали бы правила сплита, а
     /// «первый запуск» принял бы наши же списки за тысячи чужих правил. С нуля — рядом с exe, если папка у него своя.
-    fn find(home: PathBuf, profile: Option<PathBuf>, own: impl Fn(&Path) -> bool) -> Place {
+    fn find(home: PathBuf, profile: Option<PathBuf>, own: impl Fn(&Path) -> bool) -> Home {
         let used = |d: &Path| d.join("settings.json").exists() || d.join("split.json").exists();
         let beside = home.join("data");
         let kept = profile.map(|p| p.join("PipoAlexey"));
@@ -36,17 +36,17 @@ impl Place {
             Some(k) => !used(k) && own(&home),
             None => true,
         };
-        Place { data: kept.filter(|_| !portable).unwrap_or(beside), home, portable }
+        Home { data: kept.filter(|_| !portable).unwrap_or(beside), home, portable }
     }
 
-    fn now() -> &'static Place {
-        static PLACE: OnceLock<Place> = OnceLock::new();
-        PLACE.get_or_init(|| {
+    fn now() -> &'static Home {
+        static HOME: OnceLock<Home> = OnceLock::new();
+        HOME.get_or_init(|| {
             let home = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
             let var = |k: &str| std::env::var_os(k).filter(|d| !d.is_empty()).map(PathBuf::from);
             match var("PIPO_DATA_DIR") {
-                Some(data) => Place { data, home, portable: false },
-                None => Place::find(home, var("LOCALAPPDATA"), own_folder),
+                Some(data) => Home { data, home, portable: false },
+                None => Home::find(home, var("LOCALAPPDATA"), own_folder),
             }
         })
     }
@@ -88,12 +88,12 @@ fn own_folder_among(dir: &Path, shared: &[PathBuf], passing: &[PathBuf]) -> bool
 
 /// Папка данных.
 pub fn data_dir() -> PathBuf {
-    Place::now().data.clone()
+    Home::now().data.clone()
 }
 
 /// Папка программы, если всё лежит в ней и её можно перенести целиком.
 pub fn portable_home() -> Option<PathBuf> {
-    let p = Place::now();
+    let p = Home::now();
     p.portable.then(|| p.home.clone())
 }
 
@@ -151,7 +151,7 @@ pub const THEMES: [&str; 3] = ["system", "dark", "light"];
 pub const SCALES: [&str; 5] = ["0.9", "1", "1.1", "1.25", "1.4"];
 
 impl Settings {
-    fn from_json(raw: &Map<String, Value>, at: &Place) -> Self {
+    fn from_json(raw: &Map<String, Value>, at: &Home) -> Self {
         let mut s = Settings::default();
         let str_of = |k: &str| raw.get(k).and_then(Value::as_str).map(str::to_owned);
         let path_of = |k: &str| str_of(k).filter(|v| !v.is_empty()).map(|v| at.full(v));
@@ -182,7 +182,7 @@ impl Settings {
         s
     }
 
-    fn to_json(&self, at: &Place) -> Value {
+    fn to_json(&self, at: &Home) -> Value {
         serde_json::json!({
             "zapret_dir": at.short(&self.zapret_dir),
             "zapret2_dir": at.short(&self.zapret2_dir),
@@ -233,7 +233,7 @@ fn read_raw() -> Option<Map<String, Value>> {
 static LOCK: Mutex<()> = Mutex::new(());
 
 pub fn load() -> Settings {
-    let mut s = Settings::from_json(&read_raw().unwrap_or_default(), Place::now());
+    let mut s = Settings::from_json(&read_raw().unwrap_or_default(), Home::now());
     if let Some(d) = std::env::var_os("PIPO_ZAPRET_DIR").filter(|d| !d.is_empty()) {
         s.zapret_dir = d.to_string_lossy().into_owned();
     }
@@ -243,9 +243,9 @@ pub fn load() -> Settings {
 /// Изменить и сохранить. Ключи старой схемы (engine, strategies) при этом пропадают.
 pub fn update(f: impl FnOnce(&mut Settings)) -> Res<Settings> {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut s = Settings::from_json(&read_raw().unwrap_or_default(), Place::now());
+    let mut s = Settings::from_json(&read_raw().unwrap_or_default(), Home::now());
     f(&mut s);
-    let text = serde_json::to_string_pretty(&s.to_json(Place::now()))?;
+    let text = serde_json::to_string_pretty(&s.to_json(Home::now()))?;
     write_text_atomic(&settings_file(), &text)?;
     Ok(s)
 }
@@ -299,8 +299,8 @@ mod tests {
     use crate::core::zapret::testkit::{temp_dir, write};
 
     /// Прежняя установка: данные в профиле, наборы где угодно.
-    fn usual() -> Place {
-        Place { data: r"C:\Users\я\AppData\Local\PipoAlexey".into(), home: r"C:\Users\я\Downloads".into(), portable: false }
+    fn usual() -> Home {
+        Home { data: r"C:\Users\я\AppData\Local\PipoAlexey".into(), home: r"C:\Users\я\Downloads".into(), portable: false }
     }
 
     #[test]
@@ -321,10 +321,10 @@ mod tests {
     fn everything_in_one_folder_from_scratch() {
         let tmp = temp_dir("place");
         let (home, profile) = (tmp.join("Пипо Алексей"), tmp.join("Local"));
-        let find = |own: bool| Place::find(home.clone(), Some(profile.clone()), |_| own);
+        let find = |own: bool| Home::find(home.clone(), Some(profile.clone()), |_| own);
         // с нуля: в своей папке — рядом с exe, из «Загрузок» — как раньше
-        assert_eq!(find(true), Place { data: home.join("data"), home: home.clone(), portable: true });
-        assert_eq!(find(false), Place { data: profile.join("PipoAlexey"), home: home.clone(), portable: false });
+        assert_eq!(find(true), Home { data: home.join("data"), home: home.clone(), portable: true });
+        assert_eq!(find(false), Home { data: profile.join("PipoAlexey"), home: home.clone(), portable: false });
         // уже работали — остаёмся, где были, в какой бы папке ни лежал exe
         write(&profile.join("PipoAlexey").join("split.json"), "{}");
         assert_eq!(find(true).data, profile.join("PipoAlexey"));
@@ -337,22 +337,22 @@ mod tests {
     #[test]
     fn packs_go_beside_the_program_unless_they_are_already_somewhere() {
         let tmp = temp_dir("packs");
-        let at = Place { data: tmp.join("data"), home: tmp.clone(), portable: true };
+        let at = Home { data: tmp.join("data"), home: tmp.clone(), portable: true };
         let usual = tmp.join("Zapret").display().to_string();
-        let pack = |at: &Place| at.pack(("flowseal", &usual));
+        let pack = |at: &Home| at.pack(("flowseal", &usual));
         let beside = tmp.join("flowseal").display().to_string();
         assert_eq!(pack(&at), beside);
         write(&tmp.join("Zapret").join("service.bat"), "");
         assert_eq!(pack(&at), usual, "скачан раньше — второй раз не нужен");
         write(&tmp.join("flowseal").join("service.bat"), "");
         assert_eq!(pack(&at), beside, "поставлен рядом — чужой уже не отвлечёт");
-        assert_eq!(pack(&Place { portable: false, ..at }), usual);
+        assert_eq!(pack(&Home { portable: false, ..at }), usual);
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]
     fn whole_folder_can_be_moved() {
-        let at = |home: &str| Place { data: Path::new(home).join("data"), home: home.into(), portable: true };
+        let at = |home: &str| Home { data: Path::new(home).join("data"), home: home.into(), portable: true };
         let s = Settings {
             zapret_dir: r"D:\Пипо\flowseal".into(),
             zapret2_dir: r"C:\Zapret2".into(),
@@ -391,7 +391,7 @@ mod tests {
     #[test]
     #[ignore]
     fn live_place() {
-        let (p, s) = (Place::now(), load());
+        let (p, s) = (Home::now(), load());
         println!("данные {}\nвсё в одной папке: {}\nFlowseal {}\nkinlay0 {}", p.data.display(), p.portable, s.zapret_dir, s.zapret2_dir);
         println!("общие папки: {:?}", winutil::user_folders());
     }

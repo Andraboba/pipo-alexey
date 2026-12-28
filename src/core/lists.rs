@@ -83,8 +83,12 @@ impl Lists {
 
 /// Домен из списка, под который попадает host.
 fn find<'a>(list: &'a [String], host: &str) -> Option<&'a str> {
-    let under = |d: &&String| host.strip_suffix(d.as_str()).is_some_and(|sub| sub.is_empty() || sub.ends_with('.'));
-    list.iter().find(under).map(String::as_str)
+    list.iter().find(|d| under(host, d)).map(String::as_str)
+}
+
+/// Сам домен или его поддомен.
+pub fn under(host: &str, domain: &str) -> bool {
+    host.strip_suffix(domain).is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
 }
 
 #[cfg(test)]

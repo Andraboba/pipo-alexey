@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use super::dnscheck::{self, Answer};
 use super::lights::{self, Via};
-use super::lists::{Lists, Way};
+use super::lists::{under, Lists, Way};
 use super::net::{self, Reply};
 use super::{dnsset, gamelink, hosts, scan, split, winutil, zapret, Res};
 use crate::bail;
@@ -155,19 +155,14 @@ fn road(zdir: &Path, f: &Finding) -> Road {
         _ if way == Way::Zapret => Via::Zapret,
         _ => Via::Past,
     };
-    let own = lists.excluded(host).is_some_and(|d| d == short(host));
+    let own = lists.excluded(host).is_some_and(|d| d == split::bare(host));
     Road { via, installed: zapret::installed_strategy(zdir).is_some(), running, barred: way == Way::Direct && !own, bound: lists.bound(host) }
-}
-
-/// Что вписать в «Сплит»: правило охватывает поддомены, поэтому «www.» лишнее.
-fn short(host: &str) -> &str {
-    host.strip_prefix("www.").filter(|h| h.contains('.')).unwrap_or(host)
 }
 
 fn fixes(f: &Finding, road: &Road, dns: &dnsset::State) -> Vec<Fix> {
     let closed = match &f.cause {
         Cause::Parts(hosts) => hosts.clone(),
-        Cause::Name | Cause::Freeze => vec![short(&f.host).to_owned()],
+        Cause::Name | Cause::Freeze => vec![split::bare(&f.host).to_owned()],
         Cause::Hosts => return vec![Fix::Services],
         Cause::Dns | Cause::DnsSilent if road.via != Via::Vpn => {
             return if dns.ours {
@@ -467,7 +462,7 @@ fn resources(html: &str, host: &str) -> Vec<String> {
         let Some(url) = attribute(tag, attr) else { continue };
         let url = if url.starts_with("//") { format!("https:{url}") } else { url.to_owned() };
         let Some(h) = scan::url_hostname(&url).filter(|_| scan::url_port(&url) == Some(443)) else { continue };
-        let idle = IDLE.iter().any(|d| h.strip_suffix(d).is_some_and(|sub| sub.is_empty() || sub.ends_with('.')));
+        let idle = IDLE.iter().any(|d| under(&h, d));
         if h != host && !idle && h.contains('.') && seen.insert(h.clone()) {
             out.push(h);
         }

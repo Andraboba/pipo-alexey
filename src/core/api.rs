@@ -10,8 +10,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{RwLock, TryLockError};
 
+use super::closed::{Closed, Judged};
 use super::jobs::{self, Job, Kind, Output};
-use super::lists::{Lists, Way};
+use super::lists::{under, Lists, Way};
 use super::{
     autorun, dnscheck, dnsset, doctor, evolve, gamecheck, gamelink, hosts, lights, logfile, netwatch, places, presets, programs, scan, selfupdate,
     settings, split, suspend, tgproxy, transfer, updater, winutil, zapret, Error, Res,
@@ -174,7 +175,17 @@ fn split_resp() -> Res<(split::Snapshot, bool)> {
     if let Err(e) = zapret::refresh_command(&zdir()) {
         logfile::info(&format!("команда службы осталась прежней: {e}"));
     }
-    Ok((split::snapshot(&zdir())?, running()))
+    let snap = split::snapshot(&zdir())?;
+    forget_decided(&snap);
+    Ok((snap, running()))
+}
+
+/// Для этих сайтов уже есть правило — предлагать их больше не нужно.
+fn forget_decided(s: &split::Snapshot) {
+    let ruled = |host: &str| s.rules.iter().any(|r| r.rule.kind == "domain" && r.rule.enabled && under(host, &r.rule.value));
+    if let Err(e) = Closed::new(&zdir()).decided(ruled) {
+        logfile::info(&format!("закрытые сайты: {e}"));
+    }
 }
 
 /// Программы, которые сейчас ходят в сеть: для кого завести правило.
@@ -348,7 +359,52 @@ pub fn site_route(hosts: &[String], through: bool) -> Res<(split::Snapshot, zapr
     zapret::stop_all(false)?;
     start_repaired()?;
     zapret::settle()?;
-    Ok((split::snapshot(&z)?, zapret::status(&z)))
+    let snap = split::snapshot(&z)?;
+    forget_decided(&snap);
+    Ok((snap, zapret::status(&z)))
+}
+
+// ---------- закрытые сайты ----------
+
+/// Просить ли запрет замечать сайты, которые не открываются. Подействует после его перезапуска.
+pub fn closed_watch(on: bool) -> Res<zapret::Status> {
+    change()?;
+    let closed = Closed::new(&zdir());
+    closed.watch(on)?;
+    if let Err(e) = zapret::refresh_command(&zdir()) {
+        closed.watch(!on)?;
+        return Err(e);
+    }
+    Ok(zapret::status(&zdir()))
+}
+
+/// Проверить следующий сайт, который заметил запрет. can — сейчас можно: запрет работает и никто его не держит.
+/// → закрытые сайты, которые стоит предложить.
+pub fn closed_next(can: bool) -> Res<Vec<String>> {
+    let closed = Closed::new(&zdir());
+    if let Some(host) = can.then(|| closed.next(super::now())).flatten() {
+        closed.judged(&host, judge(&host), super::now())?;
+    }
+    Ok(closed.offers())
+}
+
+/// Больше не предлагать этот сайт. → остальные.
+pub fn closed_hide(host: &str) -> Res<Vec<String>> {
+    let closed = Closed::new(&zdir());
+    closed.hide(host)?;
+    Ok(closed.offers())
+}
+
+fn judge(host: &str) -> Judged {
+    let Ok(r) = doctor::check(&zdir(), host) else { return Judged::Works };
+    let offered = |f: &doctor::Fix| matches!(f, doctor::Fix::Cover(hosts) if hosts.iter().any(|h| h == host));
+    if r.found.cause == doctor::Cause::Offline || r.road.via == lights::Via::Vpn || !r.road.running {
+        Judged::Unclear
+    } else if !matches!(r.found.cause, doctor::Cause::Parts(_)) && r.fixes.iter().any(offered) {
+        Judged::Closed
+    } else {
+        Judged::Works
+    }
 }
 
 // ---------- TG WS Proxy ----------

@@ -9,7 +9,7 @@ use crate::core::{api, plural};
 use crate::ui::gfx::{Icon, Rect};
 use crate::ui::ui::{id, id2, Btn, Item, Ui};
 
-use super::{card, fmt, hint, intro, nets, title, GAP};
+use super::{card, closed, fmt, hint, intro, nets, title, GAP};
 
 pub const COUNTRIES: &[(&str, &str)] = &[
     ("RU", "Россия"), ("BY", "Беларусь"), ("KZ", "Казахстан"), ("UA", "Украина"), ("AM", "Армения"), ("GE", "Грузия"), ("AZ", "Азербайджан"),
@@ -88,7 +88,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         let wide = w > seg_w + note_w + b1 + b2 + sw + ui.px(40.0);
         let st = &mut app.pages.split;
         let vw = if wide { w - seg_w - note_w - b1 - b2 - 4 * ui.px(8.0) } else { w };
-        let (typed, enter) = ui.edit(id("sp-value"), Rect::new(x, y, vw, h), &mut st.value, "example.com, ссылка, 1.2.3.0/24, game.exe или целый список", true);
+        let (typed, enter) = ui.edit(id("sp-value"), Rect::new(x, y, vw, h), &mut st.value, "Сайт, подсеть, game.exe или целый список", true);
         if typed {
             st.list = split::parse_values(&st.value);
         }
@@ -133,6 +133,8 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         let about = about_list(&app.pages.split.list);
         hint(ui, x, r2.b(), w, &about) - ui.px(12.0)
     }) + gap;
+
+    y = card(app, ui, x, y, w, closed::draw) + gap;
 
     // страна и программа целиком
     y = card(app, ui, x, y, w, |app, ui, x, y, w| {

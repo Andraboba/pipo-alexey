@@ -24,6 +24,7 @@ use windows_sys::Win32::System::Services::{
     SERVICE_WIN32_OWN_PROCESS,
 };
 
+use super::closed::Closed;
 use super::programs::{self, Programs};
 use super::settings::{self, read_text, write_text_atomic};
 use super::winutil::{self, wide};
@@ -824,7 +825,7 @@ pub fn build_bin_path(zdir: &Path, strategy: &str, gf: &GameFilter) -> Res<Strin
 }
 
 fn build_bin_path_in(zdir: &Path, kdir: Option<&Path>, strategy: &str, gf: &GameFilter) -> Res<String> {
-    let args = build_args_in(zdir, kdir, strategy, gf)?;
+    let args = Closed::new(zdir).teach(build_args_in(zdir, kdir, strategy, gf)?);
     Ok(format!("\"{}\" {}", winws_exe(&pack_in(zdir, kdir, strategy)).display(), args.join(" ")))
 }
 
@@ -1147,6 +1148,8 @@ enum CommandState {
     NoYoutubeWs,
     /// программы в ней не те, что в «Сплите» и «Играх», или winws2 их больше не понимает
     OtherPrograms,
+    /// она следит за закрытыми сайтами, хотя уже не просили, или наоборот
+    OtherWatch,
 }
 
 fn command_state(zdir: &Path, kdir: Option<&Path>, strategy: &str, cmd: &str) -> CommandState {
@@ -1172,6 +1175,9 @@ fn command_state(zdir: &Path, kdir: Option<&Path>, strategy: &str, cmd: &str) ->
     let known = if programs::known_to(&pack) { Programs::read(zdir).lists() } else { Vec::new() };
     if !args.iter().filter(|a| a.starts_with("--applist=")).eq(&known) {
         return CommandState::OtherPrograms;
+    }
+    if !Closed::new(zdir).fits(&args) {
+        return CommandState::OtherWatch;
     }
     CommandState::Fine
 }
@@ -1407,6 +1413,8 @@ pub struct Status {
     pub lists_problem: Option<String>,
     /// почему не действуют правила по программам; None — действуют
     pub programs_problem: Option<String>,
+    /// запрет замечает сайты, которые не открываются
+    pub watching: bool,
 }
 
 pub fn status(zdir: &Path) -> Status {
@@ -1433,6 +1441,7 @@ pub fn status(zdir: &Path) -> Status {
         strategies,
         ipset_mode: ipset_mode(zdir),
         youtube_ws: read_youtube_ws(zdir),
+        watching: Closed::new(zdir).watching(),
     }
 }
 
@@ -2232,11 +2241,19 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% 
         let (z, k) = packs.split_once(';').map(|(z, k)| (Path::new(z), Path::new(k))).unwrap();
         let gf = GameFilter { mode: "all".into(), ..GameFilter::default() };
         let names = list_in(z, Some(k));
+        // вместе с наблюдателем за закрытыми сайтами; список для него — в стороне от чужой папки
+        let tmp = temp_dir("dry-run");
+        let watcher = Closed::at(&tmp, &tmp);
+        watcher.watch(true).unwrap();
         // по одной: две копии winws2 с одинаковым фильтром вместе не работают
         let refused: Vec<String> = names.iter().filter_map(|name| {
-            let args = build_args_in(z, Some(k), name, &gf).unwrap().join(" ");
-            let mut c = std::process::Command::new(winws_exe(&pack_in(z, Some(k), name)));
-            let out = c.raw_arg(args).arg("--dry-run").env("__COMPAT_LAYER", "RunAsInvoker").output().unwrap();
+            let args = watcher.teach(build_args_in(z, Some(k), name, &gf).unwrap());
+            assert!(watcher.fits(&args) && args.iter().any(|a| a.starts_with("--hostlist-auto=")), "{name}: наблюдателя нет");
+            let args = args.join(" ");
+            let exe = winws_exe(&pack_in(z, Some(k), name));
+            let run = || std::process::Command::new(&exe).raw_arg(&args).arg("--dry-run").env("__COMPAT_LAYER", "RunAsInvoker").output().unwrap();
+            // осечка cygwin1.dll — не ответ winws2: спрашиваем снова
+            let out = (0..3).map(|_| run()).find(|o| o.status.code() != Some(CYGWIN_NOT_LOADED)).expect("cygwin1.dll не грузится");
             let said = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
             (!out.status.success()).then(|| format!("{name}: {}", probe_tail(&said(&out.stderr), &said(&out.stdout))))
         }).collect();

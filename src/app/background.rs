@@ -38,6 +38,7 @@ impl App {
     /// Пришло свежее состояние системы, открыто окно или нет. was_vpn — работал ли VPN в прошлый раз.
     pub(super) fn on_status(&mut self, was_vpn: Option<bool>) {
         pages::lights::on_status(self);
+        pages::closed::on_status(self);
         let strategy = self.status.as_ref().and_then(|s| s.zapret.strategy.clone());
         if let Some(now) = strategy.filter(|now| self.settings.saw_strategy(now)) {
             self.save_ui(move |s| {

@@ -95,7 +95,8 @@ fn twin(profile: &[String]) -> Option<Vec<String>> {
     Some(out)
 }
 
-fn quoted(arg: String) -> String {
+/// Аргумент «ключ=значение», готовый для командной строки: кавычки нужны только значениям с пробелами.
+pub(super) fn quoted(arg: String) -> String {
     match arg.split_once('=') {
         Some((key, value)) if value.contains(' ') => format!("{key}=\"{value}\""),
         _ => arg,

@@ -121,6 +121,8 @@ pub struct App {
     pub link: pages::link::State,
     /// что сейчас работает: прежний итог виден и после того, как окно закрыли и открыли
     pub lights: pages::lights::State,
+    /// закрытые сайты, которые заметил запрет
+    pub closed: pages::closed::State,
     pub tour: Option<usize>,
     status_inflight: bool,
     /// запрет поменяли мы: состояние, снятое до этого, уже не про него
@@ -174,6 +176,7 @@ impl App {
             pages: Default::default(),
             link: Default::default(),
             lights: Default::default(),
+            closed: Default::default(),
             tour: None,
             status_inflight: false,
             epoch: 0,
@@ -716,7 +719,7 @@ fn nav(app: &mut App, ui: &mut Ui, r: Rect, collapsed: bool) {
         } else {
             ui.tooltip(key, ir, label);
         }
-        if t == Tab::Updates && has_update {
+        if (t == Tab::Updates && has_update) || (t == Tab::Split && app.closed.waiting()) {
             let (dx, dy) = if collapsed { (ir.r() - ui.px(10.0), ir.y + ui.px(9.0)) } else { (ir.r() - ui.px(14.0), ir.y + ih / 2) };
             ui.circle(dx, dy, ui.px(3.0), th.text);
         }

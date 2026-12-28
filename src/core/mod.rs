@@ -5,6 +5,7 @@
 pub mod api;
 pub mod autopilot;
 pub mod autorun;
+pub mod closed;
 pub mod dnscheck;
 pub mod dnsset;
 pub mod doctor;

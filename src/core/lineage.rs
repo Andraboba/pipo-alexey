@@ -4,6 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use super::evolve::{halves, is_hex_blob, ranked, Cand, Genome, Grader, Parents, Score, Step, CROSSING, GENES, IMPORT, MUTATION, POP, RANDOM};
+use super::scan::py_round_int;
 
 /// Откуда взялся вариант. Числа — места родителей среди вариантов.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,18 +49,15 @@ pub struct Node {
     pub born: u32,
     /// None — ещё не проверен
     pub score: Option<Score>,
+    /// winws2 с такими аргументами не запустился
+    pub refused: bool,
     pub evals: usize,
+    /// задержка соединения; None — не открылось ничего
+    pub ms: Option<u64>,
     /// место среди проверенных, 0 — лучший
     pub place: usize,
     /// поколение, после которого вылетел из круга родителей (по нынешним баллам, см. cull); None — ещё в нём
     pub out: Option<u32>,
-}
-
-impl Node {
-    /// winws2 не принял такие аргументы.
-    pub fn refused(&self) -> bool {
-        self.score.is_some() && self.evals == 0
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -121,7 +119,9 @@ impl Tree {
             birth: birth(i, c),
             born: c.born,
             score: None,
+            refused: c.invalid,
             evals: c.evals.len(),
+            ms: c.delay().map(py_round_int).filter(|ms| *ms > 0),
             place: usize::MAX,
             out: None,
         };
@@ -136,7 +136,7 @@ impl Tree {
     }
 
     pub fn best(&self) -> Option<usize> {
-        self.nodes.iter().position(|n| n.place == 0 && !n.refused())
+        self.nodes.iter().position(|n| n.place == 0 && !n.refused)
     }
 
     /// Был ли вариант среди родителей после поколения gen.
@@ -212,7 +212,12 @@ impl Tree {
         let (old_fakes, old_cut) = donors.map_or(Default::default(), |[f, c]| (genome(f).0, genome(c).1));
         let second = |half: usize| donors.is_some_and(|d| self.parents(i).1 == Some(d[half]));
         let [a, b] = pair_fakes(old_fakes, fakes);
-        let of = |(old, new), half| Part { second: second(half), ..Part::new(old, new) };
+        let of = |(old, new), half| {
+            let part = Part::new(old, new);
+            // целиком новое придумала мутация, от второго родителя тут ничего нет
+            let made_up = !part.words.is_empty() && part.words.iter().all(|(_, mark)| *mark == Mark::New);
+            Part { second: second(half) && !made_up, ..part }
+        };
         [of(a, 0), of(b, 0), of((old_cut.first(), cut.first()), 1)]
     }
 
@@ -230,12 +235,13 @@ impl Part {
 }
 
 /// Отбор: после каждого поколения в круге родителей остаются POP лучших. Баллы известны только нынешние, а по ходу
-/// поиска они менялись, и слабый теперь вариант мог успеть дать потомков: значит, до них он дожил.
+/// поиска они менялись, и слабый теперь вариант мог успеть побыть сильным. Дал потомков — до них дожил; перепроверяли —
+/// тоже: перепроверяют только лучших и не чаще раза в поколение.
 fn cull(nodes: &mut [Node]) {
     let mut circle = BTreeSet::new();
     for i in 0..nodes.len() {
         let gen = nodes[i].born;
-        if nodes[i].refused() {
+        if nodes[i].refused {
             nodes[i].out = Some(gen);
         } else if nodes[i].score.is_some() {
             circle.insert((nodes[i].place, i));
@@ -249,6 +255,8 @@ fn cull(nodes: &mut [Node]) {
     }
     for i in 0..nodes.len() {
         let born = nodes[i].born;
+        let checked = born + (nodes[i].evals as u32).saturating_sub(1);
+        nodes[i].out = nodes[i].out.map(|out| out.max(checked));
         for p in nodes[i].birth.donors().into_iter().flatten() {
             nodes[p].out = nodes[p].out.map(|out| out.max(born));
         }
@@ -484,8 +492,7 @@ mod tests {
     }
 
     fn grow(pool: &[(String, Cand)]) -> Tree {
-        let mut grader = Grader::new(vec![0.0; GOAL]);
-        pool.iter().for_each(|(_, c)| grader.see(c));
+        let grader = Grader::of(vec![0.0; GOAL], pool);
         Tree::grow(pool, &grader, pool.iter().map(|(_, c)| c.born).max().unwrap_or(0))
     }
 
@@ -518,6 +525,9 @@ mod tests {
         assert!(living[0] && !living[1] && living[22], "{living:?}");
         assert_eq!(living.iter().filter(|k| **k).count(), POP + 1);
         assert_eq!((t.nodes[0].out, t.nodes[1].out), (Some(2), Some(0)), "раз дал потомка во втором поколении, до него дожил");
+        // открыл много, а две перепроверки этого не подтвердили: два поколения он всё же был среди лучших
+        pool[3].1.evals = vec![vec![1.0; GOAL], vec![0.0; GOAL], vec![0.0; GOAL]];
+        assert_eq!(grow(&pool).nodes[3].out, Some(2));
     }
 
     #[test]
@@ -529,7 +539,7 @@ mod tests {
         waiting.1.evals.clear();
         let t = grow(&[refused, waiting]);
         assert_eq!(t.best(), None);
-        assert!(t.nodes[0].refused() && !t.nodes[1].refused());
+        assert!(t.nodes[0].refused && !t.nodes[1].refused);
         assert!(!t.alive(0, 0), "такой родителем не станет, даже если других мало");
         assert_eq!((t.nodes[1].score, t.alive(1, 0)), (None, false));
         assert_eq!(Tree::default().best(), None);
@@ -614,6 +624,9 @@ mod tests {
         assert_eq!(parts(5)[0], ("=Google -с чужим номером (2) +с чужим номером (-10000)".into(), false));
         assert_eq!(parts(5)[2], ("-в обратном порядке, -после 1-го байта и посередине имени".into(), true));
         assert_eq!(t.parts(5)[0].raw, "fake:blob=tls_google:tcp_seq=-10000");
+        // фейки обоих родителей пропали, вместо них мутация придумала свой: второму родителю он не обязан ничем
+        let made_up = [pool[1].clone(), cand("multisplit:pos=3", 5, "general", 1, None), cand("fake:blob=stun → multidisorder:pos=1,midsld", 5, "скрещивание", 2, Some([1, 0]))];
+        assert_eq!(grow(&made_up).parts(2).map(|p| p.second), [false, false, true]);
         // без сравнения: ни ушедшего, ни нового
         assert_eq!(t.genes(5).map(|p| (read(&p), p.second)), [("=Google =с чужим номером".into(), false), (String::new(), false), (String::new(), false)]);
     }

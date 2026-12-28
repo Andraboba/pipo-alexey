@@ -535,6 +535,11 @@ impl Cand {
         }
         vals.iter().sum::<f64>() / vals.len() as f64
     }
+
+    /// Задержка соединения в среднем по прогонам, мс.
+    pub fn delay(&self) -> Option<f64> {
+        (!self.ms.is_empty()).then(|| self.ms.iter().sum::<u64>() as f64 / self.ms.len() as f64)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -556,6 +561,13 @@ pub struct Grader {
 impl Grader {
     pub fn new(baseline: Vec<f64>) -> Grader {
         Grader { cap: baseline.clone(), baseline }
+    }
+
+    /// Мерка по всем вариантам поиска.
+    pub fn of(baseline: Vec<f64>, pool: &[(String, Cand)]) -> Grader {
+        let mut grader = Grader::new(baseline);
+        pool.iter().for_each(|(_, c)| grader.see(c));
+        grader
     }
 
     pub fn see(&mut self, c: &Cand) {
@@ -581,12 +593,11 @@ impl Grader {
         let fixed = b.iter().filter(|&&t| part(t) >= 1.0 - 1e-9).count();
         let helped = b.iter().filter(|&&t| part(t) > self.baseline[t] / self.cap[t] + 1e-9).count();
         let broke = ctl.iter().filter(|&&t| part(t) < 1.0 - 1e-9).count();
-        let ms = if c.ms.is_empty() { 0.0 } else { c.ms.iter().sum::<u64>() as f64 / c.ms.len() as f64 };
         // сломать открытое так же плохо, как не починить закрытое; короче лучше при равенстве;
         // задержка соединения — заметный штраф: среди одинаково чинящих выигрывает быстрая
         let fit = b.iter().map(|&t| part(t)).sum::<f64>() - ctl.iter().map(|&t| 1.0 - part(t)).sum::<f64>()
             - 0.02 * c.genome.len() as f64
-            - latency_penalty(ms);
+            - latency_penalty(c.delay().unwrap_or(0.0));
         Score { fitness: py_round(fit, 5), fixed, broke, helped }
     }
 }
@@ -862,7 +873,12 @@ impl Engine<'_, '_> {
             let c = &mut self.pool[i].1;
             c.evals.push(vals);
             c.ms.push(ms);
-            self.grader.see(&self.pool[i].1);
+            if c.evals.len() == 1 {
+                self.grader.see(&self.pool[i].1);
+            } else {
+                // перепроверка могла отменить разовую удачу; без новой мерки счёт разошёлся бы с тем, что даст файл
+                self.grader = Grader::of(std::mem::take(&mut self.grader.baseline), &self.pool);
+            }
             return;
         }
     }
@@ -897,7 +913,7 @@ impl Engine<'_, '_> {
                 code,
                 broke: s.broke,
                 evals: c.evals.len(),
-                ms: if c.ms.is_empty() { None } else { Some(py_round_int(c.ms.iter().sum::<u64>() as f64 / c.ms.len() as f64)) },
+                ms: c.delay().map(py_round_int),
                 origin: c.origin.clone(),
                 born: c.born,
                 targets: (0..self.ids.len()).map(|t| (self.ids[t].clone(), py_round(c.mean(t), 2))).collect(),
@@ -1221,10 +1237,7 @@ pub fn evolve(job: &Job, mut p: Params) -> Res<Summary> {
         e.started = e.now() - st.elapsed;
         job.say(format!("Продолжаю: поколение {}, проверено {} вариантов", e.gen, e.pool.len()));
     }
-    for i in 0..e.pool.len() {
-        let c = &e.pool[i].1;
-        e.grader.see(c);
-    }
+    e.grader = Grader::of(std::mem::take(&mut e.grader.baseline), &e.pool);
     e.t_begin = e.now();
     e.run()?;
     Ok(e.last)
@@ -1319,8 +1332,7 @@ fn apart(a: &[Step], b: &[Step]) -> bool {
 fn revived(st: &State) -> (Vec<(String, Cand)>, Grader) {
     let ids: Vec<String> = st.baseline.0.iter().map(|(id, _)| id.clone()).collect();
     let pool = revive(&st.pool, &ids, |_| true);
-    let mut grader = Grader::new(st.baseline.0.iter().map(|(_, v)| *v).collect());
-    pool.iter().for_each(|(_, c)| grader.see(c));
+    let grader = Grader::of(st.baseline.0.iter().map(|(_, v)| *v).collect(), &pool);
     (pool, grader)
 }
 
@@ -2226,6 +2238,24 @@ mod tests {
         // готовые, потомки и перепроверка лучших
         assert!([(false, false), (false, true), (true, false)].iter().all(|kind| seen.contains(kind)), "{seen:?}");
         assert_eq!((done.tree.testing, done.phase.as_str(), j.lock().progress), (None, "done", Some(1.0)));
+    }
+
+    #[test]
+    fn luck_that_did_not_repeat_is_forgotten() {
+        // второй закрытый сайт открылся один раз за весь поиск, у пятого варианта
+        let mut n = 0;
+        let lucky = move |g: &[Step]| {
+            n += 1;
+            let (mut res, ms) = toy_dpi(g)?;
+            res.insert("blocked2".into(), if n == 5 { 1.0 } else { 0.0 });
+            Some((res, ms))
+        };
+        let mut p = params(lucky, 3, Some(200));
+        p.stop_when_ideal = false;
+        let st = saved_by(p);
+        let told = st.summary.as_ref().unwrap();
+        assert_eq!((told.blocked_count, &told.dead), (1, &strs(&["blocked2"])));
+        assert_eq!(last_of(&st).unwrap().tree.goal, 1);
     }
 
     #[test]

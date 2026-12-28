@@ -785,12 +785,17 @@ pub fn lat_of(results: &BTreeMap<String, CheckRes>) -> u64 {
     slow_ms(results.values().filter(|r| r.points() > 0.0).filter_map(|r| r.lat))
 }
 
-/// «соединение 312 мс». Дольше HELLO_TIMEOUT_MS браузерного ответа не ждём, точного числа там нет.
+/// «соединение 312 мс»
 pub fn lat_text(ms: u64) -> String {
+    format!("соединение {}", lat_short(ms))
+}
+
+/// «312 мс». Дольше HELLO_TIMEOUT_MS браузерного ответа не ждём, точного числа там нет.
+pub fn lat_short(ms: u64) -> String {
     if ms >= HELLO_TIMEOUT_MS {
-        format!("соединение дольше {} с", HELLO_TIMEOUT_MS / 1000)
+        format!("дольше {} с", HELLO_TIMEOUT_MS / 1000)
     } else {
-        format!("соединение {ms} мс")
+        format!("{ms} мс")
     }
 }
 

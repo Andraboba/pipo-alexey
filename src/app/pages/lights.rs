@@ -153,7 +153,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let (scene, filter) = app.status.as_ref().map(|s| (s.scene, s.zapret.game_filter.mode.as_str())).unwrap_or_default();
     let note = if app.restart_needed {
         "Запрет работает со старыми настройками. Перезапустите его, и проверю заново"
-    } else if scene.vpn {
+    } else if scene.opened_by_vpn() {
         "Включён VPN. Справляется ли запрет, проверю, когда выключите VPN"
     } else if scene.proxy {
         "В Windows включён прокси: браузер ходит через него, а эта проверка мимо"
@@ -462,7 +462,7 @@ mod tests {
     use crate::core::gamelink::{Cover, Flow, Server, Setup};
     use std::time::Duration;
 
-    const OFF: Scene = Scene { winws: None, cards: [Some(1); 3], vpn: false, proxy: false };
+    const OFF: Scene = Scene { winws: None, cards: [Some(1); 3], vpn: false, work: false, proxy: false };
 
     /// Запрет работает с этой секунды.
     fn zapret(pid: u32, since: u64) -> Scene {

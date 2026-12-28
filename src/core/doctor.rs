@@ -14,7 +14,7 @@ use super::dnscheck::{self, Answer};
 use super::lights::{self, Via};
 use super::lists::{under, Lists, Way};
 use super::net::{self, Reply};
-use super::{dnsset, gamelink, hosts, scan, split, winutil, zapret, Res};
+use super::{dnsset, hosts, scan, split, vpns, winutil, zapret, Res};
 use crate::bail;
 
 /// Почему сайт не открывается.
@@ -148,8 +148,8 @@ fn road(zdir: &Path, f: &Finding) -> Road {
     let running = zapret::winws_running();
     let via = match ip {
         // адреса нет — смотрим, куда Windows отправила бы любой другой сайт
-        Some(IpAddr::V4(ip)) if gamelink::through_vpn(ip) => Via::Vpn,
-        None if lights::Scene::now().vpn => Via::Vpn,
+        Some(IpAddr::V4(ip)) if vpns::opens(ip) => Via::Vpn,
+        None if lights::Scene::now().opened_by_vpn() => Via::Vpn,
         _ if !running => Via::Direct,
         _ if way == Way::Zapret => Via::Zapret,
         _ => Via::Past,

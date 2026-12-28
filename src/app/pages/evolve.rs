@@ -11,7 +11,7 @@ use crate::ui::gfx::{Icon, Rect};
 use crate::ui::ui::{id, id2, set_clipboard, Btn, Ui};
 
 use super::scan::target_picker;
-use super::{card, cols2, hint, intro, job_console, lineage, plural, title, two_cols, Row, GAP};
+use super::{card, cols2, hint, intro, job_console, lineage, plural, title, two_cols, vpn_kind, Row, GAP};
 
 const DPI_SUITE_SIZE: usize = 36;
 
@@ -404,8 +404,14 @@ fn progress(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summary, j
         ui.text(x, y + ui.lh(fb), fs, th.faint, l);
     }
     y = row.bottom() + ui.px(8.0);
-    if job.is_some() && app.opened_by_vpn() {
-        y += ui.px(4.0) + ui.para(x, y + ui.px(4.0), w, ui.font(14.0, false), th.text, "Включён VPN, через него открыто всё. Поиск ждёт, пока вы его выключите") + ui.px(8.0);
+    let vpn = app.status.as_ref().filter(|s| job.is_some() && s.scene.opened_by_vpn()).map(|s| s.vpn.clone());
+    if let Some(vpn) = vpn {
+        let f = ui.font(14.0, false);
+        y += ui.px(4.0);
+        y += ui.para(x, y, w, f, th.text, "Включён VPN, через него открыто всё. Поиск ждёт, пока вы его выключите. Если VPN рабочий, отметьте это") + ui.px(8.0);
+        if let Some(vpn) = vpn {
+            y = vpn_kind(app, ui, x, y, &vpn, true).b() + ui.px(8.0);
+        }
     }
     if !res.blocked.is_empty() || !res.dead.is_empty() {
         y = target_names(app, ui, x, y + ui.px(4.0), w, res);

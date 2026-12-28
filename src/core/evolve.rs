@@ -28,7 +28,7 @@ use serde::ser::{SerializeMap, SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::jobs::{Job, Output};
-use super::lights::opened_by_vpn;
+use super::lights::Scene;
 use super::lineage::Tree;
 use super::scan::{self, latency_penalty, py_round, py_round_int, CheckRes, Target};
 use super::{settings, split, suspend, winutil, zapret, Error, Res, Rng};
@@ -1584,7 +1584,7 @@ pub fn run_evolve(job: &Job, zdir: &Path, targets: Vec<Target>, hours: f64, resu
         p.state = state.take();
         // winws2 уже остановлен — проверяем голый интернет
         p.net_ok = Some(Box::new(move || scan::check_all(c_ref, p_ref).values().any(|r| r.score > 0.0)));
-        p.vpn = Box::new(opened_by_vpn);
+        p.vpn = Box::new(|| Scene::now().opened_by_vpn());
         p.save = Some(Box::new(move |text: &str| settings::write_text_atomic(&file, text)));
         p.domains = custom_domains(&targets);
         p.blobs = Some(available_blobs(&kdir));

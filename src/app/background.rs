@@ -5,6 +5,7 @@ use std::time::Duration;
 use super::{pages, App, Tab};
 use crate::core::autopilot::{Event, Sight};
 use crate::core::jobs::{self, Kind};
+use crate::core::vpns::Vpn;
 use crate::core::{api, logfile, updater};
 
 /// О чём сказать, даже когда окна не видно.
@@ -39,6 +40,11 @@ impl App {
     pub(super) fn on_status(&mut self, was_vpn: Option<bool>) {
         pages::lights::on_status(self);
         pages::closed::on_status(self);
+        if let Some(vpn) = self.status.as_ref().and_then(|s| s.vpn.clone()).filter(|v| self.settings.vpns.saw(v)) {
+            self.save_ui(move |s| {
+                s.vpns.saw(&vpn);
+            });
+        }
         let strategy = self.status.as_ref().and_then(|s| s.zapret.strategy.clone());
         if let Some(now) = strategy.filter(|now| self.settings.saw_strategy(now)) {
             self.save_ui(move |s| {
@@ -46,14 +52,13 @@ impl App {
             });
         }
         let Some(s) = &self.status else { return };
-        let work = self.beside_work_vpn();
+        let work = s.scene.work;
         if was_vpn.is_some_and(|was| was != s.scene.vpn) {
             logfile::info(if work { "Рабочий VPN включился" } else if s.scene.vpn { "VPN включился" } else { "VPN выключился" });
         }
         let on = s.zapret.service.as_deref() == Some("running") || s.zapret.winws_running;
         let sight = Sight {
-            vpn: s.scene.vpn,
-            work,
+            vpn: s.scene.opened_by_vpn(),
             running: s.zapret.service.as_ref().map(|_| on),
             busy: self.job_running() || self.zapret_busy(),
             follow: self.settings.vpn_switch && s.admin,
@@ -69,45 +74,20 @@ impl App {
         }
         match event {
             Some(Event::Strategy(name)) => self.use_strategy(name),
-            Some(Event::Start) => self.switch(api::ZAction::Start, "VPN выключен, запрет снова работает"),
+            Some(Event::Start) => self.switch(api::ZAction::Start, if work { "VPN рабочий, запрет снова работает" } else { "VPN выключен, запрет снова работает" }),
             Some(Event::Stop) => self.switch(api::ZAction::Stop, "VPN включён, запрет выключен"),
-            Some(Event::Work(on)) => self.work_vpn(on),
             Some(Event::Died) => self.announce(Tab::Panel, "Запрет остановился. Запустить его снова можно на «Пульте»", true),
             None => {}
         }
         self.look_for_updates();
     }
 
-    /// Включён VPN, при котором запрет просили не выключать.
-    pub fn beside_work_vpn(&self) -> bool {
-        self.status.as_ref().is_some_and(|s| s.scene.work_vpn(&self.settings.work_vpns))
-    }
-
-    /// Включён VPN, через который открыто всё.
-    pub fn opened_by_vpn(&self) -> bool {
-        self.status.as_ref().is_some_and(|s| s.scene.opened_by_vpn(&self.settings.work_vpns))
-    }
-
-    fn vpn_id(&self) -> Option<String> {
-        self.status.as_ref()?.scene.vpn_id()
-    }
-
-    /// При нынешнем VPN запрет запустили сами: значит, без запрета он не справляется. on: false — сами остановили.
-    fn work_vpn(&mut self, on: bool) {
-        const KEEP: usize = 20;
-        let Some(id) = self.vpn_id() else { return };
-        let mut all = self.settings.work_vpns.clone();
-        all.retain(|v| *v != id);
-        if on {
-            all.insert(0, id);
-            all.truncate(KEEP);
-        }
-        self.settings.work_vpns = all.clone();
-        self.save_ui(move |s| s.work_vpns = all);
-        self.toast(if on {
-            "Запомнил: при этом VPN запрет не выключаю. Передумаете — остановите его, пока VPN включён"
-        } else {
-            "При этом VPN снова буду выключать запрет"
+    /// Пользователь сказал, рабочий ли этот VPN.
+    pub fn mark_vpn(&mut self, vpn: Vpn, work: bool) {
+        self.settings.vpns.mark(&vpn, work);
+        self.run("vpn-mark", move || api::vpn_mark(&vpn, work), |app, s| {
+            app.settings = s;
+            app.refresh_status(); // запрет подстроится, а проверки «Пульта» начнутся заново
         });
     }
 
@@ -186,7 +166,7 @@ impl App {
         let mut out = vec!["Пипо Алексей".to_string()];
         if let Some(s) = &self.status {
             let v = super::zapret_view(&s.zapret);
-            let vpn = self.settings.vpn_switch && s.scene.vpn && !v.on && s.zapret.service.is_some();
+            let vpn = self.settings.vpn_switch && s.scene.opened_by_vpn() && !v.on && s.zapret.service.is_some();
             out.push(match self.job.as_ref().filter(|_| self.job_running()) {
                 Some(j) => format!("Идёт {}", j.kind().busy_name()),
                 None if vpn => "Запрет выключен: работает VPN".into(),

@@ -14,7 +14,7 @@ use super::lists::{Lists, Way};
 use super::jobs::{Job, Output};
 use super::settings::read_text;
 use super::winutil::{self, NetCard};
-use super::{dnscheck, zapret, Res};
+use super::{dnscheck, vpns, zapret, Res};
 use crate::bail;
 
 /// Маяки Amazon GameLift: стоят для того, чтобы игры мерили до них пинг, и возвращают любой пакет как есть.
@@ -226,7 +226,7 @@ pub fn run(zdir: &Path, job: &Job) -> Res<Output> {
     Ok(r.map_or(Output::Nothing, |r| Output::GameLink(Arc::new(r))))
 }
 
-/// То же той дорогой, какой игры идут сейчас: включён VPN — через него, и vpn в отчёте говорит об этом.
+/// То же той дорогой, какой игры идут сейчас: включён VPN — через него, и vpn в отчёте говорит об этом. Рабочий не в счёт.
 /// go_on — проверять ли дальше; None — остановили, не начав.
 pub fn run_as_is(zdir: &Path, go_on: &dyn Fn() -> bool) -> Res<Option<Report>> {
     check(zdir, false, go_on, &|_| ())
@@ -247,7 +247,7 @@ fn check(zdir: &Path, past_vpn: bool, go_on: &dyn Fn() -> bool, show: &dyn Fn(Re
     };
     let road = past_vpn.then(|| exit(&winutil::cards_to(first), winutil::card_for(first)));
     let (from, vpn) = match road {
-        None => (Ipv4Addr::UNSPECIFIED, through_vpn(first)), // какой ходят игры, такой и проверяем
+        None => (Ipv4Addr::UNSPECIFIED, vpns::opens(first)), // какой ходят игры, такой и проверяем
         Some(None) => bail!("не нашлось сетевой карты с выходом в интернет. Если включён VPN, выключите его и повторите"),
         Some(Some(Exit::Past(ip))) => (ip, true),
         Some(Some(Exit::Dialup(ip))) if answers(ip) => (ip, true),

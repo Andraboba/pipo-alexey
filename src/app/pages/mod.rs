@@ -17,8 +17,9 @@ mod telegram;
 mod updates;
 
 use crate::core::jobs::Job;
+use crate::core::vpns::Vpn;
 use crate::ui::gfx::{Color, Rect};
-use crate::ui::ui::Ui;
+use crate::ui::ui::{id, id2, Ui};
 
 use super::{App, Tab};
 
@@ -295,6 +296,18 @@ impl Row {
         self.y + self.h
     }
 }
+
+/// Для чего этот VPN: выбирает пользователь. → где стоит переключатель
+pub fn vpn_kind(app: &mut App, ui: &mut Ui, x: i32, y: i32, vpn: &Vpn, small: bool) -> Rect {
+    let now = if app.settings.vpns.is_work(vpn) { "work" } else { "net" };
+    let (r, v) = ui.seg_sized(id2(id("vpn-kind"), &vpn.id), x, y, &VPN_KINDS, now, true, small);
+    if let Some(v) = v {
+        app.mark_vpn(vpn.clone(), v == "work");
+    }
+    r
+}
+
+pub const VPN_KINDS: [(&str, &str); 2] = [("net", "Для выхода в сеть"), ("work", "Рабочий")];
 
 /// Кнопка в ряду.
 pub fn row_btn(ui: &mut Ui, row: &mut Row, key: crate::ui::ui::Id, label: &str, kind: crate::ui::ui::Btn, enabled: bool) -> bool {

@@ -1,12 +1,13 @@
 //! «Настройки»: работа в фоне, папки запрета и прокси, тема, масштаб, гайд, версия.
 
 use crate::app::App;
+use crate::core::vpns::Vpn;
 use crate::core::{api, settings};
 use crate::ui::gfx::Rect;
 use crate::ui::theme;
 use crate::ui::ui::{id, Btn, Ui};
 
-use super::{card, hint, intro, kv, label, row_btn, title, Row, GAP};
+use super::{card, hint, intro, kv, label, row_btn, title, vpn_kind, Row, GAP, VPN_KINDS};
 
 #[derive(Default)]
 pub struct State {
@@ -79,10 +80,11 @@ fn background(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         });
     }
     let (y, v) = option(ui, x, y, w, "s-vpn", app.settings.vpn_switch, admin, VPN_SWITCH,
-        "VPN включился — запрет выключится, VPN выключился — запустится снова: вместе они мешают друг другу. Рабочий VPN, который ведёт только к серверам компании, не в счёт. Если он забирает весь трафик, запустите при нём запрет, и я запомню, что выключать не надо. Работает, пока программа запущена, хотя бы в трее");
+        "VPN включился — запрет выключится, VPN выключился — запустится снова: вместе они мешают друг другу. При рабочем VPN запрет остаётся: закрытых сайтов такой VPN не открывает. Работает, пока программа запущена, хотя бы в трее");
     if let Some(on) = v {
         follow_vpn(app, on);
     }
+    let y = known_vpns(app, ui, x, y, w);
     let (y, v) = option(ui, x, y, w, "s-nets", app.settings.by_network, admin, "Своя стратегия для каждой сети", &by_network(app));
     if let Some(on) = v {
         app.settings.by_network = on;
@@ -96,6 +98,34 @@ fn background(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         app.save_ui(move |s| s.notify = on);
     }
     y - ui.px(20.0)
+}
+
+/// Какие VPN здесь включали и для чего каждый.
+fn known_vpns(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
+    let all: Vec<Vpn> = app.settings.vpns.all().iter().map(|k| k.vpn.clone()).collect();
+    let now = app.status.as_ref().and_then(|s| s.vpn.as_ref()).map(|v| v.id.clone());
+    let (f, fs, gap) = (ui.font(14.0, false), ui.font(12.0, false), ui.px(12.0));
+    let kind_w = VPN_KINDS.iter().map(|(_, l)| ui.tw(fs, l) + ui.px(16.0)).sum::<i32>() + ui.px(6.0);
+    let mut y = y - ui.px(8.0);
+    for vpn in &all {
+        let wide = w - kind_w - gap >= ui.px(220.0); // тесно — выбор под именем
+        let name_w = if wide { w - kind_w - gap } else { w };
+        let on = if now.as_ref() == Some(&vpn.id) { "включён" } else { "" };
+        let on_w = if on.is_empty() { 0 } else { ui.tw(fs, on) + gap };
+        let (row_h, lh) = (ui.px(32.0), ui.lh(f));
+        let ty = if wide { y + (row_h - lh) / 2 } else { y };
+        let tw = ui.tw(f, vpn.name()).min(name_w - on_w);
+        ui.text_fit(x, ty, tw, f, ui.th.text, vpn.name());
+        ui.text(x + tw + gap, ty + (lh - ui.lh(fs)) / 2, fs, ui.th.faint, on);
+        let (kx, ky) = if wide { (x + w - kind_w, y) } else { (x, y + lh + ui.px(6.0)) };
+        y = vpn_kind(app, ui, kx, ky, vpn, true).b() + ui.px(8.0);
+    }
+    let about = if all.is_empty() {
+        "Включите VPN, и он появится здесь: отметите, рабочий он или для выхода в сеть"
+    } else {
+        "VPN, который ведёт только к серверам компании, здесь не появится: запрету он не мешает"
+    };
+    hint(ui, x, y - ui.px(4.0), w, about) + ui.px(8.0)
 }
 
 pub const VPN_SWITCH: &str = "Переключать запрет вслед за VPN";

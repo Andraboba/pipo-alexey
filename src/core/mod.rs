@@ -34,6 +34,7 @@ pub mod suspend;
 pub mod tgproxy;
 pub mod transfer;
 pub mod updater;
+pub mod vpns;
 pub mod winutil;
 pub mod zapret;
 

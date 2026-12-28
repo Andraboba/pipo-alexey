@@ -748,14 +748,29 @@ pub fn cards_to(ip: Ipv4Addr) -> Vec<NetCard> {
     cards
 }
 
-/// Постоянный номер карты: порядковый у неё может смениться.
-pub fn card_id(index: u32) -> Option<u128> {
+/// Как Windows отличает сетевую карту от других.
+pub struct CardName {
+    /// постоянный номер: порядковый у карты может смениться
+    pub id: u128,
+    /// «happ-tun», «Ethernet 3»
+    pub alias: String,
+    /// «WireGuard Tunnel», «TAP-Windows Adapter V9»
+    pub driver: String,
+}
+
+pub fn card_name(index: u32) -> Option<CardName> {
     let mut row = MIB_IF_ROW2 { InterfaceIndex: index, ..Default::default() };
     if unsafe { GetIfEntry2(&mut row) } != ERROR_SUCCESS {
         return None;
     }
     let g = row.InterfaceGuid;
-    Some((u128::from(g.data1) << 96) | (u128::from(g.data2) << 80) | (u128::from(g.data3) << 64) | u128::from(u64::from_be_bytes(g.data4)))
+    let id = (u128::from(g.data1) << 96) | (u128::from(g.data2) << 80) | (u128::from(g.data3) << 64) | u128::from(u64::from_be_bytes(g.data4));
+    Some(CardName { id, alias: until_nul(&row.Alias), driver: until_nul(&row.Description) })
+}
+
+/// Текст в буфере Windows кончается нулём, дальше мусор.
+fn until_nul(w: &[u16]) -> String {
+    String::from_utf16_lossy(w.split(|c| *c == 0).next().unwrap_or_default())
 }
 
 /// Номер карты, через которую Windows сама отправит пакет к адресу.
@@ -778,7 +793,7 @@ pub fn dialups() -> Vec<String> {
     };
     let name = |c: &RASCONNW| {
         let name = c.szDeviceName;
-        String::from_utf16_lossy(name.split(|c| *c == 0).next().unwrap_or_default())
+        until_nul(&name)
     };
     all.iter().take(if ok { count as usize } else { 0 }).map(name).collect()
 }

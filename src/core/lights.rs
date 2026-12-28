@@ -14,7 +14,7 @@ use super::evolve::CONTROLS;
 use super::gamelink::{self, Cover};
 use super::lists::{Lists, Way};
 use super::scan::{self, CheckRes, Target};
-use super::{net, settings, winutil, zapret};
+use super::{net, vpns, winutil, zapret};
 
 /// Больше своих сайтов не держим: каждый проверяется при всяком переключении запрета и VPN.
 pub const SITES_MAX: usize = 6;
@@ -90,6 +90,8 @@ pub struct Scene {
     pub cards: [Option<u32>; 3],
     /// всё идёт через VPN
     pub vpn: bool,
+    /// и он рабочий: закрытое провайдером при нём так и закрыто, а запрет нужен как обычно
+    pub work: bool,
     /// системный прокси: браузер ходит через него, а проверка мимо
     pub proxy: bool,
 }
@@ -98,27 +100,20 @@ impl Scene {
     pub fn now() -> Scene {
         let ours = |name: &str| zapret::PROCESSES.iter().any(|exe| exe.eq_ignore_ascii_case(name));
         let winws = winutil::processes().into_iter().filter(|(_, name)| ours(name));
+        let cards = WHERE.map(winutil::card_for);
+        let vpn = WHERE.into_iter().all(gamelink::through_vpn);
         Scene {
             winws: winws.map(|(pid, _)| (pid, winutil::process_started(pid).unwrap_or(0))).max_by_key(|w| w.1),
-            cards: WHERE.map(winutil::card_for),
-            vpn: WHERE.into_iter().all(gamelink::through_vpn),
+            cards,
+            vpn,
+            work: vpn && vpns::is_work(cards[0]),
             proxy: system_proxy(),
         }
     }
 
-    /// Через какой VPN всё идёт: он узнаётся и после переподключения.
-    pub fn vpn_id(&self) -> Option<String> {
-        Some(format!("{:032x}", winutil::card_id(self.cards[0].filter(|_| self.vpn)?)?))
-    }
-
-    /// Включён рабочий VPN (work — их список): закрытое провайдером при нём так и закрыто, и запрет нужен.
-    pub fn work_vpn(&self, work: &[String]) -> bool {
-        self.vpn_id().is_some_and(|id| work.contains(&id))
-    }
-
-    /// VPN открывает и то, что закрыл провайдер: замеры при нём ничего не скажут о стратегиях.
-    pub fn opened_by_vpn(&self, work: &[String]) -> bool {
-        self.vpn && !self.work_vpn(work)
+    /// Включён VPN, который сам открывает закрытое: запрет при нём не нужен, а замеры ничего не скажут о стратегиях.
+    pub fn opened_by_vpn(&self) -> bool {
+        self.vpn && !self.work
     }
 
     /// Работающий запрет запустили не раньше этого времени.
@@ -131,11 +126,6 @@ impl Scene {
         let age = |since: u64| now - since as f64 / 1000.0;
         self.winws.is_some_and(|(_, since)| (0.0..3.0).contains(&age(since)))
     }
-}
-
-/// Включён ли сейчас VPN, при котором подбирать стратегию не по чему.
-pub fn opened_by_vpn() -> bool {
-    Scene::now().opened_by_vpn(&settings::load().work_vpns)
 }
 
 /// Адреса YouTube, Discord и Amazon: ничего туда не шлём, только смотрим дорогу.
@@ -215,7 +205,7 @@ fn via(zdir: &Path, parts: &[Part], with: Scene, got: &Got) -> Option<Via> {
     let parts = decisive(parts, got);
     let ip = |p: &Part| (p.host.as_str(), 443).to_socket_addrs().ok()?.map(|a| a.ip()).find(IpAddr::is_ipv4);
     let ips: Vec<Option<IpAddr>> = parts.iter().map(ip).collect();
-    if ips.iter().flatten().any(|ip| matches!(ip, IpAddr::V4(ip) if gamelink::through_vpn(*ip))) {
+    if ips.iter().flatten().any(|ip| matches!(ip, IpAddr::V4(ip) if vpns::opens(*ip))) {
         return Some(Via::Vpn);
     }
     if with.winws.is_none() {
@@ -405,17 +395,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn work_vpn_opens_nothing() {
-        let off = Scene { cards: Scene::now().cards, ..Default::default() };
-        let on = Scene { vpn: true, ..off };
-        assert!(!off.opened_by_vpn(&[]) && on.opened_by_vpn(&[]) && on.opened_by_vpn(&["другой".into()]));
-        if let Some(id) = on.vpn_id() {
-            let marked = [id];
-            assert!(on.work_vpn(&marked) && !on.opened_by_vpn(&marked));
-        }
-    }
-
     /// Обстановка не должна меняться сама по себе: итоги сбрасывались бы каждые три секунды.
     #[test]
     fn scene_holds_still() {
@@ -428,7 +407,7 @@ mod tests {
     fn live_check() {
         let t = std::time::Instant::now();
         let with = Scene::now();
-        println!("карты {:?}, VPN {:?}, прокси {}, запрет {}, узнать всё это — {} мс", with.cards, with.vpn_id(), with.proxy, with.winws.is_some(), t.elapsed().as_millis());
+        println!("карты {:?}, VPN {:?}, рабочий {}, прокси {}, запрет {}, узнать всё это — {} мс", with.cards, with.cards[0].filter(|_| with.vpn).and_then(vpns::Vpn::of).map(|v| v.name().to_owned()), with.work, with.proxy, with.winws.is_some(), t.elapsed().as_millis());
         std::thread::scope(|s| {
             for what in [What::Youtube, What::Discord, What::Games, What::Site("store.steampowered.com".into())] {
                 s.spawn(move || {

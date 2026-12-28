@@ -440,7 +440,7 @@ impl App {
 }
 
 fn same_status(a: &api::Status, b: &api::Status) -> bool {
-    a.admin == b.admin && a.zapret == b.zapret && a.tg == b.tg && a.scene == b.scene && a.network == b.network
+    a.admin == b.admin && a.zapret == b.zapret && a.tg == b.tg && a.scene == b.scene && a.vpn == b.vpn && a.network == b.network
 }
 
 // ---------- человеческое состояние ----------

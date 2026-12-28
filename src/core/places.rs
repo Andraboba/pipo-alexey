@@ -19,7 +19,7 @@ pub struct Network {
 
 /// Сеть провайдера, даже если всё идёт через VPN. None — компьютер ни к чему не подключён или Windows не знает эту сеть.
 pub fn network() -> Option<Network> {
-    let card = winutil::card_id(gamelink::own_card(Ipv4Addr::new(8, 8, 8, 8))?.index)?;
+    let card = winutil::card_name(gamelink::own_card(Ipv4Addr::new(8, 8, 8, 8))?.index)?.id;
     winutil::with_com(|| unsafe { network_of(card) }).ok().flatten()
 }
 

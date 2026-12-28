@@ -13,6 +13,7 @@ use std::sync::{RwLock, TryLockError};
 use super::closed::{Closed, Judged};
 use super::jobs::{self, Job, Kind, Output};
 use super::lists::{under, Lists, Way};
+use super::vpns::Vpn;
 use super::{
     autorun, dnscheck, dnsset, doctor, evolve, firewall, gamecheck, gamelink, hosts, lights, logfile, netwatch, places, presets, programs, scan, selfupdate,
     settings, split, suspend, tgproxy, transfer, updater, winutil, zapret, Error, Res,
@@ -28,14 +29,23 @@ pub struct Status {
     pub tg: tgproxy::Status,
     /// от чего зависит светофор «Пульта»
     pub scene: lights::Scene,
+    /// VPN, через который сейчас всё идёт
+    pub vpn: Option<Vpn>,
     /// сеть, к которой подключён компьютер
     pub network: Option<places::Network>,
 }
 
 /// Состояние запрета и прокси. Обращается к службам и диску — не из потока окна.
 pub fn status() -> Status {
-    let z = settings::zapret_dir();
-    Status { admin: winutil::is_admin(), zapret: zapret::status(&z), tg: tgproxy::status(), scene: lights::Scene::now(), network: places::network() }
+    let (z, scene) = (settings::zapret_dir(), lights::Scene::now());
+    let vpn = scene.cards[0].filter(|_| scene.vpn).and_then(Vpn::of);
+    Status { admin: winutil::is_admin(), zapret: zapret::status(&z), tg: tgproxy::status(), scene, vpn, network: places::network() }
+}
+
+/// Отметить, рабочий ли это VPN.
+pub fn vpn_mark(vpn: &Vpn, work: bool) -> Res<settings::Settings> {
+    logfile::info(if work { "VPN отмечен рабочим" } else { "VPN отмечен как VPN для выхода в сеть" });
+    settings::update(|s| s.vpns.mark(vpn, work))
 }
 
 /// Что на самом деле работает сейчас. Только проверяет: ни прав, ни отсутствия задач не нужно.
@@ -361,7 +371,7 @@ pub fn site_route(hosts: &[String], through: bool) -> Res<(split::Snapshot, zapr
     if !new.is_empty() {
         split::add_rules(&z, &new, route, "не открывался")?;
     }
-    if was.winws_running || !lights::Scene::now().vpn {
+    if was.winws_running || !lights::Scene::now().opened_by_vpn() {
         start_anew()?;
     }
     let snap = split::snapshot(&z)?;
@@ -573,8 +583,8 @@ fn scan_targets(z: &Path, ids: &[String], custom: &str, dpi: bool) -> Res<Vec<sc
 
 /// Через VPN открыто всё, и стратегии при нём не отличить одну от другой.
 pub fn without_vpn() -> Res<()> {
-    if lights::opened_by_vpn() {
-        bail!("Сейчас включён VPN, через него открыто всё, и стратегии не отличить одну от другой. Выключите его и попробуйте снова");
+    if lights::Scene::now().opened_by_vpn() {
+        bail!("Сейчас включён VPN, через него открыто всё, и стратегии не отличить одну от другой. Выключите его, а если он рабочий, отметьте это на «Пульте»");
     }
     Ok(())
 }
@@ -867,7 +877,7 @@ pub fn on_start() {
         z.strategy.as_deref().unwrap_or("нет"),
         z.ipset_mode,
         z.game_filter.mode,
-        if s.scene.vpn { "включён" } else { "нет" },
+        if s.scene.opened_by_vpn() { "включён" } else if s.scene.vpn { "включён рабочий" } else { "нет" },
     ));
     selfupdate::clean_up();
     if s.admin {

@@ -9,6 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use serde_json::{Map, Value};
 
 use super::places::Places;
+use super::vpns::Vpns;
 use super::{winutil, Error, Res};
 use crate::bail;
 
@@ -106,8 +107,8 @@ pub struct Settings {
     pub ui_nav_collapsed: bool,
     /// выключать запрет, когда включается VPN, и включать обратно
     pub vpn_switch: bool,
-    /// кроме этих: рабочие, закрытых сайтов они не открывают. Последний — первый
-    pub work_vpns: Vec<String>,
+    /// какие VPN включали и какой из них рабочий: при нём запрет не выключаем
+    pub vpns: Vpns,
     /// уведомления Windows, когда окна не видно
     pub notify: bool,
     /// своя стратегия для каждой сети и сами сети
@@ -133,7 +134,7 @@ impl Default for Settings {
             ui_tour_done: false,
             ui_nav_collapsed: false,
             vpn_switch: false,
-            work_vpns: Vec::new(),
+            vpns: Vpns::default(),
             notify: true,
             by_network: false,
             places: Places::default(),
@@ -173,9 +174,9 @@ impl Settings {
             *field = raw.get(key).and_then(Value::as_bool).unwrap_or(*field);
         }
         s.places = raw.get("places").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        s.vpns = raw.get("vpns").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
         (s.strategy, s.strategy_before) = (str_of("strategy"), str_of("strategy_before"));
         let list = |k: &str| raw.get(k).and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(str::to_owned).collect());
-        s.work_vpns = list("work_vpns").unwrap_or_default();
         s.sites = list("sites").unwrap_or(s.sites);
         s.told = list("told").unwrap_or_default();
         s
@@ -191,7 +192,7 @@ impl Settings {
             "ui_tour_done": self.ui_tour_done,
             "ui_nav_collapsed": self.ui_nav_collapsed,
             "vpn_switch": self.vpn_switch,
-            "work_vpns": self.work_vpns,
+            "vpns": self.vpns,
             "notify": self.notify,
             "by_network": self.by_network,
             "places": self.places,
@@ -473,6 +474,8 @@ mod tests {
     fn everything_survives_saving() {
         let mut places = Places::default();
         places.look(&super::super::places::Network { id: "1".into(), name: "Дом".into() }, "general (ALT4)");
+        let mut vpns = Vpns::default();
+        vpns.mark(&super::super::vpns::Vpn { id: "2".into(), alias: "work".into(), driver: "WireGuard Tunnel".into() }, true);
         let s = Settings {
             zapret_dir: "D:\\Z".into(),
             zapret2_dir: "D:\\Z2".into(),
@@ -482,7 +485,7 @@ mod tests {
             ui_tour_done: true,
             ui_nav_collapsed: true,
             vpn_switch: true,
-            work_vpns: vec!["6611ce8e60f04c2382796fa6f236d265".into()],
+            vpns,
             notify: false,
             by_network: true,
             places,

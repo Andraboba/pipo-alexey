@@ -1162,7 +1162,7 @@ pub fn run_scan(job: &Job, zdir: &Path, strategies: &[String], targets: Vec<Targ
             tricks: &|s| zapret::build_args(zdir, s, &zapret::read_game_filter(zdir)).map_or(Tricks::ONE, |a| zapret::tricks(&a)),
             start: &|s| start_winws(zdir, s).map(Some),
             stop: &stop_winws,
-            vpn: &super::lights::opened_by_vpn,
+            vpn: &|| super::lights::Scene::now().opened_by_vpn(),
             save: &save_last,
             last: &load_last,
         };

@@ -2,11 +2,12 @@
 
 use crate::app::{tg_view, zapret_view, App, Tab};
 use crate::core::api;
+use crate::core::vpns::Vpn;
 use crate::core::zapret::KINLAY_TAG;
 use crate::ui::gfx::{Icon, Rect};
 use crate::ui::ui::{id, Btn, Item, Ui};
 
-use super::{card, card_pair, cols2, domains, fmt, hint, inline_banner, kv, label, lights, nets, plural, settings, title, two_cols, GAP};
+use super::{card, card_pair, cols2, domains, fmt, hint, inline_banner, kv, label, lights, nets, plural, settings, title, two_cols, vpn_kind, GAP};
 
 #[derive(Default)]
 pub struct State {
@@ -149,19 +150,17 @@ fn engine(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         });
     }
     let ay = hint(ui, ax, ay2 + ui.px(28.0), c2, if z.autostart { "Запрет запускается вместе с Windows" } else { "Запрет стартует только по кнопке «Запустить»" }) + ui.px(4.0);
-    let (follow, vpn) = (app.settings.vpn_switch, app.status.as_ref().is_some_and(|s| s.scene.vpn));
+    let follow = app.settings.vpn_switch;
     let (r, sw) = ui.switch(id("follow-vpn"), ax, ay, follow, installed, settings::VPN_SWITCH);
     if let Some(on) = sw {
         settings::follow_vpn(app, on);
     }
-    let about = if follow && vpn && !view.on {
-        "Сейчас работает VPN, поэтому запрет выключен. Выключите VPN, и он запустится сам. VPN рабочий и закрытые сайты не открывает? Запустите запрет, и при этом VPN я его больше не выключу"
-    } else if follow && view.on && app.beside_work_vpn() {
-        "При этом VPN запрет не выключаю: вы запускали его сами. Передумаете — остановите запрет, пока VPN включён"
-    } else {
-        "VPN включился — запрет выключится, VPN выключился — запустится снова. Рабочий VPN, который ведёт только к серверам компании, не в счёт. Пипо Алексей при этом должен быть запущен, хотя бы в трее"
-    };
+    let about = "VPN включился — запрет выключится, VPN выключился — запустится снова. Рабочий VPN не в счёт. Пипо Алексей при этом должен быть запущен, хотя бы в трее";
     let right_b = hint(ui, ax, r.b(), c2, about);
+    let right_b = match app.status.as_ref().and_then(|s| s.vpn.clone()) {
+        Some(vpn) => current_vpn(app, ui, ax, right_b, c2, &vpn, follow && !view.on),
+        None => right_b,
+    };
     y = if two { left_b.max(right_b) } else { right_b };
     for why in [&z.lists_problem, &z.youtube_ws_problem].into_iter().flatten() {
         y = inline_banner(ui, x, y, w, why, th.red_soft) + ui.px(GAP);
@@ -204,6 +203,21 @@ fn engine(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         }
     }
     y + row_h
+}
+
+/// VPN, через который сейчас всё идёт. paused — запрет выключен из-за него.
+fn current_vpn(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, vpn: &Vpn, paused: bool) -> i32 {
+    let f = ui.font(12.0, false);
+    ui.text_fit(x, y, w, f, ui.th.faint, &format!("Сейчас включён VPN: {}", vpn.name()));
+    let r = vpn_kind(app, ui, x, y + ui.lh(f) + ui.px(8.0), vpn, false);
+    let about = if app.settings.vpns.is_work(vpn) {
+        "Закрытых сайтов он не открывает, поэтому запрет при нём не выключаю, а подбор и эволюция работают как обычно"
+    } else if paused {
+        "Через него открыто всё, поэтому запрет выключен, а подбор и эволюция не начнутся. Выключите VPN, и запрет запустится снова"
+    } else {
+        "Через него открыто всё, поэтому подбор и эволюция при нём не начнутся"
+    };
+    hint(ui, x, r.b(), w, about)
 }
 
 /// Стратегия, которая стояла до нынешней: новая могла оказаться хуже.

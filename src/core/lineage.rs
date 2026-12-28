@@ -3,21 +3,55 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use super::evolve::{halves, is_hex_blob, parse_step, ranked, Cand, Genome, Grader, Parents, Score, Step, GENES, POP};
+use super::evolve::{halves, is_hex_blob, ranked, Cand, Genome, Grader, Parents, Score, Step, CROSSING, GENES, IMPORT, MUTATION, POP, RANDOM};
+
+/// Откуда взялся вариант. Числа — места родителей среди вариантов.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Birth {
+    /// готовая стратегия с таким именем
+    Ready(String),
+    /// из кода друга с такой подписью
+    Friend(String),
+    Random,
+    Mutation(usize),
+    /// фейки от первого, разрез от второго
+    Crossing(usize, usize),
+    /// потомок, чьих родителей здесь нет
+    Orphan,
+}
+
+impl Birth {
+    fn from(parents: Parents) -> Birth {
+        let [fakes, cut] = parents;
+        if fakes == cut {
+            Birth::Mutation(fakes)
+        } else {
+            Birth::Crossing(fakes, cut)
+        }
+    }
+
+    /// Кто дал фейки и кто разрез.
+    fn donors(&self) -> Option<Parents> {
+        match *self {
+            Birth::Mutation(p) => Some([p, p]),
+            Birth::Crossing(fakes, cut) => Some([fakes, cut]),
+            _ => None,
+        }
+    }
+}
 
 /// Вариант на дереве.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
-    pub steps: Vec<String>,
-    pub origin: String,
+    pub genome: Genome,
+    pub birth: Birth,
     pub born: u32,
-    pub from: Option<Parents>,
     /// None — ещё не проверен
     pub score: Option<Score>,
     pub evals: usize,
     /// место среди проверенных, 0 — лучший
     pub place: usize,
-    /// поколение, после которого вылетел из круга родителей; None — ещё в нём
+    /// поколение, после которого вылетел из круга родителей (по нынешним баллам, см. cull); None — ещё в нём
     pub out: Option<u32>,
 }
 
@@ -76,11 +110,16 @@ pub struct Part {
 
 impl Tree {
     pub fn grow(pool: &[(String, Cand)], grader: &Grader, generation: u32) -> Tree {
+        let birth = |i: usize, c: &Cand| match (c.from, c.origin.as_str()) {
+            (Some(from), _) if from.iter().all(|&p| p < i) => Birth::from(from),
+            (_, MUTATION | CROSSING) => Birth::Orphan,
+            (_, RANDOM) => Birth::Random,
+            (_, name) => name.strip_prefix(IMPORT).map_or_else(|| Birth::Ready(name.into()), |note| Birth::Friend(note.into())),
+        };
         let node = |(i, (_, c)): (usize, &(String, Cand))| Node {
-            steps: c.genome.iter().map(|s| s.to_string()).collect(),
-            origin: c.origin.clone(),
+            genome: c.genome.clone(),
+            birth: birth(i, c),
             born: c.born,
-            from: c.from.filter(|f| f.iter().all(|&p| p < i)),
             score: None,
             evals: c.evals.len(),
             place: usize::MAX,
@@ -91,7 +130,7 @@ impl Tree {
             nodes[i].score = Some(score);
             nodes[i].place = place;
         }
-        let guessed = adopt(&mut nodes);
+        let guessed = adopt(&mut nodes, pool);
         cull(&mut nodes);
         Tree { nodes, goal: grader.blocked().len(), generation, testing: None, guessed }
     }
@@ -109,23 +148,23 @@ impl Tree {
     /// Родители: сначала главный, чью линию потомок продолжает (младший, а из ровесников лучший), потом второй.
     pub fn parents(&self, i: usize) -> (Option<usize>, Option<usize>) {
         let rank = |p: usize| (self.nodes[p].born, std::cmp::Reverse(self.nodes[p].place));
-        match self.nodes[i].from {
-            None => (None, None),
-            Some([a, b]) if a == b => (Some(a), None),
-            Some([a, b]) if rank(a) > rank(b) => (Some(a), Some(b)),
-            Some([a, b]) => (Some(b), Some(a)),
+        match self.nodes[i].birth {
+            Birth::Mutation(p) => (Some(p), None),
+            Birth::Crossing(a, b) if rank(a) > rank(b) => (Some(a), Some(b)),
+            Birth::Crossing(a, b) => (Some(b), Some(a)),
+            _ => (None, None),
         }
     }
 
-    /// Ветви, которые не оборвались: те, кто сейчас среди родителей, и все их предки.
-    pub fn kin(&self) -> Vec<bool> {
-        let mut kin: Vec<bool> = (0..self.nodes.len()).map(|i| self.alive(i, u32::MAX)).collect();
-        for i in (0..kin.len()).rev().filter(|&i| self.nodes[i].from.is_some()) {
-            if kin[i] {
-                self.nodes[i].from.iter().flatten().for_each(|&p| kin[p] = true);
+    /// Живые ветви: кто сейчас среди родителей и все их предки.
+    pub fn living(&self) -> Vec<bool> {
+        let mut living: Vec<bool> = (0..self.nodes.len()).map(|i| self.alive(i, u32::MAX)).collect();
+        for i in (0..living.len()).rev() {
+            if living[i] {
+                self.nodes[i].birth.donors().into_iter().flatten().for_each(|p| living[p] = true);
             }
         }
-        kin
+        living
     }
 
     /// Предки варианта не дальше depth колен и он сам, от старших к младшим, разложенные по дорожкам.
@@ -167,36 +206,51 @@ impl Tree {
 
     /// Фейки и разрез варианта с пометкой, что поменялось по сравнению с тем родителем, от которого они достались.
     pub fn parts(&self, i: usize) -> [Part; 3] {
-        let genome = |i: usize| -> Genome { self.nodes[i].steps.iter().filter_map(|s| parse_step(s)).collect() };
-        let own = genome(i);
-        let (fakes, cut) = halves(&own);
-        let (old_fakes, old_cut) = match self.nodes[i].from {
-            Some([f, c]) => (halves(&genome(f)).0.to_vec(), halves(&genome(c)).1.to_vec()),
-            None => Default::default(),
-        };
-        let second = |donor: usize| self.nodes[i].from.is_some_and(|f| self.parents(i).1 == Some(f[donor]));
-        let [a, b] = pair_fakes(&old_fakes, fakes);
-        [(a, second(0)), (b, second(0)), ((old_cut.first(), cut.first()), second(1))].map(|((old, new), second)| Part {
-            words: changes(old, new),
-            second,
-            raw: new.or(old).map(|s| s.to_string()).unwrap_or_default(),
-        })
+        let genome = |i: usize| halves(&self.nodes[i].genome);
+        let (fakes, cut) = genome(i);
+        let donors = self.nodes[i].birth.donors();
+        let (old_fakes, old_cut) = donors.map_or(Default::default(), |[f, c]| (genome(f).0, genome(c).1));
+        let second = |half: usize| donors.is_some_and(|d| self.parents(i).1 == Some(d[half]));
+        let [a, b] = pair_fakes(old_fakes, fakes);
+        let of = |(old, new), half| Part { second: second(half), ..Part::new(old, new) };
+        [of(a, 0), of(b, 0), of((old_cut.first(), cut.first()), 1)]
+    }
+
+    /// То же без сравнения с родителями.
+    pub fn genes(&self, i: usize) -> [Part; 3] {
+        let (fakes, cut) = halves(&self.nodes[i].genome);
+        [fakes.first(), fakes.get(1), cut.first()].map(|step| Part::new(step, step))
     }
 }
 
-/// Отбор: после каждого поколения в круге родителей остаются POP лучших.
+impl Part {
+    fn new(old: Option<&Step>, new: Option<&Step>) -> Part {
+        Part { words: changes(old, new), second: false, raw: new.or(old).map(|s| s.to_string()).unwrap_or_default() }
+    }
+}
+
+/// Отбор: после каждого поколения в круге родителей остаются POP лучших. Баллы известны только нынешние, а по ходу
+/// поиска они менялись, и слабый теперь вариант мог успеть дать потомков: значит, до них он дожил.
 fn cull(nodes: &mut [Node]) {
     let mut circle = BTreeSet::new();
     for i in 0..nodes.len() {
-        if nodes[i].score.is_some() {
+        let gen = nodes[i].born;
+        if nodes[i].refused() {
+            nodes[i].out = Some(gen);
+        } else if nodes[i].score.is_some() {
             circle.insert((nodes[i].place, i));
         }
-        let gen = nodes[i].born;
         if nodes.get(i + 1).is_none_or(|next| next.born != gen) {
             while circle.len() > POP {
                 let (_, loser) = circle.pop_last().unwrap();
                 nodes[loser].out = Some(gen);
             }
+        }
+    }
+    for i in 0..nodes.len() {
+        let born = nodes[i].born;
+        for p in nodes[i].birth.donors().into_iter().flatten() {
+            nodes[p].out = nodes[p].out.map(|out| out.max(born));
         }
     }
 }
@@ -239,34 +293,31 @@ fn cut_gap(old: &[Step], new: &[Step]) -> Option<u32> {
 /// Прежние выпуски родителей не записывали. Потомок отличается от них не больше чем на одну мутацию, значит хотя бы
 /// одна половина досталась ему целой. Из подходящих берём лучшего: его и выбирали чаще всех.
 /// Возвращает, пришлось ли кого-нибудь искать.
-fn adopt(nodes: &mut [Node]) -> bool {
-    let orphan = |n: &Node| n.from.is_none() && n.born > 0 && (n.origin == "мутация" || n.origin == "скрещивание");
-    if !nodes.iter().any(orphan) {
+fn adopt(nodes: &mut [Node], pool: &[(String, Cand)]) -> bool {
+    let orphans: Vec<usize> = (0..nodes.len()).filter(|&i| nodes[i].birth == Birth::Orphan && nodes[i].born > 0).collect();
+    if orphans.is_empty() {
         return false;
     }
-    let genomes: Vec<Genome> = nodes.iter().map(|n| n.steps.iter().filter_map(|s| parse_step(s)).collect()).collect();
+    let half = |i: usize| halves(&pool[i].1.genome);
     let (mut with_fakes, mut with_cut) = (HashMap::<&[Step], Vec<usize>>::new(), HashMap::<&[Step], Vec<usize>>::new());
-    for (i, g) in genomes.iter().enumerate().filter(|(i, _)| nodes[*i].evals > 0) {
-        let (fakes, cut) = halves(g);
+    for i in (0..nodes.len()).filter(|&i| nodes[i].evals > 0) {
+        let (fakes, cut) = half(i);
         with_fakes.entry(fakes).or_default().push(i);
         with_cut.entry(cut).or_default().push(i);
     }
     let mut found = false;
-    for i in 0..nodes.len() {
-        if !orphan(&nodes[i]) {
-            continue;
-        }
-        let (fakes, cut) = halves(&genomes[i]);
+    for i in orphans {
+        let (fakes, cut) = half(i);
         let older = |p: &usize| nodes[*p].born < nodes[i].born;
         // ближайший по генам, а из одинаково близких — лучший
         let nearest = |who: &mut dyn Iterator<Item = usize>, gap: &dyn Fn(usize) -> Option<u32>| {
             who.filter(older).filter_map(|p| Some(((gap(p)?, nodes[p].place), p))).min().map(|(_, p)| p)
         };
-        let of_fakes = |p: usize| fakes_gap(halves(&genomes[p]).0, fakes);
-        let of_cut = |p: usize| cut_gap(halves(&genomes[p]).1, cut);
+        let of_fakes = |p: usize| fakes_gap(half(p).0, fakes);
+        let of_cut = |p: usize| cut_gap(half(p).1, cut);
         let same = |half: Option<&Vec<usize>>| half.cloned().unwrap_or_default().into_iter();
         let (mut same_fakes, mut same_cut) = (same(with_fakes.get(fakes)), same(with_cut.get(cut)));
-        nodes[i].from = if nodes[i].origin == "мутация" {
+        let parents = if pool[i].1.origin == MUTATION {
             let both = |p: usize| Some(of_fakes(p)? + of_cut(p)?);
             nearest(&mut same_fakes.chain(same_cut), &both).map(|p| [p, p])
         } else {
@@ -277,7 +328,10 @@ fn adopt(nodes: &mut [Node]) -> bool {
                 (None, None) => None,
             }
         };
-        found |= nodes[i].from.is_some();
+        if let Some(parents) = parents {
+            nodes[i].birth = Birth::from(parents);
+            found = true;
+        }
     }
     found
 }
@@ -418,6 +472,7 @@ fn places(pos: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::evolve::parse_step;
 
     const GOAL: usize = 10;
 
@@ -459,9 +514,10 @@ mod tests {
         // ветвь слабейшего из готовых не оборвалась: от него родился живой
         pool.push(cand("multisplit:pos=3", GOAL, "мутация", 2, Some([0, 0])));
         let t = grow(&pool);
-        let kin = t.kin();
-        assert!(kin[0] && !kin[1] && kin[22], "{kin:?}");
-        assert_eq!(kin.iter().filter(|k| **k).count(), POP + 1);
+        let living = t.living();
+        assert!(living[0] && !living[1] && living[22], "{living:?}");
+        assert_eq!(living.iter().filter(|k| **k).count(), POP + 1);
+        assert_eq!((t.nodes[0].out, t.nodes[1].out), (Some(2), Some(0)), "раз дал потомка во втором поколении, до него дожил");
     }
 
     #[test]
@@ -474,6 +530,7 @@ mod tests {
         let t = grow(&[refused, waiting]);
         assert_eq!(t.best(), None);
         assert!(t.nodes[0].refused() && !t.nodes[1].refused());
+        assert!(!t.alive(0, 0), "такой родителем не станет, даже если других мало");
         assert_eq!((t.nodes[1].score, t.alive(1, 0)), (None, false));
         assert_eq!(Tree::default().best(), None);
     }
@@ -492,13 +549,14 @@ mod tests {
             cand("hostfakesplit:host=ya.ru", 1, "случайная", 2, None),
         ];
         let t = grow(&pool);
-        let from: Vec<_> = t.nodes.iter().map(|n| n.from).collect();
-        assert_eq!(from[2..], [Some([0, 0]), Some([0, 1]), Some([3, 2]), Some([2, 2]), None, None]);
+        let birth: Vec<_> = t.nodes.iter().map(|n| n.birth.clone()).collect();
+        use Birth::*;
+        assert_eq!(birth[1..], [Ready("general (B)".into()), Mutation(0), Crossing(0, 1), Crossing(3, 2), Mutation(2), Orphan, Random]);
         assert!(t.guessed);
         // записанных родителей не пересматриваем
         let known = [pool[0].clone(), pool[1].clone(), cand("multisplit:pos=2", 3, "мутация", 1, Some([1, 1]))];
         let t = grow(&known);
-        assert_eq!((t.nodes[2].from, t.guessed), (Some([1, 1]), false));
+        assert_eq!((&t.nodes[2].birth, t.guessed), (&Mutation(1), false));
     }
 
     #[test]
@@ -556,6 +614,8 @@ mod tests {
         assert_eq!(parts(5)[0], ("=Google -с чужим номером (2) +с чужим номером (-10000)".into(), false));
         assert_eq!(parts(5)[2], ("-в обратном порядке, -после 1-го байта и посередине имени".into(), true));
         assert_eq!(t.parts(5)[0].raw, "fake:blob=tls_google:tcp_seq=-10000");
+        // без сравнения: ни ушедшего, ни нового
+        assert_eq!(t.genes(5).map(|p| (read(&p), p.second)), [("=Google =с чужим номером".into(), false), (String::new(), false), (String::new(), false)]);
     }
 
     /// Настоящий поиск: PIPO_DATA_DIR=… cargo test -- --ignored --nocapture live_line
@@ -563,15 +623,16 @@ mod tests {
     #[ignore]
     fn live_line() {
         let started = std::time::Instant::now();
-        let t = crate::core::evolve::load_last().expect("нет evolve-state.json").tree;
+        let st = crate::core::evolve::load_state().expect("нет evolve-state.json");
+        let t = crate::core::evolve::last_of(&st).unwrap().tree;
         let children = t.nodes.iter().filter(|n| n.born > 0).count();
-        let known = t.nodes.iter().filter(|n| n.from.is_some()).count();
+        let known = t.nodes.iter().filter(|n| n.birth.donors().is_some()).count();
         eprintln!("{:?}: вариантов {}, потомков {children}, с родителями {known}", started.elapsed(), t.nodes.len());
         for r in t.line(t.best().unwrap(), usize::MAX) {
             let n = &t.nodes[r.node];
             let parts = t.parts(r.node).map(|p| format!("{}{}", if p.second { "○ " } else { "" }, read(&p)));
             let opens = n.score.map(|s| (s.fixed, s.broke));
-            eprintln!("{:w$}● №{} пок. {} {} {opens:?}: {}", "", r.node + 1, n.born, n.origin, parts.join(" | "), w = r.lane * 2);
+            eprintln!("{:w$}● №{} пок. {} {:?} {opens:?}: {}", "", r.node + 1, n.born, n.birth, parts.join(" | "), w = r.lane * 2);
         }
     }
 

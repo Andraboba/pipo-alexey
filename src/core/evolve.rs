@@ -78,6 +78,7 @@ pub struct Summary {
     pub dead: Vec<String>,
     pub blocked_count: usize,
     pub best: Vec<Top>,
+    /// балл лучшего по поколениям: по нему рисует график выпуск 0.7.0, и без этого поля он файл не прочтёт
     pub history: Vec<Hist>,
     /// кто от кого произошёл; на диске её заменяет сам пул
     #[serde(skip)]
@@ -508,6 +509,13 @@ pub struct Cand {
 /// Кто дал фейки и кто — разрезатель: места в пуле. Одно и то же место — мутация одного родителя.
 pub type Parents = [usize; 2];
 
+/// Что пишется в origin; у готовых стратегий там их имя.
+pub const MUTATION: &str = "мутация";
+pub const CROSSING: &str = "скрещивание";
+pub const RANDOM: &str = "случайная";
+/// С этого начинается имя стратегии из кода друга.
+pub const IMPORT: &str = "импорт: ";
+
 impl Cand {
     pub fn new(genome: Genome, origin: &str, born: u32) -> Cand {
         Cand { genome, evals: Vec::new(), ms: Vec::new(), invalid: false, origin: origin.into(), born, from: None }
@@ -711,13 +719,6 @@ pub struct State {
     pub score_v: u32,
     #[serde(default, deserialize_with = "lenient")]
     pub targets: Option<Vec<Target>>,
-}
-
-/// То же без пула — чтобы ради целей не держать в памяти все варианты.
-#[derive(Deserialize)]
-struct StateHead {
-    #[serde(default, deserialize_with = "lenient")]
-    targets: Option<Vec<Target>>,
 }
 
 // ---------- движок ----------
@@ -993,7 +994,7 @@ impl Engine<'_, '_> {
                 let g = random_genome(&mut self.p.rng, &self.space);
                 let k = key(&g);
                 if !self.index.contains_key(&k) {
-                    self.insert(k, Cand::new(g, "случайная", 0));
+                    self.insert(k, Cand::new(g, RANDOM, 0));
                 }
             }
             self.job.say(format!(
@@ -1058,7 +1059,7 @@ impl Engine<'_, '_> {
                 }
                 let cand = match found {
                     Some((g, from)) => {
-                        let origin = if from[0] == from[1] { "мутация" } else { "скрещивание" };
+                        let origin = if from[0] == from[1] { MUTATION } else { CROSSING };
                         Cand { from: Some(from), ..Cand::new(g, origin, self.gen) }
                     }
                     None => {
@@ -1066,7 +1067,7 @@ impl Engine<'_, '_> {
                         if self.index.contains_key(&key(&g)) {
                             continue;
                         }
-                        Cand::new(g, "случайная", self.gen)
+                        Cand::new(g, RANDOM, self.gen)
                     }
                 };
                 let k = key(&cand.genome);
@@ -1268,28 +1269,20 @@ fn open_without_zapret(st: &State, base: &BTreeMap<String, CheckRes>) -> bool {
     open.len() > shut.len()
 }
 
-fn load_head_from(path: &Path) -> Option<StateHead> {
-    serde_json::from_str(&settings::read_text(path).ok()?).ok()
-}
-
 pub fn load_state() -> Option<State> {
     load_state_from(&state_file_in(&settings::data_dir()))
 }
 
-/// Итог прошлого поиска вместе с родословной.
-fn last_of(st: &State) -> Option<Summary> {
-    let (pool, grader) = tested(st);
+/// Итог сохранённого поиска вместе с родословной.
+pub fn last_of(st: &State) -> Option<Summary> {
+    let (pool, grader) = revived(st);
     let tree = Tree::grow(&pool, &grader, st.generation);
     Some(Summary { tree: Arc::new(tree), ..st.summary.clone()? })
 }
 
-pub fn load_last() -> Option<Summary> {
-    last_of(&load_state()?)
-}
-
-/// Есть сохранённое состояние с целями — можно продолжить.
-pub fn can_resume() -> bool {
-    load_head_from(&state_file_in(&settings::data_dir())).is_some_and(|h| h.targets.is_some_and(|t| !t.is_empty()))
+/// Сохранены и цели — поиск можно продолжить.
+pub fn can_resume(st: &State) -> bool {
+    st.targets.as_ref().is_some_and(|t| !t.is_empty())
 }
 
 fn saved_candidate_in(dir: &Path, key: &str) -> Option<(Vec<String>, Vec<String>)> {
@@ -1322,8 +1315,8 @@ fn apart(a: &[Step], b: &[Step]) -> bool {
     fools(a).is_disjoint(&fools(b)) && (fools(a), parts(a)) != (fools(b), parts(b))
 }
 
-/// Варианты сохранённого поиска и мерка к ним.
-fn tested(st: &State) -> (Vec<(String, Cand)>, Grader) {
+/// Варианты сохранённого поиска, в том числе ещё не проверенные, и мерка к ним.
+fn revived(st: &State) -> (Vec<(String, Cand)>, Grader) {
     let ids: Vec<String> = st.baseline.0.iter().map(|(id, _)| id.clone()).collect();
     let pool = revive(&st.pool, &ids, |_| true);
     let mut grader = Grader::new(st.baseline.0.iter().map(|(_, v)| *v).collect());
@@ -1334,7 +1327,7 @@ fn tested(st: &State) -> (Vec<(String, Cand)>, Grader) {
 /// Приёмы про запас к выбранному варианту, из того же поиска. Первым — кто открывает то, что ему не открыть, потом —
 /// самые непохожие: если провайдер научится узнавать выбранный, их он не заметит.
 fn spares(st: &State, key: &str) -> Vec<Vec<String>> {
-    let (mut pool, grader) = tested(st);
+    let (mut pool, grader) = revived(st);
     pool.retain(|(_, c)| !c.invalid && !c.evals.is_empty());
     let blocked = grader.blocked();
     let opens = |c: &Cand| -> HashSet<usize> { blocked.iter().copied().filter(|&t| c.mean(t) >= grader.cap[t] - 1e-9).collect() };
@@ -1489,7 +1482,7 @@ pub fn run_evolve(job: &Job, zdir: &Path, targets: Vec<Target>, hours: f64, resu
                 let g: Option<Genome> = s.steps.iter().map(|x| parse_step(x)).collect();
                 if let Some(g) = g.filter(|g| !g.is_empty() && valid(g)) {
                     let label = if s.note.is_empty() { scan::head(&s.code, 24).to_string() } else { s.note.clone() };
-                    let name = format!("импорт: {label}");
+                    let name = format!("{IMPORT}{label}");
                     match seeds.iter().position(|(n, _)| *n == name) {
                         Some(i) => seeds[i].1 = g,
                         None => seeds.push((name, g)),
@@ -2193,7 +2186,7 @@ mod tests {
             let at = |node: usize| rows.iter().position(|r| r.node == node).unwrap();
             // между родителем и потомком дорожка линии свободна: на ней никто не стоит и по ней не идёт чужая линия
             for (y, row) in rows.iter().enumerate() {
-                assert_eq!(row.links.len(), tree.nodes[row.node].from.map_or(0, |f| if f[0] == f[1] { 1 } else { 2 }));
+                assert_eq!(row.links.len(), <[_; 2]>::from(tree.parents(row.node)).iter().flatten().count());
                 for link in &row.links {
                     widest = widest.max(link.lane + 1);
                     let top = at(link.parent);
@@ -2216,12 +2209,13 @@ mod tests {
         let watched = move |g: &[Step]| {
             let inner = window.lock();
             let Some(Output::Evolve(s)) = &inner.result else { panic!("окно ещё ничего не знает") };
-            let node = &s.tree.nodes[s.tree.testing.expect("не сказано, кого проверяем")];
-            assert_eq!(node.steps, g.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+            let i = s.tree.testing.expect("не сказано, кого проверяем");
+            let (node, parents) = (&s.tree.nodes[i], <[_; 2]>::from(s.tree.parents(i)));
+            assert_eq!(node.genome, g);
             assert_eq!(s.evaluated, s.tree.nodes.iter().filter(|n| n.score.is_some()).count());
-            assert!(node.from.iter().flatten().all(|&p| s.tree.nodes[p].score.is_some()), "родители уже проверены");
+            assert!(parents.iter().flatten().all(|&p| s.tree.nodes[p].score.is_some()), "родители уже проверены");
             assert!(inner.progress.is_some_and(|p| p < 1.0));
-            log.borrow_mut().push((node.score.is_some(), node.from.is_some()));
+            log.borrow_mut().push((node.score.is_some(), parents[0].is_some()));
             toy_dpi(g)
         };
         let mut p = params(watched, 11, Some(120));
@@ -2643,7 +2637,7 @@ mod tests {
         let st = load_state_from(&state_file_in(&dir)).unwrap();
         assert_eq!(st.baseline.0, vec![("b".to_string(), 0.0), ("a".to_string(), 1.0)]); // порядок как в файле
         assert_eq!(st.summary.as_ref().unwrap().best[0].ms, None);
-        assert!(load_head_from(&state_file_in(&dir)).unwrap().targets.is_some());
+        assert!(can_resume(&st));
         let last = last_of(&st).unwrap();
         assert_eq!((last.phase.as_str(), last.tree.nodes.len(), last.tree.goal), ("running", 1, 1));
         assert_eq!(

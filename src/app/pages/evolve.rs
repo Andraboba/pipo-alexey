@@ -384,19 +384,14 @@ fn progress(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summary, j
     }
     let fb = ui.font(22.0, true);
     let fs = ui.font(12.0, false);
-    let mut sx = x;
-    y += ui.px(8.0);
-    let row = ui.lh(fb) + ui.lh(fs) + ui.px(8.0);
+    let mut row = Row::new(ui, x, y + ui.px(8.0), w);
     for (v, l) in &stats {
-        let cell = ui.tw(fb, v).max(ui.tw(fs, l));
-        if sx + cell > x + w {
-            (sx, y) = (x, y + row);
-        }
-        ui.text(sx, y, fb, th.text, v);
-        ui.text(sx, y + ui.lh(fb), fs, th.faint, l);
-        sx += cell + ui.px(32.0);
+        let cell = ui.tw(fb, v).max(ui.tw(fs, l)) + ui.px(24.0);
+        let (x, y) = row.place(ui, cell, ui.lh(fb) + ui.lh(fs));
+        ui.text(x, y, fb, th.text, v);
+        ui.text(x, y + ui.lh(fb), fs, th.faint, l);
     }
-    y += row;
+    y = row.bottom() + ui.px(8.0);
     if !res.blocked.is_empty() || !res.dead.is_empty() {
         y = target_names(app, ui, x, y + ui.px(4.0), w, res);
     }
@@ -495,7 +490,9 @@ fn leaders(app: &mut App, ui: &mut Ui, x: i32, mut y: i32, w: i32, res: &Summary
         let l = if all { "Скрыть остальные".into() } else { format!("Показать ещё {}", res.best.len() - LEADERS) };
         ui.hline(x, y, w, th.line);
         let (r, more) = ui.button(id("evo-leaders"), x, y + ui.px(10.0), &l, Btn::Link, true, false);
-        app.pages.evolve.all_leaders = all != more;
+        if more {
+            app.pages.evolve.all_leaders = !all;
+        }
         y = r.b() + ui.px(8.0);
     }
     if let Some(b) = apply_b {

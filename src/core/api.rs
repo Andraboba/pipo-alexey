@@ -598,11 +598,12 @@ pub struct EvolveInfo {
 
 pub fn evolve_info() -> EvolveInfo {
     let z = zdir();
+    let search = evolve::load_state();
     EvolveInfo {
         kinlay0: evolve::kinlay0_ready(&z),
         targets: scan::available_targets(&z),
-        last: evolve::load_last(),
-        can_resume: evolve::can_resume(),
+        last: search.as_ref().and_then(evolve::last_of),
+        can_resume: search.as_ref().is_some_and(evolve::can_resume),
         current: zapret::installed_strategy(&z),
         imports: evolve::load_imports(),
     }

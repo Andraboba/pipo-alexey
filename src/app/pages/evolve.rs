@@ -49,6 +49,12 @@ pub fn load(app: &mut App) {
 
 pub fn on_job_finished(app: &mut App, job: &Job) {
     if job.kind() == Kind::Evolve && app.window_open {
+        // пока файл поиска перечитывается, показываем уже этот итог, а не прошлый
+        if let (Some(info), Some(Output::Evolve(s))) = (&mut app.pages.evolve.info, &job.lock().result) {
+            if s.phase == "done" {
+                info.last = Some(s.clone());
+            }
+        }
         load(app);
     }
 }
@@ -100,7 +106,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     if let (None, true, Some(j)) = (&res, running, &job) {
         y = card(app, ui, x, y, w, |_, ui, x, y, w| {
             let y = under_way(ui, x, y, w, j);
-            hint(ui, x, y, w, "Готовлюсь: останавливаю запрет и смотрю, что открывается без него")
+            hint(ui, x, y, w, "Готовлюсь. На время поиска запрет остановится, потом вернётся")
         }) + gap;
     }
     if let Some(res) = res {

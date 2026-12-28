@@ -266,14 +266,15 @@ fn ladder(st: &mut State, ui: &mut Ui, x: i32, y: i32, w: i32, tree: &Tree, line
     let mut own = vec![false; tree.nodes.len()];
     line.iter().for_each(|r| own[r.node] = true);
     let living = tree.kin();
-    let labels = ui.tw(fs, if tree.testing.is_some() { "проверяется" } else { "31 — все" }) + ui.px(12.0);
+    let widest = if tree.testing.is_some() { "проверяется".into() } else { format!("{} — все", tree.goal) };
+    let labels = ui.tw(fs, &widest) + ui.px(12.0);
     let (gx, gw, s) = (x + labels, w - labels, ui.s);
     let mut l = Ladder::new(tree, |i| own[i] || living[i], gx, y, gw, |v| (v * s).round() as i32);
     if let Some((i, since)) = st.flight {
         let k = since.elapsed().as_secs_f32() / FLIGHT;
         if k >= 1.0 {
             st.flight = None;
-        } else if let Some((cx, cy)) = l.spots[i] {
+        } else if let Some((cx, cy)) = l.spots.get(i).copied().flatten() {
             let k = k * k * (3.0 - 2.0 * k);
             let between = |a: i32, b: i32| a + ((b - a) as f32 * k) as i32;
             l.spots[i] = Some((between(l.middle(tree.nodes[i].born), cx), between(l.wait, cy)));

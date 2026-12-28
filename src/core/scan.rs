@@ -936,9 +936,13 @@ pub fn start_winws(zdir: &Path, strategy: &str) -> Res<Child> {
 
 /// Запустить winws2.exe набора pack с аргументами в формате zapret::build_args, подождать 2 с.
 pub fn launch(pack: &Path, args: &[String]) -> Res<Child> {
+    launch_exe(&zapret::winws_exe(pack), args)
+}
+
+fn launch_exe(exe: &Path, args: &[String]) -> Res<Child> {
     const TRIES: u32 = 3;
     for left in (0..TRIES).rev() {
-        let mut proc = spawn_winws(pack, args)?;
+        let mut proc = spawn_winws(exe, args)?;
         // драйвер WinDivert и списки грузятся ~1–2 с
         match winutil::exit_code_within(&mut proc, Duration::from_secs(2)) {
             None => return Ok(proc),
@@ -949,12 +953,11 @@ pub fn launch(pack: &Path, args: &[String]) -> Res<Child> {
     unreachable!()
 }
 
-fn spawn_winws(pack: &Path, args: &[String]) -> Res<Child> {
+fn spawn_winws(exe: &Path, args: &[String]) -> Res<Child> {
     use std::os::windows::process::CommandExt;
-    let exe = zapret::winws_exe(pack);
-    Command::new(&exe)
+    Command::new(exe)
         .args(args.iter().map(|a| a.replace('"', "")))
-        .current_dir(pack.join("bin"))
+        .current_dir(exe.parent().unwrap_or(exe))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1827,11 +1830,13 @@ mod tests {
 
     #[test]
     fn chance_failure_of_winws_is_not_blamed_on_the_strategy() {
-        // вместо winws2 — cmd: он выходит с тем кодом, который попросят
-        let pack = zapret::testkit::temp_dir("launch");
-        std::fs::create_dir_all(pack.join("bin")).unwrap();
-        std::fs::copy(r"C:\Windows\System32\cmd.exe", zapret::winws_exe(&pack)).unwrap();
-        let run = |script: &str| launch(&pack, &["/c".into(), script.into()]);
+        // вместо winws2 — cmd: он выходит с тем кодом, который попросят. Имя другое: процесс winws2.exe программа,
+        // работающая на этом же компьютере, приняла бы за запрет, а потом сообщила бы, что он остановился
+        let dir = zapret::testkit::temp_dir("launch");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("launch-test.exe");
+        std::fs::copy(r"C:\Windows\System32\cmd.exe", &exe).unwrap();
+        let run = |script: &str| launch_exe(&exe, &["/c".into(), script.into()]);
         let mut alive = run("if exist was (ping -n 8 127.0.0.1) else (echo 1>was&exit -1073741502)").unwrap();
         assert!(alive.try_wait().unwrap().is_none());
         let _ = alive.kill();
@@ -1842,7 +1847,7 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(1));
         // не загружается никогда — говорим
         assert!(run("exit -1073741502").is_err());
-        let _ = std::fs::remove_dir_all(&pack);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

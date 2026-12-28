@@ -1,7 +1,7 @@
 //! «Настройки»: работа в фоне, папки запрета и прокси, тема, масштаб, гайд, версия.
 
 use crate::app::App;
-use crate::core::api;
+use crate::core::{api, settings};
 use crate::ui::gfx::Rect;
 use crate::ui::theme;
 use crate::ui::ui::{id, Btn, Ui};
@@ -32,11 +32,16 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let y = intro(ui, x, y, w, "Настройки", "") + ui.px(16.0);
     let y = card(app, ui, x, y, w, background) + gap;
     let y = card(app, ui, x, y, w, paths) + gap;
+    let y = card(app, ui, x, y, w, transfer) + gap;
     let y = card(app, ui, x, y, w, look) + gap;
     card(app, ui, x, y, w, |app, ui, x, y, w| {
         let y = title(ui, x, y, "О программе", "") + ui.px(8.0);
-        let rows = [("Версия", format!("Пипо Алексей {}", api::VERSION)), ("Данные", crate::core::settings::data_dir().display().to_string())];
-        let y = kv(ui, x, y, w, &rows) + ui.px(16.0);
+        let rows = [("Версия", format!("Пипо Алексей {}", api::VERSION)), ("Данные", settings::data_dir().display().to_string())];
+        let mut y = kv(ui, x, y, w, &rows) + ui.px(16.0);
+        if settings::portable_home().is_some() {
+            let about = "Программа, наборы и данные лежат в одной папке. Её можно перенести целиком: остановите запрет, перенесите и запустите программу на новом месте";
+            y = hint(ui, x, y - ui.px(8.0), w, about);
+        }
         let mut row = Row::new(ui, x, y, w);
         if row_btn(ui, &mut row, id("s-tour"), "Пройти гайд ещё раз", Btn::Normal, true) {
             app.tour = Some(0);
@@ -110,18 +115,57 @@ fn paths(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     y = field(ui, "s-tg", x, y, w, &mut st.tg, "Если пусто, ищу рядом с запретом") + ui.px(16.0);
     let (zd, z2, tg) = (st.zdir.trim().to_string(), st.z2dir.trim().to_string(), st.tg.trim().to_string());
     if ui.button(id("s-save"), x, y, "Сохранить", Btn::Solid, !busy, false).1 {
-        app.run("settings", move || api::settings_save(&zd, &z2, &tg), |app, (s, replaces)| {
+        app.run("settings", move || api::settings_save(&zd, &z2, &tg), |app, (s, warn)| {
             app.settings = s;
-            app.toast(if replaces {
-                "Сохранено. Правила «Сплита» заменят списки этой папки, копия будет в data\\backups"
-            } else {
-                "Сохранено"
-            });
+            app.toast(warn.unwrap_or("Сохранено"));
             app.refresh_status();
             app.load_split();
         });
     }
     y + ui.btn_h(false)
+}
+
+/// Перенос на другой компьютер одним файлом.
+fn transfer(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
+    let y = title(ui, x, y, "Перенос на другой компьютер", "");
+    let about = "Правила «Сплита», игры, найденные «Эволюцией» стратегии и настройки одним файлом. Пригодится и перед переустановкой Windows, и чтобы поделиться с другом";
+    let y = hint(ui, x, y - ui.px(2.0), w, about);
+    let admin = app.status.as_ref().is_some_and(|s| s.admin);
+    let free = !app.is_busy("transfer") && !app.job_running();
+    let mut row = Row::new(ui, x, y, w);
+    if row_btn(ui, &mut row, id("s-save-file"), "Сохранить в файл", Btn::Normal, free) {
+        app.run("transfer", api::transfer_save, |app, saved| {
+            if let Some(path) = saved {
+                app.toast(format!("Сохранено: {}", path.display()));
+            }
+        });
+    }
+    if row_btn(ui, &mut row, id("s-load-file"), "Загрузить из файла", Btn::Normal, free && admin) {
+        app.run("transfer", api::transfer_open, |app, parcel| {
+            let Some(p) = parcel else { return };
+            let body = format!(
+                "В файле от {}: {}.\n\nВсё это добавится к тому, что у вас есть. Если правило уже есть, маршрут станет как в файле. Нынешние правила и настройки сохраню в data\\backups: вернуть их можно этой же кнопкой.",
+                p.made,
+                p.contents()
+            );
+            app.confirm("Загрузить из файла?", body, "Загрузить", false, move |app| app.run("transfer", move || api::transfer_apply(&p), received));
+        });
+    }
+    row.bottom()
+}
+
+fn received(app: &mut App, t: api::Transferred) {
+    app.settings = t.settings;
+    app.apply_split(t.split);
+    app.set_zapret(t.status);
+    let mut said = vec!["Загружено".to_owned()];
+    if let Some(s) = t.done.strategy {
+        said.push(format!("Там стояла стратегия «{s}», выбрать её можно на «Пульте»"));
+    }
+    app.toast(said.join(". "));
+    if !t.done.trouble.is_empty() {
+        app.toast_err(format!("Не всё получилось: {}", t.done.trouble.join("; ")));
+    }
 }
 
 fn look(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {

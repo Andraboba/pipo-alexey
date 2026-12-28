@@ -113,6 +113,15 @@ pub fn set_autostart(exe: &Path, enabled: bool) -> Res<()> {
     }
 }
 
+/// Прокси перенесли, а Windows при входе зовёт его из прежней папки — поправить путь.
+pub fn repair_autostart() -> Res<()> {
+    let Some(old) = winutil::reg_get_string(false, RUN_KEY, APP_NAME).filter(|v| !v.trim().is_empty()) else { return Ok(()) };
+    match find_exe() {
+        Some(exe) if !Path::new(old.trim().trim_matches('"')).exists() => set_autostart(&exe, true),
+        _ => Ok(()),
+    }
+}
+
 fn image(exe: Option<&Path>) -> String {
     exe.and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| EXE_NAME.into())
 }

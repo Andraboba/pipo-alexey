@@ -14,7 +14,7 @@ use super::jobs::{self, Job, Kind, Output};
 use super::lists::{Lists, Way};
 use super::{
     autorun, dnscheck, dnsset, doctor, evolve, gamecheck, gamelink, hosts, lights, logfile, netwatch, presets, scan, selfupdate, settings, split,
-    suspend, tgproxy, updater, winutil, zapret, Error, Res,
+    suspend, tgproxy, transfer, updater, winutil, zapret, Error, Res,
 };
 use crate::bail;
 
@@ -596,8 +596,8 @@ pub fn dns_run(domains: &str) -> Res<dnscheck::Report> {
 // ---------- настройки ----------
 
 /// Папки и путь к TG WS Proxy (поля «Настроек»). Пустой tg_exe — искать самому.
-/// → (настройки, заменит ли «Сплит» свои списки указанной папки).
-pub fn settings_save(zapret_dir: &str, zapret2_dir: &str, tg_exe: &str) -> Res<(settings::Settings, bool)> {
+/// → (настройки, о чём предупредить).
+pub fn settings_save(zapret_dir: &str, zapret2_dir: &str, tg_exe: &str) -> Res<(settings::Settings, Option<&'static str>)> {
     guard()?;
     let (zd, kd, tg) = (zapret_dir.trim(), zapret2_dir.trim(), tg_exe.trim());
     if zd.is_empty() {
@@ -606,8 +606,12 @@ pub fn settings_save(zapret_dir: &str, zapret2_dir: &str, tg_exe: &str) -> Res<(
     if kd.is_empty() {
         bail!("укажите папку набора kinlay0");
     }
-    if !Path::new(zd).join("service.bat").is_file() {
-        bail!("в этой папке нет service.bat");
+    if ![zd, kd].iter().all(|d| Path::new(d).is_absolute()) {
+        bail!("укажите путь целиком, с буквой диска");
+    }
+    let ready = Path::new(zd).join("service.bat").is_file();
+    if !ready && !vacant(Path::new(zd)) {
+        bail!("в этой папке нет service.bat: запрет лежит не здесь. Укажите папку с ним или пустую, чтобы установить его туда");
     }
     if !tg.is_empty() && !Path::new(tg).is_file() {
         bail!("файл TG WS Proxy не найден");
@@ -624,7 +628,66 @@ pub fn settings_save(zapret_dir: &str, zapret2_dir: &str, tg_exe: &str) -> Res<(
         s.zapret2_dir = kd.into();
         s.tg_exe = (!tg.is_empty()).then(|| tg.to_string());
     })?;
-    Ok((saved, split::will_replace_lists(Path::new(zd))))
+    let warn = match () {
+        _ if !ready => Some("Сохранено. Запрета там ещё нет: установите его во вкладке «Обновления»"),
+        _ if split::will_replace_lists(Path::new(zd)) => Some("Сохранено. Правила «Сплита» заменят списки этой папки, копия будет в data\\backups"),
+        _ => None,
+    };
+    Ok((saved, warn))
+}
+
+/// Папки ещё нет, или она пустая: сюда можно ставить набор.
+fn vacant(dir: &Path) -> bool {
+    match std::fs::read_dir(dir) {
+        Ok(mut files) => files.next().is_none(),
+        Err(_) => !dir.exists(),
+    }
+}
+
+/// Сохранить правила, игры, найденные стратегии и настройки одним файлом. → куда; None — человек передумал.
+pub fn transfer_save() -> Res<Option<PathBuf>> {
+    let parcel = transfer::gather(&zdir())?.text()?;
+    let t = super::local_time();
+    let name = format!("Пипо Алексей {:02}.{:02}.{}.json", t.2, t.1, t.0);
+    let Some(path) = winutil::ask_file("Куда сохранить", Some(&name))? else { return Ok(None) };
+    settings::write_text_atomic(&path, &parcel)?;
+    Ok(Some(path))
+}
+
+/// Выбрать и прочитать такой файл. Ничего не меняет.
+pub fn transfer_open() -> Res<Option<transfer::Parcel>> {
+    guard()?;
+    winutil::ask_file("Файл с другого компьютера", None)?.map(|p| transfer::read(&p)).transpose()
+}
+
+pub struct Transferred {
+    pub split: (split::Snapshot, bool),
+    pub status: zapret::Status,
+    pub settings: settings::Settings,
+    pub done: transfer::Unpacked,
+}
+
+/// Добавить содержимое файла к тому, что есть. Прежнее сохраняется таким же файлом в data\backups.
+pub fn transfer_apply(p: &transfer::Parcel) -> Res<Transferred> {
+    change()?;
+    let z = zdir();
+    let backup = settings::data_dir().join("backups").join(format!("before-transfer-{}.json", super::stamp()));
+    settings::write_text_atomic(&backup, &transfer::gather(&z)?.text()?)?;
+    let mut done = p.unpack(&z)?;
+    let steps = [
+        p.youtube_ws.as_ref().map(|m| ("режим YouTube WS", zapret::write_youtube_ws(&z, m))),
+        // фильтр заодно собирает команду службы заново, уже с этим режимом
+        p.game_filter.as_ref().map(|g| ("игровой фильтр", game_filter(&g.mode, &g.tcp, &g.udp).map(|_| ()))),
+        p.ipset_mode.as_ref().map(|m| ("режим IPSet", ipset_mode(m).map(|_| ()))),
+    ];
+    done.trouble.extend(steps.into_iter().flatten().filter_map(|(what, r)| Some(format!("{what}: {}", r.err()?))));
+    let settings = settings::update(|s| {
+        if let Some(t) = &p.settings {
+            t.put(s);
+        }
+    })?;
+    logfile::info(&format!("Перенос из файла от {}: {done:?}", p.made));
+    Ok(Transferred { split: split_resp()?, status: zapret::status(&z), settings, done })
 }
 
 /// Запускает ли Windows программу при входе.
@@ -652,7 +715,8 @@ pub fn show_log() {
 
 // ---------- запуск ----------
 
-/// Программа запустилась: первая строка журнала — с чем; убрать exe прежней версии; переложили exe — поправить автозапуск.
+/// Программа запустилась: первая строка журнала — с чем; убрать exe прежней версии; папку перенесли — поправить пути у
+/// службы и автозапуска.
 pub fn on_start() {
     let s = status();
     let z = &s.zapret;
@@ -670,8 +734,10 @@ pub fn on_start() {
     ));
     selfupdate::clean_up();
     if s.admin {
-        if let Err(e) = autorun::repair() {
-            logfile::add(jobs::Level::Warn, &e.0);
+        for r in [autorun::repair(), tgproxy::repair_autostart(), zapret::repair_moved(&zdir()).map(|_| ())] {
+            if let Err(e) = r {
+                logfile::add(jobs::Level::Warn, &e.0);
+            }
         }
     }
 }

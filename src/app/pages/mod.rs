@@ -232,17 +232,7 @@ pub fn two_cols(ui: &Ui, w: i32) -> bool {
     w >= ui.px(760.0)
 }
 
-/// Склонение: 1 подсеть, 2 подсети, 5 подсетей.
-pub fn plural<'a>(n: usize, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
-    let (d10, d100) = (n % 10, n % 100);
-    if d10 == 1 && d100 != 11 {
-        one
-    } else if (2..=4).contains(&d10) && !(12..=14).contains(&d100) {
-        few
-    } else {
-        many
-    }
-}
+pub use crate::core::plural;
 
 pub fn nets(n: usize) -> &'static str {
     plural(n, "подсеть", "подсети", "подсетей")

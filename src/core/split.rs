@@ -122,6 +122,12 @@ fn locked() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Сделать под тем же замком, что и остальные правки сплита.
+pub(super) fn with_lock<T>(f: impl FnOnce() -> T) -> T {
+    let _g = locked();
+    f()
+}
+
 fn d() -> PathBuf {
     settings::data_dir()
 }
@@ -129,11 +135,11 @@ fn d() -> PathBuf {
 /// Загрузка для сплита: url → текст.
 pub(crate) type Fetch<'a> = &'a dyn Fn(&str) -> Res<String>;
 
-fn geo_fetch(url: &str) -> Res<String> {
+pub(super) fn geo_fetch(url: &str) -> Res<String> {
     net::http_get_text(url, Duration::from_secs(20))
 }
 
-fn asn_fetch(url: &str) -> Res<String> {
+pub(super) fn asn_fetch(url: &str) -> Res<String> {
     net::http_get_text(url, Duration::from_secs(30))
 }
 
@@ -1223,6 +1229,112 @@ fn add_rules_at(d: &Path, zdir: &Path, values: &[(String, String)], route: &str,
     let new = st.rules.len() - before;
     apply_state(d, zdir, &mut st, None, true)?;
     Ok(new)
+}
+
+/// Игра вместе с подсетями, которые вписаны руками: они лежат отдельным файлом.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Game {
+    #[serde(flatten)]
+    pub profile: Profile,
+    #[serde(default)]
+    pub networks: Vec<String>,
+}
+
+/// Все правила и игры — для переноса на другой компьютер.
+pub(super) fn everything_at(d: &Path, zdir: &Path) -> Res<(Vec<Rule>, Vec<Game>)> {
+    let st = load_at(d, zdir)?;
+    let games = st.profiles.into_iter().map(|p| Game { networks: manual_networks(zdir, &p), profile: p }).collect();
+    Ok((st.rules, games))
+}
+
+/// Что добавило слияние.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Merged {
+    pub rules: usize,
+    pub games: usize,
+    /// что не вышло
+    pub trouble: Vec<String>,
+}
+
+/// Добавить правила и игры с другого компьютера. Что уже есть, остаётся, но маршрут берёт оттуда, а домены и подсети
+/// игр складываются. Правила могли прислать чужие: каждое значение разбирается заново.
+pub(super) fn merge_at(d: &Path, zdir: &Path, rules: &[Rule], games: &[Game], geo: Fetch, asn: Fetch) -> Res<Merged> {
+    need_lists(zdir)?;
+    let mut st = load_at(d, zdir)?;
+    let mut out = Merged::default();
+    for r in rules {
+        match merge_rule(d, &mut st, r, geo) {
+            Ok(()) => out.rules += 1,
+            Err(e) => out.trouble.push(format!("правило «{}» пропущено: {e}", clip(&r.value, 60))),
+        }
+    }
+    for g in games {
+        match merge_game(d, zdir, &mut st, g, asn) {
+            Ok(None) => out.games += 1,
+            Ok(Some(why)) => {
+                out.games += 1;
+                out.trouble.push(why);
+            }
+            Err(e) => out.trouble.push(format!("игра «{}» пропущена: {e}", clip(&g.profile.name, 60))),
+        }
+    }
+    apply_state(d, zdir, &mut st, None, true)?;
+    Ok(out)
+}
+
+fn merge_rule(d: &Path, st: &mut State, r: &Rule, geo: Fetch) -> Res<()> {
+    if !ROUTES_RULE.contains(&r.route.as_str()) {
+        bail!("непонятный маршрут");
+    }
+    let (kind, value) = if r.kind == "geo" {
+        let cc = normalize_country(&r.value)?;
+        if geo_networks_at(d, &cc).is_empty() {
+            fetch_geo_with(d, &cc, geo)?;
+        }
+        ("geo".to_owned(), cc)
+    } else {
+        normalize(&r.value)?
+    };
+    put_rule(st, &kind, value, &r.route, &r.note).enabled = r.enabled;
+    Ok(())
+}
+
+/// Some — игра добавлена, но не вся: текст, чего не хватает.
+fn merge_game(d: &Path, zdir: &Path, st: &mut State, g: &Game, asn: Fetch) -> Res<Option<String>> {
+    let (new, name) = (&g.profile, clip(&g.profile.name, 60));
+    if name.is_empty() || !ROUTES_PROFILE.contains(&new.route.as_str()) {
+        bail!("нет названия или непонятный маршрут");
+    }
+    let (domains, asns) = (clean_domains(&new.domains)?, clean_asns(&new.asns)?);
+    let preset = new.preset.clone().filter(|p| presets::get(p).is_some());
+    let same = |p: &Profile| if preset.is_some() { p.preset == preset } else { p.name.to_lowercase() == name.to_lowercase() };
+    let at = st.profiles.iter().position(same);
+    let mut p = match at {
+        Some(i) => st.profiles[i].clone(),
+        None => {
+            let taken = st.profiles.iter().map(|p| p.slug.clone()).chain(ipset_files(zdir).into_iter().map(|(s, _)| s)).collect();
+            let slug = slugify(preset.as_deref().unwrap_or(&name), &taken);
+            Profile { created_by_app: true, preset, note: clip(&new.note, 200), ..new_profile(name.clone(), slug) }
+        }
+    };
+    let networks = dedup(manual_networks(zdir, &p).into_iter().chain(g.networks.iter().cloned()));
+    write_profile_networks(zdir, &p, &networks.join("\n"))?;
+    p.route = new.route.clone();
+    p.domains = dedup(std::mem::take(&mut p.domains).into_iter().chain(domains));
+    let mut late = Vec::new();
+    for a in asns {
+        if !p.asns.contains(&a) {
+            p.asns.push(a);
+        }
+        if asn_networks_at(d, a).is_empty() && fetch_asn_with(d, a, asn).is_err() {
+            late.push(format!("AS{a}"));
+        }
+    }
+    match at {
+        Some(i) => st.profiles[i] = p,
+        None => st.profiles.push(p),
+    }
+    Ok((!late.is_empty()).then(|| format!("игра «{name}»: не скачались подсети {}. Обновите их на вкладке «Игры»", late.join(", "))))
 }
 
 #[derive(Debug, Clone, Default)]

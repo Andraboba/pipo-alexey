@@ -221,7 +221,7 @@ fn bat_in(zdir: &Path, kdir: Option<&Path>, strategy: &str) -> PathBuf {
 
 // ---------- игровой фильтр ----------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GameFilter {
     /// disabled | all | tcp | udp
     pub mode: String,
@@ -944,8 +944,8 @@ fn lists_problem(zdir: &Path, cmd: &str) -> Option<String> {
     let mut dirs: Vec<PathBuf> = files.filter_map(|f| std::path::absolute(bin.join(f).parent()?).ok()).collect();
     dirs.dedup(); // папка почти всегда одна, а same_dir каждый раз ходит на диск
     let (theirs, ours) = (dirs.first()?, zdir.join("lists"));
-    if dirs.iter().any(|d| same_dir(d, &ours)) {
-        return None;
+    if dirs.iter().any(|d| same_dir(d, &ours)) || !theirs.exists() {
+        return None; // прежней папки нет — команду исправит repair_moved
     }
     // без списков Flowseal и *-user.txt winws2 с новой командой не запустится; и те и другие кладёт установка Flowseal
     let step = if ["list-general.txt", "list-general-user.txt"].iter().all(|name| ours.join(name).is_file()) {
@@ -1127,14 +1127,18 @@ enum CommandState {
     Fine,
     /// winws2 с ней не запустится: в наборе больше нет Lua-файла или функции YouTube WS, которые она просит
     Broken,
+    /// папки, из которой она запускает winws2, больше нет: программу перенесли вместе с наборами
+    Moved,
     /// профиля YouTube WS в ней нет, а сейчас он бы собрался: вернулись файлы или включили режим
     NoYoutubeWs,
 }
 
 fn command_state(zdir: &Path, kdir: Option<&Path>, strategy: &str, cmd: &str) -> CommandState {
     let pack = pack_in(zdir, kdir, strategy);
-    if !command_root(cmd).is_some_and(|root| same_dir(&root, &pack)) {
-        return CommandState::Fine; // служба из посторонней папки: при запуске молча менять набор нельзя
+    match command_root(cmd) {
+        Some(root) if same_dir(&root, &pack) => {}
+        Some(root) if !root.exists() && winws_exe(&pack).is_file() => return CommandState::Moved,
+        _ => return CommandState::Fine, // служба из посторонней папки: при запуске молча менять набор нельзя
     }
     let args = plain_args(cmd);
     // service.bat пишет пути к Lua относительно bin
@@ -1166,6 +1170,17 @@ pub fn refresh_command(zdir: &Path) -> Res<()> {
 /// Код выхода winws2, когда не загрузилась его cygwin1.dll. Случайность: бывает примерно раз на 60 запусков, даже с
 /// одним --version, и проходит со следующего.
 pub const CYGWIN_NOT_LOADED: i32 = 0xC000_0142_u32 as i32;
+
+/// Папку с наборами перенесли — исправить команду службы, не дожидаясь запуска: при автозапуске Windows зовёт её сама.
+/// true — исправлена.
+pub fn repair_moved(zdir: &Path) -> Res<bool> {
+    let Some(s) = installed(zdir) else { return Ok(false) };
+    if command_state(&s.zdir, s.kdir.as_deref(), &s.name, &s.cmd) != CommandState::Moved {
+        return Ok(false);
+    }
+    reconfigure_service(zdir)?;
+    Ok(true)
+}
 
 pub fn start_service() -> Res<()> {
     if winws_running() && state().as_deref() != Some("running") {
@@ -1833,6 +1848,23 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% 
         assert_eq!(youtube_ws_problem_in(&ws_pack(&[RETRY, ANTIDPI_109]).z, None, "general (WS)"), None);
     }
 
+    /// Программу перенесли вместе с наборами, а служба зовёт winws2 из прежней папки.
+    #[test]
+    fn service_command_follows_the_moved_folder() {
+        let f = ws_pack(&[RETRY, COMPENSATE, ANTIDPI_107, ("zapret-lib.lua", "")]);
+        let command = |z: &Path| build_bin_path_in(z, None, "general (WS)", &GameFilter::default()).unwrap();
+        let old = command(&f.z);
+        let new = f.tmp.join("Пипо Алексей").join("flowseal");
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        assert_eq!(command_state(&new, None, "general (WS)", &old), CommandState::Fine, "прежняя папка на месте: служба чужая");
+        std::fs::rename(&f.z, &new).unwrap();
+        assert_eq!(command_state(&new, None, "general (WS)", &old), CommandState::Moved);
+        assert_eq!(lists_problem(&new, &old), None);
+        assert_eq!(command_state(&new, None, "general (WS)", &command(&new)), CommandState::Fine);
+        // наборов нет нигде — исправлять нечем
+        assert_eq!(command_state(&f.tmp.join("нет"), None, "general (WS)", &old), CommandState::Fine);
+    }
+
     /// Служба помнит команду, собранную из прежних файлов: набор заменили — winws2 с ней не запустится.
     #[test]
     fn service_command_broken_after_pack_replaced() {
@@ -1904,6 +1936,7 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% 
         let f = ws_pack(&[RETRY, COMPENSATE, ANTIDPI_107]);
         let command = |root: &Path| bat_command(root) + r#" --lua-init=@"..\lua\no-such-file.lua""#;
         let (ours, other) = (command(&f.z), command(&f.tmp.join("Other")));
+        std::fs::create_dir_all(f.tmp.join("Other")).unwrap();
         assert_eq!(command_state(&f.z, Some(&f.z2), "general (WS)", &ours), CommandState::Broken);
         assert_eq!(command_state(&f.z, Some(&f.z2), "general (WS)", &other), CommandState::Fine);
         assert_eq!(service_ws_problem(&f.z, Some(&f.z2), "general (WS)", &other), None);
@@ -2014,6 +2047,7 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% 
         std::fs::remove_file(&user).unwrap(); // Flowseal распаковали вручную и ни разу не запускали
         assert_eq!(advice(), (true, false));
         // посторонняя папка, даже с пробелом в пути; в «Настройках» сменили основную папку
+        std::fs::create_dir_all(f.tmp.join("My zapret").join("lists")).unwrap();
         assert!(problem(&bat_command(&f.tmp.join("My zapret"))).unwrap().contains(r"My zapret\lists."));
         assert!(lists_problem(&f.tmp.join("New"), &of("general (ALT)")).unwrap().contains(&format!("из {}.", f.z.join("lists").display())));
         // списков в команде нет — сказать нечего

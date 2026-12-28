@@ -380,11 +380,18 @@ fn knock(w: &dyn World, ip: &str, host: &str, tries: usize) -> Door {
     door.greets = (1..tries).find_map(|_| w.greets(ip, host));
     if door.greets.is_none() {
         // оба имени — в одни и те же секунды: моргнула связь или медлит сам сервер — не пройдёт и чужое
-        let [a, b, c, d] = std::thread::scope(|s| {
-            [host, host, NEUTRAL, NEUTRAL].map(|name| s.spawn(move || w.greets(ip, name))).map(|t| t.join().ok().flatten())
-        });
-        door.greets = a.or(b);
-        door.by_name = door.greets.is_none() && c.is_some() && d.is_some();
+        let both = || {
+            let [a, b, c, d] = std::thread::scope(|s| {
+                [host, host, NEUTRAL, NEUTRAL].map(|name| s.spawn(move || w.greets(ip, name))).map(|t| t.join().ok().flatten())
+            });
+            (a.or(b), c.is_some() && d.is_some())
+        };
+        let (mut site, mut other) = both();
+        if site.is_none() && other {
+            (site, other) = both(); // на плохой связи так совпадает и случайно, но не дважды подряд
+        }
+        door.by_name = site.is_none() && other;
+        door.greets = site;
     }
     door
 }
@@ -568,8 +575,8 @@ mod tests {
         banned: HashSet<&'static str>,
         /// сколько приветствий подряд не пройдёт, прежде чем приём сменится
         stubborn: AtomicUsize,
-        /// связь плохая: проходит каждое второе приветствие, под любым именем
-        flaky: Option<AtomicUsize>,
+        /// связь плохая: теряются три приветствия из пяти. Сколько уже послано под именем сайта и под чужим
+        flaky: Option<[AtomicUsize; 2]>,
         /// отвечают на всё, но чужим сертификатом
         stubs: HashSet<&'static str>,
         pages: HashMap<(&'static str, &'static str), Page>,
@@ -596,7 +603,7 @@ mod tests {
         }
         fn greets(&self, ip: &str, name: &str) -> Option<u64> {
             assert!(!self.dead.contains(ip));
-            if self.flaky.as_ref().is_some_and(|n| n.fetch_add(1, Ordering::SeqCst) % 5 < 3) {
+            if self.flaky.as_ref().is_some_and(|n| n[usize::from(name == NEUTRAL)].fetch_add(1, Ordering::SeqCst) % 5 < 3) {
                 return None;
             }
             let later = name != NEUTRAL && self.stubborn.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
@@ -704,16 +711,15 @@ mod tests {
     fn strategy_gets_time_to_change_its_trick() {
         let w = |n: usize| Fake { stubborn: n.into(), ..net() };
         assert_eq!(examine(&w(1), "site.com", 2).cause, Cause::Open, "одна потеря — не блокировка");
-        assert_eq!(examine(&w(4), "site.com", 2).cause, Cause::Name);
-        assert_eq!(examine(&w(4), "site.com", 6).cause, Cause::Open);
+        assert_eq!(examine(&w(8), "site.com", 2).cause, Cause::Name);
+        assert_eq!(examine(&w(8), "site.com", 8).cause, Cause::Open);
     }
 
     #[test]
     fn bad_connection_is_not_a_block() {
-        // три приветствия из пяти теряются, какое бы имя ни назвали
-        for start in 0..5 {
-            let w = Fake { flaky: Some(start.into()), ..net() };
-            assert_ne!(cause(&w), Cause::Name, "начали с {start}-го");
+        for (site, other) in (0..5).flat_map(|a| (0..5).map(move |b| (a, b))) {
+            let w = Fake { flaky: Some([site.into(), other.into()]), ..net() };
+            assert_ne!(cause(&w), Cause::Name, "сайт начал с {site}-го, чужое имя с {other}-го");
         }
     }
 

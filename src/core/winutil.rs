@@ -1,10 +1,10 @@
 //! Обёртки над Windows: утилиты без окон, права, процессы, ping, curl, версии exe, реестр.
 //! Перенесено из app/winutil.py; процессы — через Toolhelp32, а не tasklist/taskkill.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -247,6 +247,78 @@ pub fn probe(cmdline: &str, wait: Duration) -> Res<Option<Output>> {
             Ok(None)
         }
     }
+}
+
+/// Общие папки пользователя, куда бы их ни перенесли: «Загрузки», рабочий стол, документы.
+pub fn user_folders() -> Vec<PathBuf> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, SHGetKnownFolderPath};
+    let path = |id: &windows_sys::core::GUID| unsafe {
+        let mut raw = std::ptr::null_mut();
+        let ok = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut raw) == 0;
+        let path = ok.then(|| {
+            let len = (0..).take_while(|&i| *raw.add(i) != 0).count();
+            PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(raw, len)))
+        });
+        CoTaskMemFree(raw as _);
+        path
+    };
+    [&FOLDERID_Downloads, &FOLDERID_Desktop, &FOLDERID_Documents].into_iter().filter_map(path).collect()
+}
+
+/// Обычное окно Windows «Открыть» или «Сохранить как» для файлов .json; save — предложенное имя. None — передумали.
+/// Звать не из потока окна: оно ждёт ответа.
+pub fn ask_file(title: &str, save: Option<&str>) -> Res<Option<PathBuf>> {
+    use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    let mut path = vec![0u16; 32 * 1024];
+    if let Some(name) = save {
+        let name = wide(name);
+        path[..name.len()].copy_from_slice(&name);
+    }
+    let filter: Vec<u16> = "Перенос Пипо Алексея (*.json)\0*.json\0Все файлы\0*.*\0\0".encode_utf16().collect();
+    let (title, ext) = (wide(title), wide("json"));
+    let ask = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: our_window(),
+        lpstrFilter: filter.as_ptr(),
+        lpstrFile: path.as_mut_ptr(),
+        nMaxFile: path.len() as u32,
+        lpstrTitle: title.as_ptr(),
+        lpstrDefExt: ext.as_ptr(),
+        Flags: OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT | if save.is_some() { OFN_OVERWRITEPROMPT } else { OFN_FILEMUSTEXIST },
+        ..unsafe { std::mem::zeroed() }
+    };
+    let mut ask = ask;
+    let failed = unsafe {
+        CoInitializeEx(std::ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
+        let ok = if save.is_some() { GetSaveFileNameW(&mut ask) } else { GetOpenFileNameW(&mut ask) };
+        if ok == 0 { CommDlgExtendedError() } else { 0 }
+    };
+    if failed != 0 {
+        return Err(Error(format!("не открылось окно выбора файла (код {failed})")));
+    }
+    let len = path.iter().position(|&c| c == 0).unwrap_or(0);
+    // при отказе в буфере остаётся предложенное имя без папки
+    let chosen = PathBuf::from(OsString::from_wide(&path[..len]));
+    Ok(Some(chosen).filter(|p| p.is_absolute()))
+}
+
+/// Окно программы, если оно сейчас впереди: чужому окну наш вопрос не хозяин.
+fn our_window() -> windows_sys::Win32::Foundation::HWND {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let (front, mut pid) = (GetForegroundWindow(), 0);
+        GetWindowThreadProcessId(front, &mut pid);
+        if pid == std::process::id() { front } else { std::ptr::null_mut() }
+    }
+}
+
+/// На встроенном диске: не на флешке, не в сети и не на компакт-диске.
+pub fn on_fixed_drive(dir: &Path) -> bool {
+    const FIXED: u32 = 3;
+    let root = dir.ancestors().last().unwrap_or(dir);
+    unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(wide(root).as_ptr()) == FIXED }
 }
 
 /// Подождать процесс: код выхода или None, если он всё ещё работает.
@@ -845,5 +917,31 @@ mod probe_tests {
     fn probe_kills_long_running() {
         let r = probe(r#""C:\Windows\System32\ping.exe" -n 30 127.0.0.1"#, Duration::from_millis(800)).unwrap();
         assert!(r.is_none());
+    }
+
+    /// Настоящее окно выбора файла: мелькнёт на экране и закроется само. cargo test -- --ignored live_file_dialog
+    #[test]
+    #[ignore]
+    fn live_file_dialog() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_COMMAND};
+        let answer = |title: &'static str, save: Option<&'static str>, button: usize| {
+            let asked = std::thread::spawn(move || ask_file(title, save));
+            for _ in 0..200 {
+                let w = unsafe { FindWindowW(std::ptr::null(), wide(title).as_ptr()) };
+                if !w.is_null() {
+                    std::thread::sleep(Duration::from_millis(400));
+                    unsafe { PostMessageW(w, WM_COMMAND, button, 0) };
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            asked.join().unwrap().unwrap()
+        };
+        let (ok, cancel) = (1, 2);
+        assert_eq!(answer("Пипо: проверка отказа", Some("Перенос.json"), cancel), None);
+        let saved = answer("Пипо: проверка сохранения", Some("Пипо Алексей 28.12.2026"), ok).unwrap();
+        assert!(saved.is_absolute() && saved.ends_with("Пипо Алексей 28.12.2026.json"), "{}", saved.display());
+        assert!(!saved.exists(), "окно только спрашивает");
+        assert_eq!(answer("Пипо: проверка открытия", None, cancel), None);
     }
 }

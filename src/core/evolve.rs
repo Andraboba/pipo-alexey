@@ -1629,6 +1629,8 @@ pub fn custom_domains(targets: &[Target]) -> Vec<String> {
 
 // По образцу general (SIMPLE FAKE) сборки kinlay0: QUIC, Discord и игры — как там,
 // а для TLS (YouTube, домены из списков, IP из ipset) — найденная цепочка.
+const ABOUT: &str = ":: Создано Пипо Алексеем (эволюция стратегий): ";
+const SPARE: &str = "; про запас: ";
 const TEMPLATE: &str = r##"@echo off
 chcp 65001 > nul
 :: 65001 - UTF-8
@@ -1678,7 +1680,7 @@ pub fn render_bat(chains: &[Vec<String>]) -> String {
     let parsed: Genome = chains.iter().flatten().filter_map(|x| parse_step(x)).collect();
     let blobs: String = inline_blob_args(&parsed).iter().map(|a| format!("{a} ^\n")).collect();
     let about: Vec<String> = chains.iter().map(|c| c.join(" → ")).collect();
-    text.replace("{blobs}", &blobs).replace("{about}", &about.join("; про запас: "))
+    text.replace("{blobs}", &blobs).replace("{about}", &about.join(SPARE))
 }
 
 /// Профиль шаблона, в котором TLS идёт по приёмам по очереди. Настройки circular — как в general (CIRCULAR) сборки
@@ -1699,6 +1701,28 @@ fn in_turn(line: &str, turns: &str) -> String {
 fn evo_number(stem: &str) -> Option<u64> {
     let n = stem.strip_prefix("general (PIPO EVO ")?.strip_suffix(')')?;
     (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok()).flatten()
+}
+
+/// Стратегии, которые «Эволюция» сохранила в этот набор: имя без пометки и приёмы, первый главный.
+pub fn found(kdir: &Path) -> Vec<(String, Vec<Vec<String>>)> {
+    let names = std::fs::read_dir(kdir).into_iter().flatten().flatten().filter_map(|e| Some(e.file_name().to_str()?.strip_suffix(".bat")?.to_owned()));
+    let mut names: Vec<(u64, String)> = names.filter_map(|n| Some((evo_number(&n)?, n))).collect();
+    names.sort();
+    let tricks = |name: &str| {
+        let text = settings::read_text(&kdir.join(format!("{name}.bat"))).ok()?;
+        let about = text.lines().find_map(|l| l.strip_prefix(ABOUT))?;
+        let chains: Vec<Vec<String>> = about.split(SPARE).map(|c| c.split(" → ").map(|s| s.trim().to_owned()).collect()).collect();
+        chains.iter().all(|c| check_steps(c).is_ok()).then_some(chains)
+    };
+    names.into_iter().filter_map(|(_, n)| tricks(&n).map(|t| (n, t))).collect()
+}
+
+/// Записать стратегию с другого компьютера в набор kdir. → её имя здесь.
+pub fn save_found(kdir: &Path, chains: &[Vec<String>]) -> Res<String> {
+    if chains.is_empty() || chains.len() > 8 {
+        bail!("в ней нет ни одного приёма или их слишком много");
+    }
+    save_bat_in(kdir, chains)
 }
 
 fn save_bat_in(kdir: &Path, chains: &[Vec<String>]) -> Res<String> {

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::split::{self, Fetch, Game, Merged, Rule};
 use super::zapret::{self, GameFilter};
-use super::{evolve, plural, settings, Error, Res};
+use super::{evolve, lights, plural, settings, Error, Res};
 use crate::bail;
 
 /// Версия формата. В файле больше — его сохранила программа новее.
@@ -61,6 +61,8 @@ pub struct Taste {
     notify: bool,
     #[serde(default)]
     by_network: bool,
+    /// сайты, за которыми следит «Пульт»
+    sites: Option<Vec<String>>,
 }
 
 impl Taste {
@@ -71,6 +73,7 @@ impl Taste {
             vpn_switch: s.vpn_switch,
             notify: s.notify,
             by_network: s.by_network,
+            sites: Some(s.sites.clone()),
         }
     }
 
@@ -82,6 +85,10 @@ impl Taste {
             s.ui_scale = self.ui_scale.clone();
         }
         (s.vpn_switch, s.notify, s.by_network) = (self.vpn_switch, self.notify, self.by_network);
+        if let Some(sites) = &self.sites {
+            let own = sites.iter().filter_map(|v| split::normalize(v).ok()).filter(|(kind, _)| kind == "domain");
+            s.sites = own.map(|(_, host)| host).take(lights::SITES_MAX).collect();
+        }
     }
 }
 
@@ -210,6 +217,17 @@ mod tests {
 
     fn no_net(url: &str) -> Res<String> {
         Err(Error(format!("нет сети: {url}")))
+    }
+
+    #[test]
+    fn sites_of_the_panel_move_too() {
+        let there = settings::Settings { sites: ["https://Rutracker.org/forum", "1.1.1.1", "не сайт"].map(String::from).into(), ..Default::default() };
+        let mut here = settings::Settings::default();
+        Taste::of(&there).put(&mut here);
+        assert_eq!(here.sites, ["rutracker.org"], "в чужом файле может лежать что угодно");
+        let old: Taste = serde_json::from_str(r#"{"notify": true}"#).unwrap();
+        old.put(&mut here);
+        assert_eq!(here.sites, ["rutracker.org"], "прежняя версия о них не знала");
     }
 
     #[test]

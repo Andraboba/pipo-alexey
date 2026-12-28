@@ -116,6 +116,8 @@ pub struct Settings {
     /// своя стратегия для каждой сети и сами сети
     pub by_network: bool,
     pub places: Places,
+    /// сайты, которые «Пульт» проверяет вместе с YouTube и Discord
+    pub sites: Vec<String>,
     /// о каких новых версиях уже сказали
     pub told: Vec<String>,
 }
@@ -134,6 +136,7 @@ impl Default for Settings {
             notify: true,
             by_network: false,
             places: Places::default(),
+            sites: vec!["store.steampowered.com".into()],
             told: Vec::new(),
         }
     }
@@ -167,8 +170,9 @@ impl Settings {
             *field = raw.get(key).and_then(Value::as_bool).unwrap_or(*field);
         }
         s.places = raw.get("places").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
-        let told = raw.get("told").and_then(Value::as_array).into_iter().flatten();
-        s.told = told.filter_map(Value::as_str).map(str::to_owned).collect();
+        let list = |k: &str| raw.get(k).and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(str::to_owned).collect());
+        s.sites = list("sites").unwrap_or(s.sites);
+        s.told = list("told").unwrap_or_default();
         s
     }
 
@@ -185,6 +189,7 @@ impl Settings {
             "notify": self.notify,
             "by_network": self.by_network,
             "places": self.places,
+            "sites": self.sites,
             "told": self.told,
         })
     }
@@ -385,6 +390,7 @@ mod tests {
             notify: false,
             by_network: true,
             places,
+            sites: vec!["example.com".into()],
             told: vec!["Flowseal 2.1.0".into()],
         };
         assert_eq!(Settings::from_json(s.to_json(&usual()).as_object().unwrap(), &usual()), s);

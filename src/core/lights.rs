@@ -1,4 +1,4 @@
-//! Светофор «Пульта»: что на самом деле работает сейчас — YouTube, Discord, игры.
+//! Светофор «Пульта»: что на самом деле работает сейчас — YouTube, Discord, игры и сайты, которые добавил пользователь.
 //!
 //! Проверяем той же дорогой, какой ходят программы: включён VPN — через него, и о запрете такой итог не говорит.
 //! Сайт открыт, только если прошли и простой запрос, и рукопожатие размером как у браузера: curl проходит и там,
@@ -16,20 +16,26 @@ use super::lists::{Lists, Way};
 use super::scan::{self, CheckRes, Target};
 use super::{net, winutil, zapret};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Больше своих сайтов не держим: каждый проверяется при всяком переключении запрета и VPN.
+pub const SITES_MAX: usize = 6;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum What {
     Youtube,
     Discord,
     Games,
+    /// свой сайт
+    Site(String),
 }
 
 impl What {
     /// Сайты, по которым видно сервис. У игр их нет: там проверяется связь с игровыми серверами.
-    pub fn parts(self) -> &'static [Part] {
+    pub fn parts(&self) -> Vec<Part> {
         match self {
-            What::Youtube => &YOUTUBE,
-            What::Discord => &DISCORD,
-            What::Games => &[],
+            What::Youtube => YOUTUBE.map(part).into(),
+            What::Discord => DISCORD.map(part).into(),
+            What::Games => Vec::new(),
+            What::Site(host) => vec![part((host, "сайт", false))],
         }
     }
 }
@@ -69,8 +75,8 @@ pub fn check(zdir: &Path, what: What, with: Scene) -> Option<Fact> {
         !changed.get()
     };
     let (via, got) = match what {
-        What::Youtube | What::Discord => service(zdir, what.parts(), with),
         What::Games => games(zdir, &same)?,
+        _ => service(zdir, &what.parts(), with),
     };
     (same() && Scene::now() == with).then(|| Fact { via, got, at: super::now() })
 }
@@ -117,24 +123,24 @@ fn system_proxy() -> bool {
 }
 
 /// Часть сервиса и сайт, по которому её видно.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Part {
-    host: &'static str,
+    host: String,
     pub name: &'static str,
     /// «открываются», а не «открывается»
     pub many: bool,
 }
 
-const fn part(host: &'static str, name: &'static str, many: bool) -> Part {
-    Part { host, name, many }
+fn part((host, name, many): (&str, &'static str, bool)) -> Part {
+    Part { host: host.into(), name, many }
 }
 
-const YOUTUBE: [Part; 3] = [part("www.youtube.com", "сайт", false), part("i.ytimg.com", "обложки", true), part("redirector.googlevideo.com", "видео", false)];
-const DISCORD: [Part; 4] = [
-    part("discord.com", "сайт", false),
-    part("gateway.discord.gg", "чат", false),
-    part("cdn.discordapp.com", "картинки", true),
-    part("updates.discord.com", "обновления", true), // без них программа Discord не запускается
+const YOUTUBE: [(&str, &str, bool); 3] = [("www.youtube.com", "сайт", false), ("i.ytimg.com", "обложки", true), ("redirector.googlevideo.com", "видео", false)];
+const DISCORD: [(&str, &str, bool); 4] = [
+    ("discord.com", "сайт", false),
+    ("gateway.discord.gg", "чат", false),
+    ("cdn.discordapp.com", "картинки", true),
+    ("updates.discord.com", "обновления", true), // без них программа Discord не запускается
 ];
 
 /// Что с сайтом.
@@ -182,7 +188,7 @@ fn via(zdir: &Path, parts: &[Part], with: Scene, got: &Got) -> Option<Via> {
         return with.vpn.then_some(Via::Vpn); // адреса сейчас искать негде
     }
     let parts = decisive(parts, got);
-    let ip = |p: &Part| (p.host, 443).to_socket_addrs().ok()?.map(|a| a.ip()).find(IpAddr::is_ipv4);
+    let ip = |p: &Part| (p.host.as_str(), 443).to_socket_addrs().ok()?.map(|a| a.ip()).find(IpAddr::is_ipv4);
     let ips: Vec<Option<IpAddr>> = parts.iter().map(ip).collect();
     if ips.iter().flatten().any(|ip| matches!(ip, IpAddr::V4(ip) if gamelink::through_vpn(*ip))) {
         return Some(Via::Vpn);
@@ -191,14 +197,14 @@ fn via(zdir: &Path, parts: &[Part], with: Scene, got: &Got) -> Option<Via> {
         return Some(Via::Direct);
     }
     let lists = Lists::load(&zapret::live_dir(zdir));
-    let taken = parts.iter().zip(ips).any(|(p, ip)| lists.site(p.host, ip) == Way::Zapret);
+    let taken = parts.iter().zip(ips).any(|(p, ip)| lists.site(&p.host, ip) == Way::Zapret);
     Some(if taken { Via::Zapret } else { Via::Past })
 }
 
 /// По кому судить о дороге: по тем, кто не открылся, иначе совет был бы не про них. Открылись все — по всем.
 fn decisive(parts: &[Part], got: &Got) -> Vec<Part> {
     let bad: Vec<Part> = match got {
-        Got::Sites(s) => s.iter().filter(|(_, s)| *s != Site::Open).map(|(p, _)| *p).collect(),
+        Got::Sites(s) => s.iter().filter(|(_, s)| *s != Site::Open).map(|(p, _)| p.clone()).collect(),
         _ => Vec::new(),
     };
     if bad.is_empty() { parts.to_vec() } else { bad }
@@ -224,7 +230,7 @@ const TRIES: usize = 3;
 
 /// Проверить сайты. Одно потерянное рукопожатие — ещё не поломка, поэтому кто не прошёл, того спрашиваем снова.
 fn sites(parts: &[Part], check: &dyn Fn(&[Target]) -> BTreeMap<String, CheckRes>, online: &dyn Fn() -> bool) -> Got {
-    let mut tries: Vec<(Part, Vec<CheckRes>)> = parts.iter().map(|p| (*p, Vec::new())).collect();
+    let mut tries: Vec<(Part, Vec<CheckRes>)> = parts.iter().map(|p| (p.clone(), Vec::new())).collect();
     for _ in 0..TRIES {
         let again: Vec<Target> = tries.iter().filter(|(_, t)| !settled(t)).map(|(p, _)| target(p)).collect();
         if again.is_empty() {
@@ -232,7 +238,7 @@ fn sites(parts: &[Part], check: &dyn Fn(&[Target]) -> BTreeMap<String, CheckRes>
         }
         let mut got = check(&again);
         for (p, t) in &mut tries {
-            t.extend(got.remove(p.host));
+            t.extend(got.remove(&p.host));
         }
     }
     let found: Vec<(Part, Site)> = tries.into_iter().map(|(p, t)| (p, site(&t))).collect();
@@ -243,7 +249,7 @@ fn sites(parts: &[Part], check: &dyn Fn(&[Target]) -> BTreeMap<String, CheckRes>
 }
 
 fn target(p: &Part) -> Target {
-    Target { url: Some(format!("https://{}", p.host)), ..scan::target(p.host, p.name, "url", "") }
+    Target { url: Some(format!("https://{}", p.host)), ..scan::target(&p.host, p.name, "url", "") }
 }
 
 /// Открылся и простому запросу, и браузеру, и ждать не пришлось.
@@ -299,19 +305,19 @@ mod tests {
     }
 
     fn ask_with(script: &[&str], online: &dyn Fn() -> bool) -> (Got, Vec<usize>) {
-        const PARTS: [Part; 3] = [part("a", "сайт", false), part("b", "чат", false), part("c", "видео", false)];
+        let parts = [("a", "сайт", false), ("b", "чат", false), ("c", "видео", false)].map(part);
         let asked = RefCell::new(vec![0; script.len()]);
         let check = |targets: &[Target]| {
             let one = |t: &Target| {
                 assert_eq!(t.url.as_deref(), Some(format!("https://{}", t.id).as_str()));
-                let i = PARTS.iter().position(|p| p.host == t.id).unwrap();
+                let i = parts.iter().position(|p| p.host == t.id).unwrap();
                 let n = asked.borrow()[i];
                 asked.borrow_mut()[i] += 1;
                 (t.id.clone(), answer(script[i].chars().nth(n).expect("спросили лишний раз")))
             };
             targets.iter().map(one).collect()
         };
-        let got = sites(&PARTS[..script.len()], &check, online);
+        let got = sites(&parts[..script.len()], &check, online);
         (got, asked.into_inner())
     }
 
@@ -344,8 +350,9 @@ mod tests {
 
     #[test]
     fn road_is_judged_by_those_who_failed() {
-        let found = |s: [Site; 2]| Got::Sites(DISCORD.into_iter().zip(s).collect());
-        let hosts = |got: &Got| decisive(&DISCORD[..2], got).iter().map(|p| p.host).collect::<Vec<_>>();
+        let parts = What::Discord.parts();
+        let found = |s: [Site; 2]| Got::Sites(parts.iter().cloned().zip(s).collect());
+        let hosts = |got: &Got| decisive(&parts[..2], got).into_iter().map(|p| p.host).collect::<Vec<_>>();
         assert_eq!(hosts(&found([Site::Open, Site::Open])), ["discord.com", "gateway.discord.gg"]);
         assert_eq!(hosts(&found([Site::Open, Site::Closed])), ["gateway.discord.gg"]);
         assert_eq!(hosts(&Got::Offline), ["discord.com", "gateway.discord.gg"]);
@@ -387,10 +394,10 @@ mod tests {
         let with = Scene::now();
         println!("карты {:?}, VPN {}, прокси {}, запрет {}, узнать всё это — {} мс", with.cards, with.vpn, with.proxy, with.winws.is_some(), t.elapsed().as_millis());
         std::thread::scope(|s| {
-            for what in [What::Youtube, What::Discord, What::Games] {
+            for what in [What::Youtube, What::Discord, What::Games, What::Site("store.steampowered.com".into())] {
                 s.spawn(move || {
                     let t = std::time::Instant::now();
-                    let fact = check(Path::new("C:/Zapret"), what, with);
+                    let fact = check(Path::new("C:/Zapret"), what.clone(), with);
                     let took = t.elapsed().as_secs_f64();
                     match fact.map(|f| (f.via, f.got)) {
                         Some((via, Got::Games(r))) => println!("{what:?}: {took:.1} с, {via:?}, {:?}, потери {} %, молчат {:?}", r.verdict(), r.loss(), r.silent()),

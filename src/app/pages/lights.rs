@@ -1,34 +1,58 @@
-//! «Что сейчас работает» на «Пульте»: YouTube, Discord, игры. Когда проверять и что написать.
+//! «Что сейчас работает» на «Пульте»: YouTube, Discord, игры и свои сайты. Когда проверять и что написать.
 
 use crate::app::{post, spawn, App, Tab};
 use crate::core::gamelink::{Report, Verdict};
 use crate::core::jobs::{Kind, State as JState};
-use crate::core::lights::{Fact, Got, Part, Scene, Site, Via, What};
-use crate::core::{api, local_from_unix, now};
+use crate::core::lights::{Fact, Got, Part, Scene, Site, Via, What, SITES_MAX};
+use crate::core::{api, local_from_unix, now, split};
 use crate::ui::gfx::{Icon, Rect};
-use crate::ui::ui::{id, Btn, Ui};
+use crate::ui::ui::{id, id2, Btn, Ui};
 
 use super::panel::big_lamp;
-use super::{hint, title};
+use super::{hint, title, Row as Line};
 
-const ROWS: [(What, &str); 3] = [(What::Youtube, "YouTube"), (What::Discord, "Discord"), (What::Games, "Игры")];
+/// За чем следим: сервисы и сайты, которые выбрал пользователь.
+fn watched(sites: &[String]) -> Vec<What> {
+    let own = sites.iter().take(SITES_MAX).cloned().map(What::Site);
+    [What::Youtube, What::Discord, What::Games].into_iter().chain(own).collect()
+}
+
+fn name(what: &What) -> String {
+    match what {
+        What::Youtube => "YouTube".into(),
+        What::Discord => "Discord".into(),
+        What::Games => "Игры".into(),
+        What::Site(host) if host.ends_with("steampowered.com") => "Steam".into(),
+        What::Site(host) => host.strip_prefix("www.").unwrap_or(host).into(),
+    }
+}
 
 /// Живёт дольше окна: пока идёт новая проверка, на виду прежний итог.
 #[derive(Default)]
 pub struct State {
     /// с чем проверяли
     scene: Option<Scene>,
-    /// проверить, даже если ничего не сменилось
+    /// проверить всё, даже если ничего не сменилось
     asked: bool,
     /// номер последней проверки
     run: u64,
-    rows: [Row; 3],
+    rows: Vec<Row>,
+    /// открыт список своих сайтов
+    edit: bool,
+    text: String,
 }
 
-#[derive(Default)]
 struct Row {
-    checking: bool,
+    what: What,
+    /// номер идущей проверки
+    checking: Option<u64>,
     fact: Option<Fact>,
+}
+
+impl Row {
+    fn new(what: What) -> Row {
+        Row { what, checking: None, fact: None }
+    }
 }
 
 impl State {
@@ -37,45 +61,58 @@ impl State {
         self.asked = true;
     }
 
-    /// Пришло свежее состояние. hold — запрет сейчас запускают, останавливают или подменяют. Some — пора проверять,
-    /// это номер проверки.
-    fn update(&mut self, scene: Scene, hold: bool, now: f64) -> Option<u64> {
+    /// Пришло свежее состояние. hold — запрет сейчас запускают, останавливают или подменяют. Возвращает, что пора
+    /// проверить: номер проверки и что.
+    fn update(&mut self, watched: Vec<What>, scene: Scene, hold: bool, now: f64) -> Vec<(u64, What)> {
+        // добавили или убрали сайт — остальные строки на месте
+        let mut old = std::mem::take(&mut self.rows);
+        self.rows = watched.into_iter().map(|w| old.iter().position(|r| r.what == w).map(|i| old.remove(i)).unwrap_or_else(|| Row::new(w))).collect();
         if self.scene != Some(scene) {
-            // прежние итоги были не про это
-            *self = State { scene: Some(scene), asked: true, run: self.run + 1, ..State::default() };
+            self.scene = Some(scene);
+            self.start_over();
+            self.rows.iter_mut().for_each(|r| r.fact = None); // прежние итоги были не про это
         }
         if hold {
             self.start_over();
-            return None;
+            return Vec::new();
         }
-        if self.rows.iter().any(|r| r.checking) {
+        if self.rows.iter().any(|r| r.checking.is_some()) {
             self.asked = false; // идущая проверка и ответит
         }
-        if !self.asked || scene.warming_up(now) {
-            return None;
+        if scene.warming_up(now) {
+            return Vec::new();
         }
-        self.asked = false;
-        self.run += 1;
-        self.rows.iter_mut().for_each(|r| r.checking = true);
-        Some(self.run)
+        let all = std::mem::take(&mut self.asked);
+        let mut out = Vec::new();
+        for r in self.rows.iter_mut().filter(|r| r.checking.is_none() && (all || r.fact.is_none())) {
+            self.run += 1;
+            r.checking = Some(self.run);
+            out.push((self.run, r.what.clone()));
+        }
+        out
     }
 
     /// Идущая проверка уже не годится: проверить заново, как только можно будет.
     fn start_over(&mut self) {
-        self.run += 1;
         self.asked = true;
-        self.rows.iter_mut().for_each(|r| r.checking = false);
+        self.rows.iter_mut().for_each(|r| r.checking = None);
     }
 
-    /// Строка i проверена. None — пока проверяли, обстановка сменилась.
-    fn finish(&mut self, run: u64, i: usize, fact: Option<Fact>) {
-        if run != self.run {
-            return;
-        }
+    /// Проверка run закончилась. None — пока проверяли, обстановка сменилась.
+    fn finish(&mut self, run: u64, fact: Option<Fact>) {
+        let Some(row) = self.rows.iter_mut().find(|r| r.checking == Some(run)) else { return };
         match fact {
-            Some(_) => self.rows[i] = Row { checking: false, fact },
+            Some(_) => (row.checking, row.fact) = (None, fact),
             None => self.start_over(),
         }
+    }
+
+    /// Свой сайт, который сейчас не открывается.
+    fn broken(&self) -> Option<&str> {
+        self.rows.iter().find_map(|r| match (&r.what, r.fact.as_ref().map(|f| &f.got)) {
+            (What::Site(host), Some(Got::Sites(s))) if s.iter().any(|(_, s)| *s != Site::Open) => Some(host.as_str()),
+            _ => None,
+        })
     }
 }
 
@@ -84,12 +121,12 @@ pub fn on_status(app: &mut App) {
     let Some(scene) = app.status.as_ref().filter(|_| app.window_open).map(|s| s.scene) else { return };
     // запрет ещё работает со старыми настройками: через что идёт трафик, узнали бы по новым и соврали
     let hold = held_by(app).is_some() || app.zapret_busy() || app.restart_needed;
-    let Some(run) = app.lights.update(scene, hold, now()) else { return };
-    for (i, (what, _)) in ROWS.into_iter().enumerate() {
+    let due = app.lights.update(watched(&app.settings.sites), scene, hold, now());
+    for (run, what) in due {
         spawn(move || {
             let fact = api::light(what, scene);
             post(Box::new(move |app: &mut App| {
-                app.lights.finish(run, i, fact);
+                app.lights.finish(run, fact);
                 app.dirty = true;
             }));
         });
@@ -105,7 +142,7 @@ fn held_by(app: &App) -> Option<Kind> {
 pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let held = held_by(app);
     let wait = held.is_some() || app.restart_needed;
-    let checking = !wait && (app.lights.asked || app.lights.rows.iter().any(|r| r.checking));
+    let checking = !wait && (app.lights.asked || app.lights.rows.iter().any(|r| r.checking.is_some()));
     let label = if checking { "Проверяю…" } else { "Проверить" };
     let bx = x + w - ui.icon_btn_w(label, true);
     if ui.icon_button(id("lights-run"), bx, y - ui.px(3.0), Icon::Refresh, label, Btn::Normal, !checking && !wait, true).1 {
@@ -127,34 +164,103 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         y = hint(ui, x, y - ui.px(2.0), w, note) - ui.px(4.0);
     }
     y += ui.px(8.0);
-    for (i, ((what, name), row)) in ROWS.into_iter().zip(&app.lights.rows).enumerate() {
+    if app.lights.rows.is_empty() {
+        app.lights.rows = watched(&app.settings.sites).into_iter().map(Row::new).collect(); // состояние ещё не пришло
+    }
+    for (i, row) in app.lights.rows.iter().enumerate() {
+        let what = &row.what;
         if i > 0 {
             ui.hline(x, y, w, ui.th.line);
         }
         let quiet = |state, text: String| Say { lamp: "", state, text, via: None };
         let (s, when) = match (held, &row.fact) {
             (Some(kind), _) => (quiet("Жду", format!("Идёт {}. Проверю, когда закончится", kind.busy_name())), String::new()),
-            (None, Some(fact)) if checking && (row.checking || app.lights.asked) => (say(what, fact, filter), "проверяю…".into()),
+            (None, Some(fact)) if checking && (row.checking.is_some() || app.lights.asked) => (say(what, fact, filter), "проверяю…".into()),
             (None, Some(fact)) => (say(what, fact, filter), format!("проверено {}", clock(fact.at))),
             (None, None) if wait => (quiet("Жду", String::new()), String::new()),
             (None, None) => {
-                let text = if what == What::Games { "15–30 секунд. Запрет и игры работают как обычно" } else { "" };
+                let text = if *what == What::Games { "15–30 секунд. Запрет и игры работают как обычно" } else { "" };
                 (quiet("Проверяю…", text.into()), String::new())
             }
         };
-        y = line(ui, x, y + ui.px(12.0), w, name, &s, &when) + ui.px(12.0);
+        y = line(ui, x, y + ui.px(12.0), w, &name(what), &s, &when) + ui.px(12.0);
     }
     // остальные сайты
     ui.hline(x, y, w, ui.th.line);
     let (f, l) = (ui.font(13.0, false), "Найти причину");
-    let (bw, bh) = (ui.btn_w(l, true), ui.btn_h(true));
+    let edit = if app.lights.edit { "Готово" } else { "Свои сайты" };
+    let (bw, ew, bh) = (ui.btn_w(l, true), ui.btn_w(edit, true), ui.btn_h(true));
     y += ui.px(12.0);
-    ui.text(x + ui.px(48.0), y + (bh - ui.lh(f)) / 2, f, ui.th.muted, "Не открывается другой сайт?");
-    if ui.button(id("lights-site"), x + w - bw, y, l, Btn::Normal, true, true).1 {
-        app.go(Tab::Diag);
-        ui.st.focus = Some(id("site"));
+    let broken = app.lights.broken().map(str::to_owned);
+    let about = broken.as_ref().map_or("Не открывается другой сайт?".into(), |host| format!("Не открывается {}?", name(&What::Site(host.clone()))));
+    let left = x + w - bw - ui.px(8.0) - ew;
+    ui.text_fit(x + ui.px(48.0), y + (bh - ui.lh(f)) / 2, left - x - ui.px(60.0), f, ui.th.muted, &about);
+    if ui.button(id("lights-edit"), left, y, edit, Btn::Normal, true, true).1 {
+        app.lights.edit = !app.lights.edit;
+        if app.lights.edit {
+            ui.st.focus = Some(id("lights-new"));
+        }
     }
-    y + bh
+    if ui.button(id("lights-site"), x + w - bw, y, l, Btn::Normal, true, true).1 {
+        match broken {
+            Some(host) => super::site::open(app, &host),
+            None => {
+                app.go(Tab::Diag);
+                ui.st.focus = Some(id("site"));
+            }
+        }
+    }
+    if app.lights.edit { own_sites(app, ui, x + ui.px(48.0), y + bh + ui.px(12.0), w - ui.px(48.0)) } else { y + bh }
+}
+
+/// Какие сайты проверять вместе с YouTube и Discord.
+fn own_sites(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
+    let mut sites = app.settings.sites.clone();
+    let mut y = y;
+    if !sites.is_empty() {
+        let mut row = Line::new(ui, x, y, w);
+        let mut gone = None;
+        for (i, host) in sites.iter().enumerate() {
+            let label = name(&What::Site(host.clone()));
+            let (bx, by) = row.place(ui, ui.icon_btn_w(&label, true), ui.btn_h(true));
+            let key = id2(id("lights-del"), host);
+            let (r, go) = ui.icon_button(key, bx, by, Icon::Trash, &label, Btn::Normal, true, true);
+            ui.tooltip(id2(key, "tip"), r, &format!("Больше не проверять {host}"));
+            if go {
+                gone = Some(i);
+            }
+        }
+        if let Some(i) = gone {
+            sites.remove(i);
+        }
+        y = row.bottom() + ui.px(12.0);
+    }
+    let (l, h, g) = ("Следить за сайтом", ui.px(36.0), ui.px(8.0));
+    let bw = ui.btn_w(l, false);
+    let fw = (w - bw - g).min(ui.px(360.0));
+    let room = sites.len() < SITES_MAX;
+    let (_, enter) = ui.edit(id("lights-new"), Rect::new(x, y, fw, h), &mut app.lights.text, "example.com", room);
+    let can = room && !app.lights.text.trim().is_empty();
+    let add = ui.button(id("lights-add"), x + fw + g, y, l, Btn::Normal, can, false).1;
+    if (add || enter) && can {
+        match split::normalize(&app.lights.text) {
+            Ok((kind, host)) if kind == "domain" => {
+                app.lights.text.clear();
+                if !sites.contains(&host) {
+                    sites.push(host);
+                }
+            }
+            Ok(_) => app.toast_err("Нужен сайт: например, example.com"),
+            Err(e) => app.toast_err(e.0),
+        }
+    }
+    if sites != app.settings.sites {
+        app.settings.sites = sites.clone();
+        app.save_ui(move |s| s.sites = sites);
+        app.refresh_status(); // новый сайт проверится сразу
+    }
+    let about = if room { "Проверю их вместе с YouTube и Discord: когда откроете окно, переключите запрет или VPN" } else { "Больше шести сайтов не проверяю. Уберите лишний, чтобы добавить новый" };
+    hint(ui, x, y + h, w, about) - ui.px(12.0)
 }
 
 /// Строка: лампа и имя слева, пояснение, справа дорога и время. В тесном окне пояснение ниже, во всю ширину.
@@ -223,7 +329,7 @@ struct Say {
 }
 
 /// Итог проверки человеческими словами. filter — режим игрового фильтра.
-fn say(what: What, fact: &Fact, filter: &str) -> Say {
+fn say(what: &What, fact: &Fact, filter: &str) -> Say {
     let via = fact.via;
     let ((lamp, state), text) = match &fact.got {
         Got::Sites(sites) => about_sites(what, sites, via),
@@ -244,10 +350,13 @@ const UNKNOWN: Mark = ("", "Не проверено");
 
 const OTHER_VPN: &str = "Попробуйте другой сервер VPN";
 
-fn about_sites(what: What, sites: &[(Part, Site)], via: Option<Via>) -> (Mark, String) {
-    let bad: Vec<Part> = sites.iter().filter(|(_, s)| *s != Site::Open).map(|(p, _)| *p).collect();
+fn about_sites(what: &What, sites: &[(Part, Site)], via: Option<Via>) -> (Mark, String) {
+    let bad: Vec<&Part> = sites.iter().filter(|(_, s)| *s != Site::Open).map(|(p, _)| p).collect();
+    if let What::Site(host) = what {
+        return about_own(host, sites.first().map_or(Site::Closed, |(_, s)| *s), via);
+    }
     if bad.is_empty() {
-        let calls = if what == What::Discord { ". Звонки так не проверить" } else { "" };
+        let calls = if *what == What::Discord { ". Звонки так не проверить" } else { "" };
         return (WORKS, format!("Открываются {}{calls}", listed(sites.iter().map(|(p, _)| p.name))));
     }
     let dead = sites.iter().all(|(_, s)| *s == Site::Closed);
@@ -262,23 +371,37 @@ fn about_sites(what: What, sites: &[(Part, Site)], via: Option<Via>) -> (Mark, S
     (if dead { BROKEN } else { PARTLY }, text)
 }
 
+/// О сайте пользователя: он один, поэтому без «сайт, чат и картинки». Причину скажет «Диагностика».
+fn about_own(host: &str, site: Site, via: Option<Via>) -> (Mark, String) {
+    let Some((_, how, _)) = HOW.iter().find(|(s, _, _)| *s == site) else { return (WORKS, format!("открывается {host}")) };
+    let text = match via {
+        Some(Via::Vpn) => format!("{how}. {OTHER_VPN}"),
+        Some(Via::Zapret) => format!("{how}. Другую стратегию найдёт «Подбор»"),
+        Some(Via::Past) => format!("{how}, а запрет его не трогает"),
+        Some(Via::Direct) => format!("без запрета {how}"),
+        None => (*how).into(),
+    };
+    (if site == Site::Closed { BROKEN } else { PARTLY }, text)
+}
+
+const HOW: [(Site, &str, &str); 4] = [
+    (Site::Closed, "не открывается", "не открываются"),
+    (Site::Stuck, "в браузере зависает", "в браузере зависают"),
+    (Site::Shaky, "не всегда открывается", "не всегда открываются"),
+    (Site::Slow, "медленно открывается", "медленно открываются"),
+];
+
 /// «не открывается видео, в браузере зависают сайт и чат»
 fn trouble(sites: &[(Part, Site)]) -> String {
-    const HOW: [(Site, &str, &str); 4] = [
-        (Site::Closed, "не открывается", "не открываются"),
-        (Site::Stuck, "в браузере зависает", "в браузере зависают"),
-        (Site::Shaky, "не всегда открывается", "не всегда открываются"),
-        (Site::Slow, "медленно открывается", "медленно открываются"),
-    ];
     let group = |(how, one, many): &(Site, &str, &str)| {
-        let parts: Vec<Part> = sites.iter().filter(|(_, s)| s == how).map(|(p, _)| *p).collect();
+        let parts: Vec<&Part> = sites.iter().filter(|(_, s)| s == how).map(|(p, _)| p).collect();
         let verb = if single(&parts) { one } else { many };
         (!parts.is_empty()).then(|| format!("{verb} {}", listed(parts.iter().map(|p| p.name))))
     };
     HOW.iter().filter_map(group).collect::<Vec<_>>().join(", ")
 }
 
-fn single(parts: &[Part]) -> bool {
+fn single(parts: &[&Part]) -> bool {
     matches!(parts, [p] if !p.many)
 }
 
@@ -351,16 +474,22 @@ mod tests {
     }
 
     /// Время итогов, которые сейчас на виду.
-    fn seen(s: &State) -> [Option<f64>; 3] {
-        s.rows.each_ref().map(|r| r.fact.as_ref().map(|f| f.at))
+    fn seen(s: &State) -> Vec<Option<f64>> {
+        s.rows.iter().map(|r| r.fact.as_ref().map(|f| f.at)).collect()
+    }
+
+    /// Номера проверок, которые пора начать.
+    fn due(s: &mut State, scene: Scene, hold: bool, now: f64) -> Vec<u64> {
+        s.update(watched(&[]), scene, hold, now).into_iter().map(|(run, _)| run).collect()
     }
 
     /// Окно открыли, всё проверено к моменту at.
     fn checked(scene: Scene, at: f64) -> State {
         let mut s = State::default();
         s.ask();
-        let run = s.update(scene, false, at - 9.0).expect("пора проверять");
-        (0..3).for_each(|i| s.finish(run, i, fact(at)));
+        let runs = due(&mut s, scene, false, at - 9.0);
+        assert_eq!(runs.len(), 3, "пора проверять");
+        runs.into_iter().for_each(|run| s.finish(run, fact(at)));
         s
     }
 
@@ -374,7 +503,7 @@ mod tests {
             _ => Site::Closed,
         };
         assert_eq!(s.chars().count(), what.parts().len());
-        Got::Sites(what.parts().iter().copied().zip(s.chars().map(site)).collect())
+        Got::Sites(what.parts().into_iter().zip(s.chars().map(site)).collect())
     }
 
     /// Три города Amazon, по букве на каждый: «+» держится, «x» рвётся, «~» рвётся один разговор из двух,
@@ -399,7 +528,7 @@ mod tests {
     }
 
     fn says(what: What, via: Option<Via>, got: Got, filter: &str) -> (&'static str, &'static str, String) {
-        let s = say(what, &Fact { via, got, at: 0.0 }, filter);
+        let s = say(&what, &Fact { via, got, at: 0.0 }, filter);
         (s.lamp, s.state, s.text)
     }
 
@@ -431,7 +560,17 @@ mod tests {
             (Y, "xxx", off, red, "Без запрета не открывается"),
             (D, "xxxx", past, red, "Не открывается. Запрет его не трогает: проверьте правила в «Сплите»"),
         ] {
-            assert_eq!(says(what, via, sites(what, answers), "all"), (lamp, state, text.to_string()), "{answers} {via:?}");
+            assert_eq!(says(what.clone(), via, sites(what, answers), "all"), (lamp, state, text.to_string()), "{answers} {via:?}");
+        }
+        let own = || What::Site("rutracker.org".into());
+        for (answer, via, (lamp, state), text) in [
+            ("+", past, green, "Открывается rutracker.org"),
+            ("x", past, red, "Не открывается, а запрет его не трогает"),
+            ("x", on, red, "Не открывается. Другую стратегию найдёт «Подбор»"),
+            ("h", off, half, "Без запрета в браузере зависает"),
+            ("s", vpn, half, "Медленно открывается. Попробуйте другой сервер VPN"),
+        ] {
+            assert_eq!(says(own(), via, sites(own(), answer), "all"), (lamp, state, text.to_string()), "{answer} {via:?}");
         }
         let offline = |via| says(Y, via, Got::Offline, "all");
         assert_eq!(offline(None), ("", "Нет интернета", "Не отвечают и ya.ru, и vk.com. Проверьте подключение".into()));
@@ -476,34 +615,49 @@ mod tests {
         let old = zapret(1, 0);
         let mut s = checked(old, 100.0);
         assert_eq!(seen(&s), [Some(100.0); 3]);
-        assert_eq!(s.update(old, false, 103.0), None, "ничего не сменилось");
+        assert!(due(&mut s, old, false, 103.0).is_empty(), "ничего не сменилось");
         s.ask();
-        let run = s.update(old, false, 106.0).expect("нажали кнопку");
+        let run = due(&mut s, old, false, 106.0);
+        assert_eq!(run.len(), 3, "нажали кнопку");
         assert_eq!(seen(&s), [Some(100.0); 3], "прежний итог на виду, пока нет нового");
-        s.finish(run, 1, fact(108.0));
+        s.finish(run[1], fact(108.0));
         assert_eq!(seen(&s), [Some(100.0), Some(108.0), Some(100.0)]);
         s.ask();
-        assert_eq!(s.update(old, false, 109.0), None, "проверка уже идёт");
-        assert_eq!(s.update(old, false, 112.0), None);
-        s.finish(run, 0, fact(110.0));
-        s.finish(run, 2, fact(113.0));
-        assert_eq!(s.update(old, false, 115.0), None, "просили, пока проверка шла, — она и ответила");
+        assert!(due(&mut s, old, false, 109.0).is_empty(), "проверка уже идёт");
+        assert!(due(&mut s, old, false, 112.0).is_empty());
+        s.finish(run[0], fact(110.0));
+        s.finish(run[2], fact(113.0));
+        assert!(due(&mut s, old, false, 115.0).is_empty(), "просили, пока проверка шла, — она и ответила");
+    }
+
+    #[test]
+    fn new_site_is_checked_alone() {
+        let steam = "store.steampowered.com".to_string();
+        let mut s = checked(OFF, 100.0);
+        let got = s.update(watched(std::slice::from_ref(&steam)), OFF, false, 103.0);
+        assert_eq!(got.iter().map(|(_, w)| w.clone()).collect::<Vec<_>>(), [What::Site(steam.clone())]);
+        let closed = Fact { via: None, got: sites(What::Site(steam.clone()), "x"), at: 105.0 };
+        s.finish(got[0].0, Some(closed));
+        assert_eq!(seen(&s), [Some(100.0), Some(100.0), Some(100.0), Some(105.0)]);
+        assert_eq!(s.broken(), Some(steam.as_str()));
+        assert!(s.update(watched(&[]), OFF, false, 106.0).is_empty(), "сайт убрали");
+        assert_eq!((seen(&s), s.broken()), (vec![Some(100.0); 3], None));
     }
 
     #[test]
     fn started_zapret_is_checked_when_it_is_ready() {
         let mut s = checked(OFF, 100.0);
         let young = zapret(7, 109);
-        assert_eq!(s.update(young, false, 110.0), None, "ещё грузит драйвер и списки");
+        assert!(due(&mut s, young, false, 110.0).is_empty(), "ещё грузит драйвер и списки");
         assert_eq!(seen(&s), [None; 3], "прежний итог был без запрета");
-        assert!(s.update(young, false, 113.0).is_some());
+        assert_eq!(due(&mut s, young, false, 113.0).len(), 3);
     }
 
     #[test]
     fn stopped_zapret_and_vpn_are_checked_at_once() {
         for scene in [OFF, Scene { cards: [Some(72); 3], ..zapret(1, 0) }, zapret(2, 50)] {
             let mut s = checked(zapret(1, 0), 100.0);
-            assert!(s.update(scene, false, 103.0).is_some(), "{scene:?}");
+            assert_eq!(due(&mut s, scene, false, 103.0).len(), 3, "{scene:?}");
             assert_eq!(seen(&s), [None; 3]);
         }
     }
@@ -512,12 +666,13 @@ mod tests {
     fn answers_of_the_previous_check_are_ignored() {
         let mut s = State::default();
         s.ask();
-        let first = s.update(OFF, false, 100.0).unwrap();
-        let second = s.update(zapret(1, 0), false, 103.0).expect("обстановка сменилась посреди проверки");
-        s.finish(first, 0, fact(104.0));
-        s.finish(first, 1, None);
+        let first = due(&mut s, OFF, false, 100.0);
+        let second = due(&mut s, zapret(1, 0), false, 103.0);
+        assert_eq!(second.len(), 3, "обстановка сменилась посреди проверки");
+        s.finish(first[0], fact(104.0));
+        s.finish(first[1], None);
         assert_eq!(seen(&s), [None; 3]);
-        s.finish(second, 0, fact(105.0));
+        s.finish(second[0], fact(105.0));
         assert_eq!(seen(&s), [Some(105.0), None, None]);
     }
 
@@ -526,20 +681,20 @@ mod tests {
     fn check_that_lost_its_scene_is_repeated() {
         let mut s = checked(OFF, 100.0);
         s.ask();
-        let run = s.update(OFF, false, 103.0).unwrap();
-        s.finish(run, 0, fact(105.0));
-        s.finish(run, 1, None);
-        assert!(s.update(OFF, false, 106.0).is_some());
+        let run = due(&mut s, OFF, false, 103.0);
+        s.finish(run[0], fact(105.0));
+        s.finish(run[1], None);
+        assert_eq!(due(&mut s, OFF, false, 106.0).len(), 3);
     }
 
     #[test]
     fn nothing_is_checked_while_zapret_is_held() {
         let mut s = checked(OFF, 100.0);
         s.ask();
-        let run = s.update(OFF, false, 103.0).unwrap();
-        assert_eq!(s.update(OFF, true, 106.0), None, "начался подбор");
-        s.finish(run, 0, fact(107.0));
+        let run = due(&mut s, OFF, false, 103.0);
+        assert!(due(&mut s, OFF, true, 106.0).is_empty(), "начался подбор");
+        s.finish(run[0], fact(107.0));
         assert_eq!(seen(&s), [Some(100.0); 3], "проверяли уже под чужой стратегией");
-        assert!(s.update(OFF, false, 200.0).is_some(), "подбор кончился: проверить, даже если запрет как был выключен, так и есть");
+        assert_eq!(due(&mut s, OFF, false, 200.0).len(), 3, "подбор кончился: проверить, даже если запрет как был выключен, так и есть");
     }
 }

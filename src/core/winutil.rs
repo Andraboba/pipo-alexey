@@ -248,6 +248,22 @@ pub fn probe(cmdline: &str, wait: Duration) -> Res<Option<Output>> {
         }
     }
 }
+
+/// Подождать процесс: код выхода или None, если он всё ещё работает.
+pub fn exit_code_within(child: &mut std::process::Child, wait: Duration) -> Option<i32> {
+    let until = std::time::Instant::now() + wait;
+    loop {
+        if let Ok(Some(st)) = child.try_wait() {
+            return Some(st.code().unwrap_or(-1));
+        }
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
+}
+
 /// curl.exe из System32 (как scan.CURL в Python).
 pub fn curl_path() -> PathBuf {
     let root = std::env::var_os("SystemRoot").filter(|v| !v.is_empty()).unwrap_or_else(|| r"C:\Windows".into());

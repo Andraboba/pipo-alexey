@@ -930,9 +930,23 @@ pub fn start_winws(zdir: &Path, strategy: &str) -> Res<Child> {
 
 /// Запустить winws2.exe набора pack с аргументами в формате zapret::build_args, подождать 2 с.
 pub fn launch(pack: &Path, args: &[String]) -> Res<Child> {
+    const TRIES: u32 = 3;
+    for left in (0..TRIES).rev() {
+        let mut proc = spawn_winws(pack, args)?;
+        // драйвер WinDivert и списки грузятся ~1–2 с
+        match winutil::exit_code_within(&mut proc, Duration::from_secs(2)) {
+            None => return Ok(proc),
+            Some(zapret::CYGWIN_NOT_LOADED) if left > 0 => {}
+            Some(code) => bail!("{} завершился с кодом {code}", zapret::WINWS_EXE),
+        }
+    }
+    unreachable!()
+}
+
+fn spawn_winws(pack: &Path, args: &[String]) -> Res<Child> {
     use std::os::windows::process::CommandExt;
     let exe = zapret::winws_exe(pack);
-    let mut proc = Command::new(&exe)
+    Command::new(&exe)
         .args(args.iter().map(|a| a.replace('"', "")))
         .current_dir(pack.join("bin"))
         .stdin(Stdio::null())
@@ -940,17 +954,7 @@ pub fn launch(pack: &Path, args: &[String]) -> Res<Child> {
         .stderr(Stdio::null())
         .creation_flags(winutil::CREATE_NO_WINDOW)
         .spawn()
-        .map_err(|e| Error(format!("не удалось запустить {}: {e}", exe.display())))?;
-    std::thread::sleep(Duration::from_secs(2)); // драйвер WinDivert и списки грузятся ~1–2 с
-    match proc.try_wait() {
-        Ok(Some(st)) => bail!("{} завершился с кодом {}", zapret::WINWS_EXE, st.code().unwrap_or(-1)),
-        Ok(None) => Ok(proc),
-        Err(e) => {
-            let _ = proc.kill();
-            let _ = proc.wait();
-            Err(Error(format!("{}: {e}", zapret::WINWS_EXE)))
-        }
-    }
+        .map_err(|e| Error(format!("не удалось запустить {}: {e}", exe.display())))
 }
 
 pub fn stop_winws(proc: Option<Child>) {
@@ -1792,6 +1796,26 @@ mod tests {
         // доведённый до конца заменяет прошлый, даже если проверил меньше: столько стратегий и выбрали
         let r = run_in(World { checks: vec![ab(0.0, 1.0), ab(1.0, 1.0)], start_fail: &["general"], last: Some(full), ..Default::default() });
         assert!(r.saved.is_some());
+    }
+
+    #[test]
+    fn chance_failure_of_winws_is_not_blamed_on_the_strategy() {
+        // вместо winws2 — cmd: он выходит с тем кодом, который попросят
+        let pack = zapret::testkit::temp_dir("launch");
+        std::fs::create_dir_all(pack.join("bin")).unwrap();
+        std::fs::copy(r"C:\Windows\System32\cmd.exe", zapret::winws_exe(&pack)).unwrap();
+        let run = |script: &str| launch(&pack, &["/c".into(), script.into()]);
+        let mut alive = run("if exist was (ping -n 8 127.0.0.1) else (echo 1>was&exit -1073741502)").unwrap();
+        assert!(alive.try_wait().unwrap().is_none());
+        let _ = alive.kill();
+        let _ = alive.wait();
+        // не принял аргументы — ждать и повторять незачем
+        let t = Instant::now();
+        assert!(run("exit 1").unwrap_err().0.ends_with("завершился с кодом 1"));
+        assert!(t.elapsed() < Duration::from_secs(1));
+        // не загружается никогда — говорим
+        assert!(run("exit -1073741502").is_err());
+        let _ = std::fs::remove_dir_all(&pack);
     }
 
     #[test]

@@ -1163,21 +1163,34 @@ pub fn refresh_command(zdir: &Path) -> Res<()> {
     Ok(())
 }
 
+/// Код выхода winws2, когда не загрузилась его cygwin1.dll. Случайность: бывает примерно раз на 60 запусков, даже с
+/// одним --version, и проходит со следующего.
+pub const CYGWIN_NOT_LOADED: i32 = 0xC000_0142_u32 as i32;
+
 pub fn start_service() -> Res<()> {
     if winws_running() && state().as_deref() != Some("running") {
         bail!("winws уже запущен отдельно (через .bat). Закройте его или нажмите «Остановить».");
     }
     tcp_timestamps_enable()?;
-    let s = open_service(SERVICE, SERVICE_START).map_err(|e| Error(format!("не удалось запустить службу: {e}")))?;
+    match start_once() {
+        Err((_, true)) => start_once().map_err(|(e, _)| e),
+        r => r.map_err(|(e, _)| e),
+    }
+}
+
+/// Второе значение ошибки — сам winws2 с этой командой работает: споткнулся случайно, стоит повторить.
+fn start_once() -> Result<(), (Error, bool)> {
+    let s = open_service(SERVICE, SERVICE_START).map_err(|e| (Error(format!("не удалось запустить службу: {e}")), false))?;
     if unsafe { StartServiceW(s.0, 0, std::ptr::null()) } == 0 {
         let code = winutil::last_error_code();
         if code != ERROR_SERVICE_ALREADY_RUNNING {
-            bail!("не удалось запустить службу: {}", winutil::win_error(code));
+            return Err((Error(format!("не удалось запустить службу: {}", winutil::win_error(code))), false));
         }
     }
     drop(s);
     if !wait_state("running", Duration::from_secs(10)) {
-        bail!("служба не запустилась. {}", why_not_started());
+        let (why, works) = why_not_started();
+        return Err((Error(format!("служба не запустилась. {why}")), works));
     }
     *STARTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     Ok(())
@@ -1197,14 +1210,15 @@ pub fn still_loading() -> Duration {
 pub fn settle() -> Res<()> {
     std::thread::sleep(still_loading());
     if state().as_deref() != Some("running") {
-        bail!("служба запустилась и сразу остановилась. {}", why_not_started());
+        bail!("служба запустилась и сразу остановилась. {}", why_not_started().0);
     }
     Ok(())
 }
 
 /// Почему служба не перешла в «running»: код выхода из SCM, а главное — что пишет сам winws,
-/// если запустить его с той же командной строкой. Текст для пользователя, а не для service.bat.
-fn why_not_started() -> String {
+/// если запустить его с той же командной строкой. Текст для пользователя, а не для service.bat. Второе значение — с этой
+/// командой winws работает.
+fn why_not_started() -> (String, bool) {
     let mut parts = Vec::new();
     if let Ok(s) = open_service(SERVICE, SERVICE_QUERY_STATUS) {
         let mut st: SERVICE_STATUS = unsafe { std::mem::zeroed() };
@@ -1214,7 +1228,8 @@ fn why_not_started() -> String {
     }
     stop_service(SERVICE);
     wait_state("stopped", Duration::from_secs(5));
-    let Some((_, cmdline)) = service_config() else { return "Служба пропала из системы.".into() };
+    let Some((_, cmdline)) = service_config() else { return ("Служба пропала из системы.".into(), false) };
+    let mut works = false;
     match winutil::probe(&cmdline, Duration::from_secs(4)) {
         Ok(Some(out)) => {
             let tail = probe_tail(&out.stderr, &out.stdout);
@@ -1224,10 +1239,13 @@ fn why_not_started() -> String {
                 parts.push(format!("winws завершился с кодом {}:\n{tail}", out.code));
             }
         }
-        Ok(None) => parts.push("Сам winws с этими параметрами работает. Попробуйте ещё раз.".into()),
+        Ok(None) => {
+            works = true;
+            parts.push("Сам winws с этими параметрами работает. Попробуйте ещё раз.".into());
+        }
         Err(e) => parts.push(e.to_string()),
     }
-    parts.join("\n")
+    (parts.join("\n"), works)
 }
 
 /// Последние осмысленные строки вывода winws (ошибки обычно в конце).
@@ -2116,5 +2134,27 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% 
     fn service_state_of_missing_service_is_none() {
         assert_eq!(service_state("pipo-no-such-service"), None);
         assert!(service_state("Dhcp").is_some());
+    }
+
+    /// Принимает ли winws2 каждую стратегию из этих папок, со всеми файлами: PIPO_PACKS="папка Flowseal;папка kinlay0"
+    /// cargo test -- --ignored --nocapture live_dry_run. Прав администратора сухой прогон не просит.
+    #[test]
+    #[ignore]
+    fn live_dry_run() {
+        use std::os::windows::process::CommandExt;
+        let packs = std::env::var("PIPO_PACKS").unwrap_or(r"C:\Zapret;C:\Zapret2".into());
+        let (z, k) = packs.split_once(';').map(|(z, k)| (Path::new(z), Path::new(k))).unwrap();
+        let gf = GameFilter { mode: "all".into(), ..GameFilter::default() };
+        let names = list_in(z, Some(k));
+        // по одной: две копии winws2 с одинаковым фильтром вместе не работают
+        let refused: Vec<String> = names.iter().filter_map(|name| {
+            let args = build_args_in(z, Some(k), name, &gf).unwrap().join(" ");
+            let mut c = std::process::Command::new(winws_exe(&pack_in(z, Some(k), name)));
+            let out = c.raw_arg(args).arg("--dry-run").env("__COMPAT_LAYER", "RunAsInvoker").output().unwrap();
+            let said = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            (!out.status.success()).then(|| format!("{name}: {}", probe_tail(&said(&out.stderr), &said(&out.stdout))))
+        }).collect();
+        println!("стратегий {}, отвергнуто {}", names.len(), refused.len());
+        assert!(refused.is_empty(), "{}", refused.join("\n"));
     }
 }

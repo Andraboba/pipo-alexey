@@ -127,10 +127,14 @@ impl Online {
     }
 }
 
-/// Клиенты, которые сами держат соединение со своим сервером. WireGuard здесь нет: его ведёт драйвер, а не программа.
+/// Клиенты, которые сами держат соединение со своим сервером: для обхода блокировок и рабочие. WireGuard здесь нет: его
+/// ведёт драйвер, а не программа.
 const VPN: &[&str] = &[
     "xray", "v2ray", "v2rayn", "sing-box", "happ", "happd", "hiddify", "hiddifycli", "nekoray", "nekobox", "nekobox_core", "throne", "clash",
     "clash-verge", "verge-mihomo", "mihomo", "flclash", "flclashcore", "tun2socks", "outline", "openvpn",
+    // Cisco, Fortinet, Palo Alto, Check Point, Ivanti, SoftEther и сети поверх интернета
+    "openvpnconnect", "vpnagent", "fortisslvpndaemon", "pangps", "tracsrvwrapper", "pulsesecureservice", "vpnclient_x64", "tailscaled",
+    "zerotier-one_x64", "netbird",
 ];
 
 /// Части Windows и сам запрет: правил для них не заводят.
@@ -229,10 +233,10 @@ mod tests {
 
     #[test]
     fn vpn_clients_come_first() {
-        let names = ["Discord.exe", "svchost.exe", "xray.exe", "chrome.exe", "Discord.exe", "Happ.exe", "winws2.exe"];
+        let names = ["Discord.exe", "svchost.exe", "xray.exe", "chrome.exe", "PanGPS.exe", "Discord.exe", "Happ.exe", "winws2.exe"];
         let got = sorted(names.iter().filter_map(|n| exe_name(n)));
-        assert_eq!(got.iter().map(|o| o.exe.as_str()).collect::<Vec<_>>(), ["happ.exe", "xray.exe", "chrome.exe", "discord.exe"]);
-        assert_eq!(got.iter().filter(|o| o.vpn()).count(), 2);
+        assert_eq!(got.iter().map(|o| o.exe.as_str()).collect::<Vec<_>>(), ["happ.exe", "pangps.exe", "xray.exe", "chrome.exe", "discord.exe"]);
+        assert_eq!(got.iter().filter(|o| o.vpn()).count(), 3);
     }
 
     /// Кто сейчас в сети: cargo test -- --ignored --nocapture live_online

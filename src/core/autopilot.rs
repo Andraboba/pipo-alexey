@@ -3,13 +3,20 @@
 //!
 //! Запрет и VPN вместе не нужны: запрет меняет и то соединение, которым VPN ходит к своему серверу. Поэтому VPN включился —
 //! запрет выключаем, выключился — включаем. Только в миг переключения: что пользователь сделал сам потом, остаётся.
+//!
+//! Рабочий VPN — другое дело: он пускает к серверам компании, а закрытых сайтов не открывает. Обычно он и трафик к ним
+//! не забирает, и тогда его здесь вовсе не видно. А если забирает всё, отличить его может только пользователь: запустил
+//! при этом VPN запрет сам — при нём больше не выключаем.
 
 use super::places::{Network, Places};
 
 /// Что видно при очередном взгляде на систему.
 #[derive(Debug, Clone, Copy)]
 pub struct Sight<'a> {
+    /// запросы к закрытым сайтам идут через VPN
     pub vpn: bool,
+    /// этот VPN — рабочий, запрет при нём нужен
+    pub work: bool,
     /// работает ли запрет; None — служба не установлена
     pub running: Option<bool>,
     /// запрет сейчас меняют: кнопкой, подбором или обновлением
@@ -34,12 +41,14 @@ pub enum Event {
     Died,
     /// компьютер в другой сети, и в ней выбирали эту стратегию
     Strategy(String),
+    /// при этом VPN запрет запустили сами: VPN рабочий. false — сами остановили: уже нет
+    Work(bool),
 }
 
 pub struct Autopilot {
     /// VPN в прошлый раз. Верим двум одинаковым взглядам подряд: при переподключении он моргает
     seen: Option<bool>,
-    /// VPN, под который уже подстроились; None — ещё ни под какой
+    /// VPN, под который уже подстроились; None — ещё ни под какой. Рабочий — всё равно что никакого
     settled: Option<bool>,
     /// подстроиться и под первый увиденный, а не ждать, пока он переключится
     at_once: bool,
@@ -47,6 +56,9 @@ pub struct Autopilot {
     alive: bool,
     /// сколько взглядов подряд он уже не работает
     missed: u8,
+    /// работал ли запрет в прошлый раз и меняла ли его с тех пор программа, сама или по кнопке
+    was: Option<bool>,
+    touched: bool,
     places: Places,
     /// сеть в прошлый раз: пока компьютер переподключается, они мелькают
     net: Option<String>,
@@ -56,7 +68,7 @@ impl Autopilot {
     /// at_once — программу запустила Windows при входе: подстроиться сразу. Пользователь открыл её сам — запрет таков,
     /// каким он его оставил.
     pub fn new(at_once: bool, places: Places) -> Self {
-        Autopilot { seen: None, settled: None, at_once, alive: false, missed: 0, places, net: None }
+        Autopilot { seen: None, settled: None, at_once, alive: false, missed: 0, was: None, touched: false, places, net: None }
     }
 
     /// Какая стратегия в какой сети: это надо сохранить, чтобы помнить и после перезапуска.
@@ -66,18 +78,27 @@ impl Autopilot {
 
     /// Запрет меняла сама программа. Если после этого он не работает — не «остановился сам».
     pub fn changed(&mut self) {
-        (self.alive, self.missed) = (false, 0);
+        (self.alive, self.missed, self.touched) = (false, 0, true);
     }
 
     pub fn look(&mut self, s: Sight) -> Option<Event> {
-        let steady = self.seen.replace(s.vpn) == Some(s.vpn);
+        let vpn = s.vpn && !s.work;
+        let steady = self.seen.replace(vpn) == Some(vpn);
         // сперва стратегия: VPN, может, тоже переключился, но запускать надо уже с ней
-        let ours = if s.busy { None } else { self.place(s).or_else(|| self.follow(s, steady)) };
+        let ours = if s.busy { None } else { self.learn(s).or_else(|| self.place(s)).or_else(|| self.follow(s, vpn, steady)) };
         if s.busy || ours.is_some() {
             self.changed(); // VPN досмотрим, когда закончат
             return ours;
         }
         self.guard(s)
+    }
+
+    /// Подстроились под VPN, а пользователь запустил запрет или остановил его кнопкой.
+    fn learn(&mut self, s: Sight) -> Option<Event> {
+        let was = std::mem::replace(&mut self.was, s.running);
+        let by_hand = std::mem::take(&mut self.touched) && was.is_some() && was != s.running;
+        let on = s.running?;
+        (by_hand && s.vpn && self.settled == Some(!s.work) && on != s.work).then_some(Event::Work(on))
     }
 
     fn place(&mut self, s: Sight) -> Option<Event> {
@@ -91,19 +112,19 @@ impl Autopilot {
         self.places.look(net, strategy).map(Event::Strategy)
     }
 
-    fn follow(&mut self, s: Sight, steady: bool) -> Option<Event> {
+    fn follow(&mut self, s: Sight, vpn: bool, steady: bool) -> Option<Event> {
         if !s.follow {
             (self.settled, self.at_once) = (None, true); // включат — подстроимся сразу
             return None;
         }
-        if !steady || self.settled == Some(s.vpn) {
+        if !steady || self.settled == Some(vpn) {
             return None;
         }
-        let first = self.settled.replace(s.vpn).is_none();
+        let first = self.settled.replace(vpn).is_none();
         if first && !self.at_once {
             return None;
         }
-        match (s.vpn, s.running?) {
+        match (vpn, s.running?) {
             (true, true) => Some(Event::Stop),
             (false, false) => Some(Event::Start),
             _ => None,
@@ -132,7 +153,7 @@ impl Autopilot {
 mod tests {
     use super::*;
 
-    const CALM: Sight = Sight { vpn: false, running: Some(true), busy: false, follow: true, net: None, strategy: None, by_network: false };
+    const CALM: Sight = Sight { vpn: false, work: false, running: Some(true), busy: false, follow: true, net: None, strategy: None, by_network: false };
 
     const NO: Option<Event> = None;
 
@@ -176,6 +197,43 @@ mod tests {
         assert_eq!(watch(&mut a, &[CALM, CALM]), [NO; 2]);
         let busy = Sight { busy: true, ..off };
         assert_eq!(watch(&mut a, &[busy, off, off, off]), [NO; 4]);
+    }
+
+    #[test]
+    fn work_vpn_does_not_stop_zapret() {
+        let mut a = new(false);
+        let (vpn, stopped) = (Sight { vpn: true, ..CALM }, Sight { vpn: true, running: Some(false), ..CALM });
+        assert_eq!(watch(&mut a, &[CALM, CALM, vpn, vpn, stopped]), [None, None, None, Some(Event::Stop), None]);
+        // закрытые сайты через этот VPN не открылись, и запрет запустили кнопкой
+        a.changed();
+        assert_eq!(watch(&mut a, &[vpn, vpn]), [Some(Event::Work(true)), None]);
+        let work = Sight { work: true, ..vpn };
+        assert_eq!(watch(&mut a, &[work, work, CALM, CALM, work, work, work]), [NO; 7], "запомнили: он приходит и уходит, а запрет работает");
+        // включили обычный VPN, потом опять рабочий
+        assert_eq!(watch(&mut a, &[vpn, vpn, stopped]), [None, Some(Event::Stop), None]);
+        let idle = Sight { work: true, ..stopped };
+        assert_eq!(watch(&mut a, &[idle, idle, work]), [None, Some(Event::Start), None]);
+        // остановили кнопкой при рабочем: значит, запрет при нём не нужен
+        a.changed();
+        assert_eq!(watch(&mut a, &[idle, stopped, stopped]), [Some(Event::Work(false)), None, None]);
+        assert_eq!(watch(&mut a, &[Sight { running: Some(false), ..CALM }; 2]), [None, Some(Event::Start)]);
+        assert_eq!(watch(&mut a, &[vpn, vpn]), [None, Some(Event::Stop)]);
+    }
+
+    #[test]
+    fn only_the_users_own_start_makes_a_vpn_a_work_one() {
+        let (vpn, stopped) = (Sight { vpn: true, ..CALM }, Sight { vpn: true, running: Some(false), ..CALM });
+        // служба с автозапуском поднялась позже нас
+        assert_eq!(watch(&mut new(true), &[stopped, stopped, vpn, vpn]), [NO; 4]);
+        // подбор при включённом VPN останавливает запрет и запускает его снова
+        let mut a = new(false);
+        assert_eq!(watch(&mut a, &[vpn, vpn, Sight { busy: true, ..stopped }, vpn, vpn]), [NO; 5]);
+        // вслед за VPN не просили
+        let mut a = new(false);
+        let (on, off) = (Sight { follow: false, ..vpn }, Sight { follow: false, ..stopped });
+        watch(&mut a, &[off, off]);
+        a.changed();
+        assert_eq!(watch(&mut a, &[on, on]), [NO; 2]);
     }
 
     #[test]

@@ -46,12 +46,14 @@ impl App {
             });
         }
         let Some(s) = &self.status else { return };
+        let work = self.beside_work_vpn();
         if was_vpn.is_some_and(|was| was != s.scene.vpn) {
-            logfile::info(if s.scene.vpn { "VPN включился" } else { "VPN выключился" });
+            logfile::info(if work { "Рабочий VPN включился" } else if s.scene.vpn { "VPN включился" } else { "VPN выключился" });
         }
         let on = s.zapret.service.as_deref() == Some("running") || s.zapret.winws_running;
         let sight = Sight {
             vpn: s.scene.vpn,
+            work,
             running: s.zapret.service.as_ref().map(|_| on),
             busy: self.job_running() || self.zapret_busy(),
             follow: self.settings.vpn_switch && s.admin,
@@ -69,10 +71,39 @@ impl App {
             Some(Event::Strategy(name)) => self.use_strategy(name),
             Some(Event::Start) => self.switch(api::ZAction::Start, "VPN выключен, запрет снова работает"),
             Some(Event::Stop) => self.switch(api::ZAction::Stop, "VPN включён, запрет выключен"),
+            Some(Event::Work(on)) => self.work_vpn(on),
             Some(Event::Died) => self.announce(Tab::Panel, "Запрет остановился. Запустить его снова можно на «Пульте»", true),
             None => {}
         }
         self.look_for_updates();
+    }
+
+    /// Включён VPN, при котором запрет просили не выключать.
+    pub fn beside_work_vpn(&self) -> bool {
+        self.vpn_id().is_some_and(|id| self.settings.work_vpns.contains(&id))
+    }
+
+    fn vpn_id(&self) -> Option<String> {
+        self.status.as_ref()?.scene.vpn_id()
+    }
+
+    /// При нынешнем VPN запрет запустили сами: значит, без запрета он не справляется. on: false — сами остановили.
+    fn work_vpn(&mut self, on: bool) {
+        const KEEP: usize = 20;
+        let Some(id) = self.vpn_id() else { return };
+        let mut all = self.settings.work_vpns.clone();
+        all.retain(|v| *v != id);
+        if on {
+            all.insert(0, id);
+            all.truncate(KEEP);
+        }
+        self.settings.work_vpns = all.clone();
+        self.save_ui(move |s| s.work_vpns = all);
+        self.toast(if on {
+            "Запомнил: при этом VPN запрет не выключаю. Передумаете — остановите его, пока VPN включён"
+        } else {
+            "При этом VPN снова буду выключать запрет"
+        });
     }
 
     /// Компьютер вернулся в сеть, где выбирали другую стратегию.

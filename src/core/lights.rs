@@ -106,6 +106,11 @@ impl Scene {
         }
     }
 
+    /// Через какой VPN всё идёт: он узнаётся и после переподключения.
+    pub fn vpn_id(&self) -> Option<String> {
+        Some(format!("{:032x}", winutil::card_id(self.cards[0].filter(|_| self.vpn)?)?))
+    }
+
     /// Работающий запрет запустили не раньше этого времени.
     pub fn started_since(&self, t: f64) -> bool {
         self.winws.is_some_and(|(_, since)| since as f64 / 1000.0 >= t)
@@ -397,7 +402,7 @@ mod tests {
     fn live_check() {
         let t = std::time::Instant::now();
         let with = Scene::now();
-        println!("карты {:?}, VPN {}, прокси {}, запрет {}, узнать всё это — {} мс", with.cards, with.vpn, with.proxy, with.winws.is_some(), t.elapsed().as_millis());
+        println!("карты {:?}, VPN {:?}, прокси {}, запрет {}, узнать всё это — {} мс", with.cards, with.vpn_id(), with.proxy, with.winws.is_some(), t.elapsed().as_millis());
         std::thread::scope(|s| {
             for what in [What::Youtube, What::Discord, What::Games, What::Site("store.steampowered.com".into())] {
                 s.spawn(move || {

@@ -6,7 +6,7 @@ use crate::core::zapret::KINLAY_TAG;
 use crate::ui::gfx::{Icon, Rect};
 use crate::ui::ui::{id, Btn, Item, Ui};
 
-use super::{card, card_pair, cols2, domains, fmt, hint, inline_banner, kv, label, lights, nets, settings, title, two_cols, GAP};
+use super::{card, card_pair, cols2, domains, fmt, hint, inline_banner, kv, label, lights, nets, plural, settings, title, two_cols, GAP};
 
 #[derive(Default)]
 pub struct State {
@@ -208,7 +208,14 @@ pub struct Flow {
     pub what: String,
     pub sub: String,
     pub n: usize,
-    pub nets: bool,
+    pub unit: Unit,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Unit {
+    Nets,
+    Domains,
+    Programs,
 }
 
 /// Потоки одного маршрута: что и сколько идёт через запрет / напрямую.
@@ -216,29 +223,33 @@ pub fn flows_for(split: &crate::core::split::Snapshot, route: &str, ipset_mode: 
     let mut out = Vec::new();
     if route == "zapret" && split.base_size > 0 {
         let on = ipset_mode == "loaded";
-        out.push(Flow { what: "Списки Flowseal".into(), sub: if on { String::new() } else { "IPSet выключен".into() }, n: if on { split.base_size } else { 0 }, nets: true });
+        out.push(Flow { what: "Списки Flowseal".into(), sub: if on { String::new() } else { "IPSet выключен".into() }, n: if on { split.base_size } else { 0 }, unit: Unit::Nets });
     }
     for p in split.profiles.iter().filter(|p| p.profile.route == route) {
         let nd = p.profile.domains.len();
-        out.push(Flow { what: p.profile.name.clone(), sub: if nd > 0 { format!("+ {nd} {}", domains(nd)) } else { String::new() }, n: p.total, nets: true });
+        out.push(Flow { what: p.profile.name.clone(), sub: if nd > 0 { format!("+ {nd} {}", domains(nd)) } else { String::new() }, n: p.total, unit: Unit::Nets });
     }
     for r in split.rules.iter().filter(|r| r.rule.enabled && r.rule.kind == "geo" && r.rule.route == route) {
-        out.push(Flow { what: country(&r.rule.value), sub: "GeoIP".into(), n: r.size.unwrap_or(0), nets: true });
+        out.push(Flow { what: country(&r.rule.value), sub: "GeoIP".into(), n: r.size.unwrap_or(0), unit: Unit::Nets });
     }
     let own: Vec<_> = split.rules.iter().filter(|r| r.rule.enabled && r.rule.route == route && r.rule.kind != "geo").collect();
     let dom = own.iter().filter(|r| r.rule.kind == "domain").count();
     let ip = own.iter().filter(|r| r.rule.kind == "ip").count();
     if dom > 0 {
-        out.push(Flow { what: "Свои домены".into(), sub: String::new(), n: dom, nets: false });
+        out.push(Flow { what: "Свои домены".into(), sub: String::new(), n: dom, unit: Unit::Domains });
     }
     if ip > 0 {
-        out.push(Flow { what: "Свои IP".into(), sub: String::new(), n: ip, nets: true });
+        out.push(Flow { what: "Свои IP".into(), sub: String::new(), n: ip, unit: Unit::Nets });
+    }
+    let apps = own.iter().filter(|r| r.rule.kind == "app").count();
+    if apps > 0 {
+        out.push(Flow { what: "Свои программы".into(), sub: String::new(), n: apps, unit: Unit::Programs });
     }
     out
 }
 
 pub fn net_total(f: &[Flow]) -> usize {
-    f.iter().filter(|x| x.nets).map(|x| x.n).sum()
+    f.iter().filter(|x| x.unit == Unit::Nets).map(|x| x.n).sum()
 }
 
 pub fn country(cc: &str) -> String {
@@ -311,7 +322,12 @@ fn lane(ui: &mut Ui, x: i32, y: i32, w: i32, route: &str, name: &str, flows: &[F
         return y + ui.para(x, y, w, f, th.faint, "Пока пусто. Добавьте правило во вкладке «Сплит»");
     }
     for fl in flows {
-        let n = format!("{} {}", fmt(fl.n), if fl.nets { nets(fl.n) } else { domains(fl.n) });
+        let unit = match fl.unit {
+            Unit::Nets => nets(fl.n),
+            Unit::Domains => domains(fl.n),
+            Unit::Programs => plural(fl.n, "программа", "программы", "программ"),
+        };
+        let n = format!("{} {unit}", fmt(fl.n));
         let nw = ui.tw(f, &n);
         let ww = ui.text(x, y, f, th.text, &ui.fonts.ellipsize(f, &fl.what, w - nw - ui.px(80.0)));
         if !fl.sub.is_empty() {

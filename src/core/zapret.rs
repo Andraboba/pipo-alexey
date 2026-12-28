@@ -24,6 +24,7 @@ use windows_sys::Win32::System::Services::{
     SERVICE_WIN32_OWN_PROCESS,
 };
 
+use super::programs::{self, Programs};
 use super::settings::{self, read_text, write_text_atomic};
 use super::winutil::{self, wide};
 use super::{Error, Res};
@@ -789,7 +790,20 @@ fn build_args_in(zdir: &Path, kdir: Option<&Path>, strategy: &str, gf: &GameFilt
         // кавычки нужны только путям с пробелами; иначе пишем как service.bat
         args.push(if plain.chars().any(char::is_whitespace) { tok } else { plain });
     }
-    Ok(args)
+    Ok(if programs::known_to(&pack) { Programs::read(zdir).teach(args) } else { args })
+}
+
+/// Почему правила по программам пока не действуют — текст для пользователя; None — действуют.
+fn programs_problem(zdir: &Path, kdir: Option<&Path>, strategy: Option<&str>) -> Option<String> {
+    let pack = strategy.map_or_else(|| zdir.to_path_buf(), |s| pack_in(zdir, kdir, s));
+    if !winws_exe(&pack).is_file() || programs::known_to(&pack) {
+        return None; // набора нет — об этом говорит «Пульт»
+    }
+    let title = if pack == zdir { "Flowseal" } else { "kinlay0" };
+    Some(format!(
+        "Программы запрет узнаёт с winws2 1.0.9, а в наборе {title} он пока прежний. Правила сохранятся и заработают сами, \
+         когда набор обновится"
+    ))
 }
 
 /// Сколько приёмов пробует стратегия и сколько неудач терпит каждый. circular из zapret-auto.lua меняет приём сам и
@@ -1131,6 +1145,8 @@ enum CommandState {
     Moved,
     /// профиля YouTube WS в ней нет, а сейчас он бы собрался: вернулись файлы или включили режим
     NoYoutubeWs,
+    /// программы в ней не те, что в «Сплите» и «Играх», или winws2 их больше не понимает
+    OtherPrograms,
 }
 
 fn command_state(zdir: &Path, kdir: Option<&Path>, strategy: &str, cmd: &str) -> CommandState {
@@ -1152,6 +1168,10 @@ fn command_state(zdir: &Path, kdir: Option<&Path>, strategy: &str, cmd: &str) ->
     let has_profile = args.iter().any(|a| a == "--name=GooglevideoWS");
     if !has_profile && youtube_ws_scheme(&pack).is_some() && youtube_ws_wanted(zdir, kdir, strategy) {
         return CommandState::NoYoutubeWs;
+    }
+    let known = if programs::known_to(&pack) { Programs::read(zdir).lists() } else { Vec::new() };
+    if !args.iter().filter(|a| a.starts_with("--applist=")).eq(&known) {
+        return CommandState::OtherPrograms;
     }
     CommandState::Fine
 }
@@ -1385,6 +1405,8 @@ pub struct Status {
     pub youtube_ws_problem: Option<String>,
     /// почему на службу не действуют «Сплит», игровые профили и режим IPSet; None — предупреждать не о чем
     pub lists_problem: Option<String>,
+    /// почему не действуют правила по программам; None — действуют
+    pub programs_problem: Option<String>,
 }
 
 pub fn status(zdir: &Path) -> Status {
@@ -1404,6 +1426,7 @@ pub fn status(zdir: &Path) -> Status {
         game_filter: game_filter_in(zdir, current.as_ref()),
         youtube_ws_problem: current.as_ref().and_then(ws_problem),
         lists_problem: lists,
+        programs_problem: programs_problem(zdir, kdir.as_deref(), current.as_ref().map(|s| s.strategy.as_str())),
         strategy: current.map(|s| s.strategy),
         autostart,
         winws_running: winws_running(),
@@ -1500,6 +1523,35 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% 
 --lua-desync=fake:blob=tls_google:repeats=6 ^
 --lua-desync=multisplit:pos=2
 "#;
+
+    #[test]
+    fn programs_reach_the_service_command_when_winws_knows_them() {
+        let f = fx();
+        let command = |z: &Path| build_bin_path_in(z, None, "general", &GameFilter::default()).unwrap();
+        let state = |cmd: &str| command_state(&f.z, None, "general", cmd);
+        let plain = command(&f.z);
+        let programs = Programs { direct: vec!["xray.exe".into(), "my vpn.exe".into()], through: vec!["game.exe".into()] };
+        for (name, text) in programs.files() {
+            write(&f.z.join("lists").join(name), &text);
+        }
+        assert_eq!(command(&f.z), plain, "прежний winws2 с такой командой не запустился бы");
+        assert_eq!(state(&plain), CommandState::Fine);
+        assert!(programs_problem(&f.z, None, Some("general")).unwrap().contains("Flowseal"));
+        assert!(programs_problem(&f.z, Some(&f.z2), Some(&tag("general (ALT14)"))).unwrap().contains("kinlay0"));
+
+        std::fs::write(winws_exe(&f.z), b"winws2 1.0.9 filter-applist").unwrap(); // набор обновился
+        let taught = command(&f.z);
+        let args = plain_args(&taught);
+        assert_eq!(args[1..4], ["--chdir", "--applist=pipo-direct:xray.exe,my vpn.exe", "--applist=pipo-zapret:game.exe"]);
+        assert_eq!(args.iter().filter(|a| *a == "--filter-applist=pipo-zapret").count(), 1, "двойник у профиля по IPSet");
+        assert_eq!(programs_problem(&f.z, None, Some("general")), None);
+        assert_eq!((state(&plain), state(&taught)), (CommandState::OtherPrograms, CommandState::Fine));
+
+        write(&f.z.join("lists/apps-general-user.txt"), "");
+        assert_eq!(state(&taught), CommandState::OtherPrograms, "правило убрали");
+        std::fs::write(winws_exe(&f.z), b"old-winws").unwrap(); // вернули прежний набор
+        assert_eq!((state(&taught), state(&plain)), (CommandState::OtherPrograms, CommandState::Fine));
+    }
 
     #[test]
     fn tricks_are_counted_from_circular_steps() {

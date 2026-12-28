@@ -20,6 +20,7 @@ pub mod migrate;
 pub mod net;
 pub mod netwatch;
 pub mod presets;
+pub mod programs;
 pub mod scan;
 pub mod selfupdate;
 pub mod settings;

@@ -1,10 +1,13 @@
 //! «Сплит»: свои правила — домены, IP и страны — через запрет или напрямую.
 
+use std::time::{Duration, Instant};
+
 use crate::app::App;
 use crate::core::api;
+use crate::core::programs::Online;
 use crate::core::split::{RulePatch, RuleView};
 use crate::ui::gfx::{Icon, Rect};
-use crate::ui::ui::{id, id2, Btn, Ui};
+use crate::ui::ui::{id, id2, Btn, Item, Ui};
 
 use super::{card, fmt, hint, intro, nets, title, GAP};
 
@@ -23,13 +26,30 @@ pub struct State {
     route: String,
     cc: String,
     geo_route: String,
+    /// программы, которые сейчас в сети, и когда их смотрели
+    online: Vec<Online>,
+    online_at: Option<Instant>,
+    exe: String,
+    exe_route: String,
     filter: String,
     map_open: bool,
 }
 
 impl Default for State {
     fn default() -> Self {
-        State { value: String::new(), note: String::new(), route: "direct".into(), cc: String::new(), geo_route: "direct".into(), filter: "all".into(), map_open: false }
+        State {
+            value: String::new(),
+            note: String::new(),
+            route: "direct".into(),
+            cc: String::new(),
+            geo_route: "direct".into(),
+            online: Vec::new(),
+            online_at: None,
+            exe: String::new(),
+            exe_route: "direct".into(),
+            filter: "all".into(),
+            map_open: false,
+        }
     }
 }
 
@@ -44,6 +64,9 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         "Незаблокированным сайтам обход не нужен, пустите их напрямую. Заблокированное, чего нет в списках Flowseal, пустите через запрет. Домен охватывает все поддомены",
     ) + ui.px(20.0);
     let busy = app.is_busy("split") || app.job_running();
+    if app.pages.split.online_at.is_none_or(|t| t.elapsed() > Duration::from_secs(15)) && !app.is_busy("programs") {
+        load(app); // пока вкладка открыта, программы запускают и закрывают
+    }
 
     // правило
     y = card(app, ui, x, y, w, |app, ui, x, y, w| {
@@ -60,7 +83,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         let wide = w > seg_w + note_w + b1 + b2 + sw + ui.px(40.0);
         let st = &mut app.pages.split;
         let vw = if wide { w - seg_w - note_w - b1 - b2 - 4 * ui.px(8.0) } else { w };
-        let (_, enter) = ui.edit(id("sp-value"), Rect::new(x, y, vw, h), &mut st.value, "example.com, https://site.ru/page или 1.2.3.0/24", true);
+        let (_, enter) = ui.edit(id("sp-value"), Rect::new(x, y, vw, h), &mut st.value, "example.com, ссылка, 1.2.3.0/24 или game.exe", true);
         let (mut cx, mut cy) = if wide { (x + vw + ui.px(8.0), y) } else { (x, y + h + ui.px(8.0)) };
         let (r, v) = ui.seg(id("sp-route"), cx, cy - ui.px(1.0), &ROUTES, &st.route, true);
         if let Some(v) = v {
@@ -83,10 +106,10 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
             app.run("split", move || api::rule_add(&value, &route, &note, None), move |app, r| {
                 app.apply_split(r);
                 let st = &mut app.pages.split;
-                let label = if st.route == "direct" { "Напрямую" } else { "Через запрет" };
                 let v = std::mem::take(&mut st.value);
                 st.note.clear();
-                app.toast(format!("{label}: {v}"));
+                let done = format!("{v}: {}", route_word(&st.route));
+                app.toast(done);
             });
         }
         if chk {
@@ -96,63 +119,70 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         r2.b()
     }) + gap;
 
-    // страна
+    // страна и программа целиком
     y = card(app, ui, x, y, w, |app, ui, x, y, w| {
-        let th = ui.th;
-        let h = ui.px(36.0);
-        let fb = ui.font(14.0, true);
-        let fs = ui.font(12.0, false);
-        ui.text(x, y, fb, th.text, "GeoIP");
-        ui.text(x, y + ui.lh(fb), fs, th.faint, "страна целиком");
-        // узкое окно: сначала сжимаем список стран, потом кнопка уходит на вторую строку
-        let g = ui.px(8.0);
-        let left = ui.px(110.0);
-        let bw = ui.icon_btn_w("Добавить страну", false);
-        let segw = {
-            let f = ui.font(13.0, false);
-            ROUTES.iter().map(|(_, l)| ui.tw(f, l) + ui.px(24.0)).sum::<i32>() + ui.px(6.0)
+        let st = &app.pages.split;
+        let country = Whole {
+            name: "geo",
+            title: "GeoIP",
+            sub: "страна целиком",
+            pick: "Страна",
+            items: COUNTRIES.iter().map(|(c, n)| Item::Value(c.to_string(), format!("{c} · {n}"))).collect(),
+            value: st.cc.clone(),
+            route: st.geo_route.clone(),
+            note: "Заблокированное из списков Flowseal и ваши игры «через запрет» из страны вычитаются автоматически".into(),
+            add: "Добавить страну",
         };
-        let room = w - left - segw - bw - 2 * g;
-        let wrap = room < ui.px(130.0);
-        let sel_w = if wrap { w - left - segw - g } else { room }.clamp(ui.px(100.0), ui.px(200.0));
-        let mut cx = x + left;
-        let st = &mut app.pages.split;
-        let items: Vec<crate::ui::ui::Item> = COUNTRIES.iter().map(|(c, n)| crate::ui::ui::Item::Value(c.to_string(), format!("{c} · {n}"))).collect();
-        if let Some(v) = ui.select(id("geo-cc"), Rect::new(cx, y, sel_w, h), &items, &st.cc, true) {
-            st.cc = v;
+        let (b, did) = whole(ui, x, y, w, &country, busy);
+        match did {
+            Some(Did::Pick(v)) => app.pages.split.cc = v,
+            Some(Did::Route(v)) => app.pages.split.geo_route = v,
+            Some(Did::Add) => {
+                let (cc, route) = (country.value, country.route);
+                let done = format!("{}: {}", super::panel::country(&cc), route_word(&route));
+                app.run("split", move || api::rule_add(&cc, &route, "", Some("geo")), move |app, r| {
+                    app.apply_split(r);
+                    app.pages.split.cc.clear();
+                    app.toast(done);
+                });
+            }
+            None => {}
         }
-        if st.cc.is_empty() {
-            let f = ui.font(14.0, false);
-            ui.text(cx + ui.px(12.0), y + (h - ui.lh(f)) / 2, f, th.faint, "Страна");
+        let y = b + ui.px(16.0);
+        ui.hline(x, y, w, ui.th.line);
+        let y = y + ui.px(16.0);
+
+        let why = app.status.as_ref().and_then(|s| s.zapret.programs_problem.clone());
+        let about = "VPN-клиент пустите напрямую, и запрет не тронет его соединение. Игру через запрет: адреса её серверов не понадобятся";
+        let st = &app.pages.split;
+        let label = |o: &Online| if o.vpn() { format!("{} · VPN-клиент", o.exe) } else { o.exe.clone() };
+        let program = Whole {
+            name: "app",
+            title: "Программа",
+            sub: "со всеми адресами",
+            pick: "Из запущенных",
+            items: st.online.iter().map(|o| Item::Value(o.exe.clone(), label(o))).collect(),
+            value: st.exe.clone(),
+            route: st.exe_route.clone(),
+            note: why.unwrap_or_else(|| about.into()),
+            add: "Добавить программу",
+        };
+        let (b, did) = whole(ui, x, y, w, &program, busy);
+        match did {
+            Some(Did::Pick(v)) => app.pages.split.exe = v,
+            Some(Did::Route(v)) => app.pages.split.exe_route = v,
+            Some(Did::Add) => {
+                let (exe, route) = (program.value, program.route);
+                let done = format!("{exe}: {}", route_word(&route));
+                app.run("split", move || api::rule_add(&exe, &route, "", None), move |app, r| {
+                    app.apply_split(r);
+                    app.pages.split.exe.clear();
+                    app.toast(done);
+                });
+            }
+            None => {}
         }
-        cx += sel_w + g;
-        let (r, v) = ui.seg(id("geo-route"), cx, y - ui.px(1.0), &ROUTES, &st.geo_route, true);
-        if let Some(v) = v {
-            st.geo_route = v;
-        }
-        let (bx, by) = if wrap { (x + left, y + h + g) } else { (x + w - bw, y) };
-        let can = st.cc.len() == 2 && !busy;
-        if ui.icon_button(id("geo-add"), bx, by, Icon::Plus, "Добавить страну", Btn::Solid, can, false).1 {
-            let (cc, route) = (st.cc.clone(), st.geo_route.clone());
-            app.run("split", move || api::rule_add(&cc, &route, "", Some("geo")), move |app, r| {
-                app.apply_split(r);
-                let st = &mut app.pages.split;
-                let name = super::panel::country(&st.cc);
-                let route = if st.geo_route == "direct" { "напрямую" } else { "через запрет" };
-                st.cc.clear();
-                app.toast(format!("{name}: {route}"));
-            });
-        }
-        let hx = r.r() + ui.px(16.0);
-        let f = ui.font(13.0, false);
-        let note = "Заблокированное из списков Flowseal и ваши игры «через запрет» из страны вычитаются автоматически";
-        let hw = bx - ui.px(16.0) - hx;
-        if !wrap && hw >= ui.px(200.0) {
-            y + h.max(ui.para(hx, y, hw, f, th.muted, note))
-        } else {
-            let ny = by + h + ui.px(12.0);
-            ny + ui.para(x, ny, w, f, th.muted, note)
-        }
+        b
     }) + gap;
 
     // список правил
@@ -182,7 +212,11 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
             ui.text(x + c1, y, fh, th.teal, "Напрямую");
             ui.text(x + c1 + c2, y, fh, th.amber, "Через запрет");
             y += ui.lh(fh) + ui.px(8.0);
-            for (k, a, b) in [("Домен", "lists/list-exclude-user.txt", "lists/list-general-user.txt"), ("IP / подсеть / страна", "lists/ipset-exclude-user.txt", "добавляется в lists/ipset-all.txt")] {
+            for (k, a, b) in [
+                ("Домен", "lists/list-exclude-user.txt", "lists/list-general-user.txt"),
+                ("IP / подсеть / страна", "lists/ipset-exclude-user.txt", "добавляется в lists/ipset-all.txt"),
+                ("Программа", "lists/apps-exclude-user.txt", "lists/apps-general-user.txt"),
+            ] {
                 ui.hline(x, y - ui.px(4.0), w, th.line);
                 ui.text(x, y, fh, th.text, k);
                 ui.text_fit(x + c1, y, c2 - ui.px(8.0), fm, th.muted, a);
@@ -193,6 +227,82 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         }
         y
     })
+}
+
+fn route_word(route: &str) -> &'static str {
+    if route == "direct" { "напрямую" } else { "через запрет" }
+}
+
+/// Строка «целиком»: что выбрать, куда пустить, пояснение и кнопка.
+struct Whole {
+    name: &'static str,
+    title: &'static str,
+    sub: &'static str,
+    /// что написать, пока ничего не выбрано
+    pick: &'static str,
+    items: Vec<Item>,
+    value: String,
+    route: String,
+    note: String,
+    add: &'static str,
+}
+
+enum Did {
+    Pick(String),
+    Route(String),
+    Add,
+}
+
+fn whole(ui: &mut Ui, x: i32, y: i32, w: i32, it: &Whole, busy: bool) -> (i32, Option<Did>) {
+    let th = ui.th;
+    let h = ui.px(36.0);
+    let g = ui.px(8.0);
+    let fb = ui.font(14.0, true);
+    let fs = ui.font(12.0, false);
+    let key = |what: &str| id2(id(it.name), what);
+    ui.text(x, y, fb, th.text, it.title);
+    ui.text(x, y + ui.lh(fb), fs, th.faint, it.sub);
+    // узкое окно: сначала сжимаем список, потом кнопка уходит на вторую строку
+    let left = ui.px(128.0);
+    // у обеих строк колонки одинаковые
+    let bw = ["Добавить страну", "Добавить программу"].map(|l| ui.icon_btn_w(l, false)).into_iter().max().unwrap_or(0);
+    let segw = {
+        let f = ui.font(13.0, false);
+        ROUTES.iter().map(|(_, l)| ui.tw(f, l) + ui.px(24.0)).sum::<i32>() + ui.px(6.0)
+    };
+    let room = w - left - segw - bw - 2 * g;
+    let wrap = room < ui.px(130.0);
+    let sel_w = if wrap { w - left - segw - g } else { room }.clamp(ui.px(100.0), ui.px(220.0));
+    let mut cx = x + left;
+    let mut did = ui.select(key("pick"), Rect::new(cx, y, sel_w, h), &it.items, &it.value, true).map(Did::Pick);
+    if it.value.is_empty() {
+        let f = ui.font(14.0, false);
+        ui.text(cx + ui.px(12.0), y + (h - ui.lh(f)) / 2, f, th.faint, it.pick);
+    }
+    cx += sel_w + g;
+    let (r, v) = ui.seg(key("route"), cx, y - ui.px(1.0), &ROUTES, &it.route, true);
+    did = did.or(v.map(Did::Route));
+    let own = ui.icon_btn_w(it.add, false);
+    let (bx, by) = if wrap { (x + left, y + h + g) } else { (x + w - own, y) };
+    if ui.icon_button(key("add"), bx, by, Icon::Plus, it.add, Btn::Solid, !it.value.is_empty() && !busy, false).1 {
+        did = Some(Did::Add);
+    }
+    let hx = r.r() + ui.px(16.0);
+    let f = ui.font(13.0, false);
+    let hw = x + w - bw - ui.px(16.0) - hx;
+    let b = if !wrap && hw >= ui.px(200.0) {
+        y + h.max(ui.para(hx, y, hw, f, th.muted, &it.note))
+    } else {
+        let ny = by + h + ui.px(12.0);
+        ny + ui.para(x, ny, w, f, th.muted, &it.note)
+    };
+    (b, did)
+}
+
+/// Свежий список программ, которые сейчас в сети.
+pub fn load(app: &mut App) {
+    app.pages.split.online_at = Some(Instant::now());
+    app.run("programs", api::programs_online, |app, v| app.pages.split.online = v);
 }
 
 fn rules(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, busy: bool) -> i32 {
@@ -220,6 +330,7 @@ fn rules(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, busy: bool) -> i32 
     let fv = ui.mono(13.0);
     let fs = ui.font(12.0, false);
     let rh = ui.px(52.0);
+    let no_programs = app.status.as_ref().is_some_and(|s| s.zapret.programs_problem.is_some());
     let mut action: Option<(String, u8, Option<String>)> = None;
     for r in list {
         let rule = &r.rule;
@@ -286,6 +397,8 @@ fn rules(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, busy: bool) -> i32 
         let mut meta = match rule.kind.as_str() {
             "ip" => "IP".to_string(),
             "domain" => "домен".to_string(),
+            "app" if no_programs => "программа · пока не действует: нужен winws2 1.0.9".to_string(),
+            "app" => "программа".to_string(),
             _ => {
                 let s = r.size.unwrap_or(0);
                 let mut m = format!("{} {}", fmt(s), nets(s));

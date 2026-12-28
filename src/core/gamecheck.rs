@@ -37,8 +37,15 @@ pub struct Missing {
 /// Программы, которые похожи на игру, сложены в одну строку выбора.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
-    pub label: String,
+    /// имена exe: у игры их бывает несколько
+    pub programs: Vec<String>,
     pub peers: Vec<Peer>,
+}
+
+impl Candidate {
+    pub fn label(&self) -> String {
+        self.programs.join(" + ")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -107,13 +114,13 @@ fn candidates(game: &str, programs: &[Program]) -> (Vec<Candidate>, bool) {
             e.1 = e.1.saturating_add(p.recv);
         }
         out.push(Candidate {
-            label: mine.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(" + "),
+            programs: mine.iter().map(|p| p.name.clone()).collect(),
             peers: peers.into_iter().map(|((ip, port, udp), (sent, recv))| Peer { ip, port, udp, sent, recv }).collect(),
         });
     }
     rest.sort_by_key(|p| (known(p), std::cmp::Reverse(game_packets(&p.peers))));
     let sure = !out.is_empty();
-    out.extend(rest.into_iter().map(|p| Candidate { label: p.name.clone(), peers: p.peers.clone() }));
+    out.extend(rest.into_iter().map(|p| Candidate { programs: vec![p.name.clone()], peers: p.peers.clone() }));
     (out, sure)
 }
 
@@ -216,7 +223,7 @@ pub fn run(zdir: &Path, profile_id: &str, job: &Job) -> Res<Output> {
     let programs = netwatch::listen(|now| {
         let (c, sure) = candidates(&profile.name, now);
         let text = match c.first().filter(|_| sure) {
-            Some(g) => format!("{}: адресов {}", g.label, g.peers.iter().map(|p| p.ip).collect::<std::collections::BTreeSet<_>>().len()),
+            Some(g) => format!("{}: адресов {}", g.label(), g.peers.iter().map(|p| p.ip).collect::<std::collections::BTreeSet<_>>().len()),
             None => "Программу игры пока не вижу".into(),
         };
         if text != last {
@@ -263,7 +270,7 @@ mod tests {
         ];
         let (c, sure) = candidates("iRacing", &all);
         assert!(sure);
-        assert_eq!(c.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["iRacingSim64DX11.exe + iRacingUI.exe", "other.exe", "Discord.exe"]);
+        assert_eq!(c.iter().map(Candidate::label).collect::<Vec<_>>(), ["iRacingSim64DX11.exe + iRacingUI.exe", "other.exe", "Discord.exe"]);
         assert_eq!(c[0].peers.len(), 3);
         assert!(c[0].peers.contains(&peer("1.1.1.1", 443, false, 6, 6)));
     }
@@ -276,7 +283,7 @@ mod tests {
         ];
         let (c, sure) = candidates("Le Mans Ultimate", &all);
         assert!(!sure);
-        assert_eq!(c[0].label, "LMU.exe");
+        assert_eq!(c[0].label(), "LMU.exe");
         assert_eq!(candidates("Rust", &[]), (vec![], false));
     }
 

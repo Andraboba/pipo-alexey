@@ -7,8 +7,8 @@ use crate::app::App;
 use crate::core::gamecheck::{Findings, Missing};
 use crate::core::lists::Way;
 use crate::core::jobs::{Job, Kind, Output, State as JState};
-use crate::core::{api, presets};
-use crate::core::split::{self, ProfilePatch, ProfileView};
+use crate::core::{api, presets, Res};
+use crate::core::split::{self, NewProfile, ProfilePatch, ProfileView};
 use crate::ui::gfx::{Icon, Rect};
 use crate::ui::ui::{id, id2, Btn, Item, Ui};
 
@@ -19,6 +19,29 @@ pub struct Form {
     domains: String,
     asns: String,
     networks: String,
+    programs: String,
+}
+
+impl Form {
+    fn of(p: &ProfileView) -> Form {
+        let pr = &p.profile;
+        Form {
+            domains: pr.domains.join("\n"),
+            asns: pr.asns.iter().map(|a| format!("AS{a}")).collect::<Vec<_>>().join(" "),
+            networks: p.networks.join("\n"),
+            programs: pr.programs.join(", "),
+        }
+    }
+
+    fn read(&self) -> Res<ProfilePatch> {
+        Ok(ProfilePatch {
+            domains: Some(split::parse_domains(&self.domains)?),
+            asns: Some(split::parse_asns(&self.asns)?),
+            programs: Some(split::parse_programs(&self.programs)?),
+            networks: Some(self.networks.clone()),
+            ..Default::default()
+        })
+    }
 }
 
 /// Разбор проверки подсетей: что выбрали в карточке. Сам отчёт лежит в задаче.
@@ -48,9 +71,7 @@ pub struct State {
     check: Check,
     custom_open: bool,
     name: String,
-    c_domains: String,
-    c_asns: String,
-    c_networks: String,
+    custom: Form,
 }
 
 const MODES: [(&str, &str); 3] = [("all", "TCP + UDP"), ("tcp", "Только TCP"), ("udp", "Только UDP")];
@@ -243,7 +264,8 @@ fn profile(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) 
     let fh = ui.font(16.0, true);
     let ib = ui.px(28.0);
     // пресет обновился с новой версией — профиль можно привести к нему одной кнопкой
-    let drift = pr.preset.as_deref().and_then(|id| presets::drift(id, &pr.domains, &pr.asns, &p.networks));
+    let no_programs = app.status.as_ref().and_then(|s| s.zapret.programs_problem.clone());
+    let drift = presets::drift(pr, &p.networks, no_programs.is_none());
     ui.text_fit(x, y, w - ib - ui.px(8.0), fh, th.text, &pr.name);
     let dr = Rect::new(x + w - ib, y - ui.px(2.0), ib, ib);
     let dk = id2(id("prof-del"), &pr.id);
@@ -270,9 +292,12 @@ fn profile(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) 
     if !pr.asns.is_empty() {
         stat += &format!(" · {} ASN", pr.asns.len());
     }
+    if !pr.programs.is_empty() {
+        stat += &format!(" · {} {}", pr.programs.len(), plural(pr.programs.len(), "программа", "программы", "программ"));
+    }
     ui.text(x, y, f, th.muted, &stat);
     y += ui.lh(f) + ui.px(8.0);
-    if !pr.domains.is_empty() || !pr.asns.is_empty() {
+    if !pr.domains.is_empty() || !pr.asns.is_empty() || !pr.programs.is_empty() {
         let mut row = Row::new(ui, x, y, w);
         row.h = ui.px(20.0);
         for d in &pr.domains {
@@ -287,6 +312,14 @@ fn profile(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) 
             let (tx, ty) = row.place(ui, tw, ui.px(20.0));
             let r = ui.tag(tx, ty, &s, None, None);
             ui.tooltip(id2(id2(id("asn"), &pr.id), &a.to_string()), r, &format!("{n} префиксов"));
+        }
+        for exe in &pr.programs {
+            let tw = (ui.tw(ui.mono(12.0), exe) + ui.px(16.0)).min(w);
+            let (tx, ty) = row.place(ui, tw, ui.px(20.0));
+            let r = ui.tag(tx, ty, exe, None, None);
+            if let Some(why) = &no_programs {
+                ui.tooltip(id2(id2(id("exe"), &pr.id), exe), r, why);
+            }
         }
         y = row.bottom() + ui.px(12.0);
     }
@@ -310,7 +343,8 @@ fn profile(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) 
             let msg = format!("{}: {}", pr.name, d.summary);
             // свои подсети остаются, к ним добавляются новые из пресета
             let networks = (!d.networks.is_empty()).then(|| [p.networks.as_slice(), &d.networks].concat().join("\n"));
-            patch(app, pr.id.clone(), ProfilePatch { domains: Some(d.domains.clone()), asns: Some(d.asns.clone()), networks, ..Default::default() }, Some(msg));
+            let programs = (!d.programs.is_empty()).then(|| [pr.programs.as_slice(), &d.programs].concat());
+            patch(app, pr.id.clone(), ProfilePatch { domains: Some(d.domains.clone()), asns: Some(d.asns.clone()), networks, programs, ..Default::default() }, Some(msg));
         }
         y += h + ui.px(12.0);
     }
@@ -325,6 +359,9 @@ fn profile(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) 
         "zapret" => "Подсети в IPSet, домены в списке запрета. Для игровых портов нужен игровой фильтр".to_string(),
         _ => "Запрет поступает с этими адресами так, как решат общие списки".to_string(),
     };
+    if pr.route != "off" && !pr.programs.is_empty() && no_programs.is_none() {
+        explain += ". Игру он узнаёт и по программе, поэтому новые адреса серверов искать не нужно";
+    }
     if pr.route == "off" && p.covered_by_base > 0 {
         let gf_on = app.status.as_ref().is_some_and(|s| s.zapret.game_filter.mode != "disabled");
         explain += &format!(" · {} из {} {} уже в общем IPSet{}", p.covered_by_base, p.total, plural(p.total, "подсети", "подсетей", "подсетей"), if gf_on { " и обрабатываются" } else { "" });
@@ -341,15 +378,12 @@ fn profile(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) 
         if go {
             start_check(app, &pr.id);
         }
-        let l = "Домены и подсети";
+        let l = "Настроить вручную";
         let (bx, by) = row.place(ui, ui.icon_btn_w(l, false), ui.btn_h(false));
         let (r, go) = ui.icon_button(id2(id("prof-edit"), &pr.id), bx, by, Icon::Edit, l, Btn::Normal, !busy, false);
-        ui.tooltip(id2(id("prof-edit-tip"), &pr.id), r, "Добавить или убрать домены, ASN и подсети игры вручную");
+        ui.tooltip(id2(id("prof-edit-tip"), &pr.id), r, "Добавить или убрать домены, ASN, подсети и программы игры");
         if go {
-            app.pages.games.forms.insert(
-                pr.id.clone(),
-                Form { domains: pr.domains.join("\n"), asns: pr.asns.iter().map(|a| format!("AS{a}")).collect::<Vec<_>>().join(" "), networks: p.networks.join("\n") },
-            );
+            app.pages.games.forms.insert(pr.id.clone(), Form::of(p));
         }
         return check(app, ui, x, row.bottom(), w, p);
     }
@@ -363,7 +397,7 @@ fn profile(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) 
     y = label(ui, x, r.b() + ui.px(10.0), &format!("Свои подсети · lists/{}", p.file));
     let r = Rect::new(x, y, w, ui.px(130.0));
     ui.textarea(id2(id("pf-nets"), &pr.id), r, &mut form.networks, "", true);
-    y = r.b() + ui.px(12.0);
+    y = programs_field(ui, id2(id("pf-exe"), &pr.id), x, r.b() + ui.px(10.0), w, form, no_programs.as_deref()) + ui.px(12.0);
     let mut row = Row::new(ui, x, y, w);
     let small = false;
     let mut act = 0;
@@ -375,11 +409,8 @@ fn profile(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) 
     }
     match act {
         1 => {
-            let f = app.pages.games.forms.get(&pr.id).unwrap();
-            let parsed = split::parse_domains(&f.domains).and_then(|d| split::parse_asns(&f.asns).map(|a| (d, a)));
-            match parsed {
-                Ok((d, a)) => {
-                    let pp = ProfilePatch { domains: Some(d), asns: Some(a), networks: Some(f.networks.clone()), ..Default::default() };
+            match app.pages.games.forms[&pr.id].read() {
+                Ok(pp) => {
                     let pid = pr.id.clone();
                     let pid2 = pid.clone();
                     app.run("split", move || api::profile_patch(&pid, pp), move |app, r| {
@@ -452,7 +483,7 @@ fn check(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) ->
             y += ui.para(x, y, w, f, th.muted, if report.programs.is_empty() { "Ни одна программа не подключалась к интернету" } else { "Не узнал игру по названию. Выберите её программу" }) + ui.px(8.0);
         }
         if !report.programs.is_empty() {
-            let items: Vec<Item> = report.programs.iter().enumerate().map(|(i, c)| Item::Value(i.to_string(), c.label.clone())).collect();
+            let items: Vec<Item> = report.programs.iter().enumerate().map(|(i, c)| Item::Value(i.to_string(), c.label())).collect();
             let r = Rect::new(x, y, w, ui.px(36.0));
             let cur = picked.map_or_else(|| "Программа игры".to_string(), |i| i.to_string());
             if let Some(i) = ui.select(id("gc-prog"), r, &items, &cur, !busy).and_then(|v| v.parse::<usize>().ok()) {
@@ -517,6 +548,19 @@ fn check(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) ->
             act = 1;
         }
     }
+    // программы игры, которых в профиле ещё нет
+    let known = app.status.as_ref().is_some_and(|s| s.zapret.programs_problem.is_none());
+    let game = picked.and_then(|i| report.programs.get(i)).filter(|_| known);
+    let exes: Vec<String> = game.map(|c| c.programs.iter().map(|e| e.to_lowercase()).filter(|e| !pr.programs.contains(e)).collect()).unwrap_or_default();
+    if !exes.is_empty() {
+        let l = "Узнавать по программе";
+        let (bx, by) = row.place(ui, ui.btn_w(l, false), ui.btn_h(false));
+        let (r, go) = ui.button(id("gc-exe"), bx, by, l, Btn::Normal, !busy, false);
+        ui.tooltip(id("gc-exe-tip"), r, &format!("Запрет узнает игру по {},\nк каким бы серверам она ни подключалась", exes.join(" и ")));
+        if go {
+            act = 4;
+        }
+    }
     for (i, (l, k)) in [("Проверить ещё раз", Btn::Normal), ("Закрыть", Btn::Ghost)].into_iter().enumerate() {
         let (bx, by) = row.place(ui, ui.btn_w(l, false), ui.btn_h(false));
         if ui.button(id2(id("gc-btn"), l), bx, by, l, k, !busy || i == 1, false).1 {
@@ -536,6 +580,10 @@ fn check(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, p: &ProfileView) ->
         }
         2 => start_check(app, &pr.id),
         3 => app.pages.games.check.closed = true,
+        4 => {
+            let msg = format!("{}: теперь запрет узнаёт игру по программе", pr.name);
+            patch(app, pr.id.clone(), ProfilePatch { programs: Some([pr.programs.as_slice(), &exes].concat()), ..Default::default() }, Some(msg));
+        }
         _ => {}
     }
     row.bottom()
@@ -653,7 +701,17 @@ fn catalog(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, profiles: &[Profi
     col_y.into_iter().max().unwrap_or(y) - gap
 }
 
+/// Поле «Программы» с пояснением: с ними адреса серверов не нужны.
+fn programs_field(ui: &mut Ui, key: u64, x: i32, y: i32, w: i32, form: &mut Form, problem: Option<&str>) -> i32 {
+    let y = label(ui, x, y, "Программы игры через запятую");
+    let r = Rect::new(x, y, w, ui.px(36.0));
+    ui.edit(key, r, &mut form.programs, "game.exe, game launcher.exe", true);
+    let about = "Запрет узнает игру по программе, к каким бы серверам она ни подключалась. Имя видно в диспетчере задач на вкладке «Подробности»";
+    hint(ui, x, r.b() + ui.px(4.0), w, problem.unwrap_or(about))
+}
+
 fn custom_game(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
+    let no_programs = app.status.as_ref().and_then(|s| s.zapret.programs_problem.clone());
     let y = title(ui, x, y, "Своя игра", "") + ui.px(8.0);
     let st = &mut app.pages.games;
     let mut y = label(ui, x, y, "Название");
@@ -664,16 +722,16 @@ fn custom_game(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let two = two_cols(ui, w);
     let ly = label(ui, x, y, "Домены, по одному в строке");
     let dr = Rect::new(x, ly, c1, ui.px(96.0));
-    ui.textarea(id("pf-domains"), dr, &mut st.c_domains, "example-game.com", true);
+    ui.textarea(id("pf-domains"), dr, &mut st.custom.domains, "example-game.com", true);
     let (ax, ay) = if two { (x + c1 + ui.px(GAP), y) } else { (x, dr.b() + ui.px(12.0)) };
     let ay = label(ui, ax, ay, "ASN через пробел");
     let ar = Rect::new(ax, ay, c2, ui.px(36.0));
-    ui.edit(id("pf-asns"), ar, &mut st.c_asns, "AS49544 AS199524", true);
+    ui.edit(id("pf-asns"), ar, &mut st.custom.asns, "AS49544 AS199524", true);
     y = dr.b().max(ar.b()) + ui.px(12.0);
     y = label(ui, x, y, "Подсети, по одной в строке");
     let nr = Rect::new(x, y, w, ui.px(120.0));
-    ui.textarea(id("pf-networks"), nr, &mut st.c_networks, "185.38.120.0/24\n2a05:d014::/32", true);
-    y = nr.b() + ui.px(16.0);
+    ui.textarea(id("pf-networks"), nr, &mut st.custom.networks, "185.38.120.0/24\n2a05:d014::/32", true);
+    y = programs_field(ui, id("pf-programs"), x, nr.b() + ui.px(12.0), w, &mut st.custom, no_programs.as_deref()) + ui.px(16.0);
     let can = !st.name.trim().is_empty() && !app.is_busy("split") && !app.job_running();
     let (r, go) = ui.icon_button(id("pf-create"), x, y, Icon::Plus, "Добавить игру", Btn::Solid, can, false);
     if ui.button(id("pf-cancel"), r.r() + ui.px(8.0), y, "Отмена", Btn::Ghost, true, false).1 {
@@ -681,17 +739,26 @@ fn custom_game(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     }
     if go {
         let st = &app.pages.games;
-        let (n, nw, d, a) = (st.name.trim().to_string(), st.c_networks.clone(), st.c_domains.clone(), st.c_asns.clone());
-        app.run("split", move || api::profile_add(&n, &nw, "zapret", &d, &a), |app, r| {
-            app.apply_split(r);
-            let st = &mut app.pages.games;
-            st.name.clear();
-            st.c_domains.clear();
-            st.c_asns.clear();
-            st.c_networks.clear();
-            st.custom_open = false;
-            app.toast("Игра добавлена");
-        });
+        match st.custom.read() {
+            Ok(f) => {
+                let new = NewProfile {
+                    name: st.name.trim().to_string(),
+                    route: "zapret".into(),
+                    networks: st.custom.networks.clone(),
+                    domains: f.domains.unwrap_or_default(),
+                    asns: f.asns.unwrap_or_default(),
+                    programs: f.programs.unwrap_or_default(),
+                    preset: None,
+                };
+                app.run("split", move || api::profile_add(&new), |app, r| {
+                    app.apply_split(r);
+                    let st = &mut app.pages.games;
+                    (st.name, st.custom, st.custom_open) = Default::default();
+                    app.toast("Игра добавлена");
+                });
+            }
+            Err(e) => app.toast_err(e.0),
+        }
     }
     y + ui.btn_h(false)
 }

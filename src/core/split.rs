@@ -9,6 +9,7 @@
 //!     домен   + «напрямую»     -> lists\list-exclude-user.txt
 //!     IP/CIDR + «через запрет» -> добавляется в lists\ipset-all.txt
 //!     IP/CIDR + «напрямую»     -> lists\ipset-exclude-user.txt (исключение сильнее включения)
+//!     программа                -> lists\apps-general-user.txt и apps-exclude-user.txt (см. programs)
 //!
 //! Игровые профили — наборы подсетей в lists\ipset-<slug>.txt. ipset-all.txt собирается как
 //! «базовый список» (data\ipset-base.txt) + всё, что пользователь направил через запрет.
@@ -25,6 +26,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use super::programs::{self, Programs};
 use super::settings::{self, read_text, write_text_atomic};
 use super::zapret::{self, PLACEHOLDER_DOMAIN, PLACEHOLDER_IP};
 use super::{net, presets, Error, Res};
@@ -38,7 +40,7 @@ const USER_LISTS: [&str; 3] = ["list-general-user.txt", "list-exclude-user.txt",
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Rule {
     pub value: String,
-    /// domain | ip | geo (value — код страны, например RU)
+    /// domain | ip | geo (value — код страны, например RU) | app (value — имя exe)
     pub kind: String,
     /// direct | zapret
     pub route: String,
@@ -65,6 +67,9 @@ pub struct Profile {
     pub domains: Vec<String>,
     #[serde(default)]
     pub asns: Vec<u32>,
+    /// имена exe
+    #[serde(default)]
+    pub programs: Vec<String>,
     #[serde(default)]
     pub preset: Option<String>,
     #[serde(default = "new_id")]
@@ -110,6 +115,7 @@ fn new_profile(name: String, slug: String) -> Profile {
         created_by_app: false,
         domains: Vec::new(),
         asns: Vec::new(),
+        programs: Vec::new(),
         preset: None,
         id: new_id(),
     }
@@ -678,8 +684,12 @@ fn strip_scheme(v: &str) -> &str {
     }
 }
 
-/// ("domain" | "ip", нормализованное значение). Принимает и ссылки целиком. Ошибка — текст для человека.
+/// ("domain" | "ip" | "app", нормализованное значение). Принимает ссылки и пути к программам целиком. Ошибка — текст для
+/// человека.
 pub fn normalize(raw: &str) -> Res<(String, String)> {
+    if let Some(exe) = programs::exe_name(raw) {
+        return Ok(("app".into(), exe));
+    }
     let v = strip_scheme(raw.trim());
     let v = if looks_like_cidr(v) { v } else { v.split(['/', '?', '#']).next().unwrap_or("") };
     if v.is_empty() {
@@ -701,7 +711,7 @@ pub fn normalize(raw: &str) -> Res<(String, String)> {
     let host = host.trim_start_matches(['*', '.']).trim_end_matches('.').to_lowercase();
     let Some(host) = idna_encode(&host) else { bail!("некорректный домен: {raw}") };
     if !domain_ok(&host) {
-        bail!("это не похоже ни на домен, ни на IP/подсеть: {raw}");
+        bail!("это не похоже ни на домен, ни на IP, ни на программу: {raw}");
     }
     Ok(("domain".into(), host))
 }
@@ -1321,6 +1331,7 @@ fn merge_game(d: &Path, zdir: &Path, st: &mut State, g: &Game, asn: Fetch) -> Re
     write_profile_networks(zdir, &p, &networks.join("\n"))?;
     p.route = new.route.clone();
     p.domains = dedup(std::mem::take(&mut p.domains).into_iter().chain(domains));
+    p.programs = dedup(std::mem::take(&mut p.programs).into_iter().chain(clean_programs(&new.programs)?));
     let mut late = Vec::new();
     for a in asns {
         if !p.asns.contains(&a) {
@@ -1467,13 +1478,30 @@ fn clean_domains<S: AsRef<str>>(items: &[S]) -> Res<Vec<String>> {
         }
         let (kind, val) = normalize(raw)?;
         if kind != "domain" {
-            bail!("в списке доменов IP-адрес: {raw}");
+            bail!("в списке доменов не домен: {raw}");
         }
         if !out.contains(&val) {
             out.push(val);
         }
     }
     Ok(out)
+}
+
+/// Имена exe профиля: пустые пропускаются, повторы убираются.
+fn clean_programs<S: AsRef<str>>(items: &[S]) -> Res<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in items.iter().map(|r| r.as_ref().trim()).filter(|r| !r.is_empty()) {
+        let Some(exe) = programs::exe_name(raw) else { bail!("это не имя программы: {raw}. Нужно как «game.exe»") };
+        if !out.contains(&exe) {
+            out.push(exe);
+        }
+    }
+    Ok(out)
+}
+
+/// Разбор поля «Программы» из формы: через запятую или по одной в строке — в именах бывают пробелы.
+pub fn parse_programs(text: &str) -> Res<Vec<String>> {
+    clean_programs(&text.split([',', ';', '\n', '\r']).collect::<Vec<_>>())
 }
 
 fn clean_asns(items: &[u32]) -> Res<Vec<u32>> {
@@ -1516,33 +1544,26 @@ pub fn parse_domains(text: &str) -> Res<Vec<String>> {
     clean_domains(&zapret::py_lines(text).collect::<Vec<_>>())
 }
 
-/// domains — строки (по одной в строке или списком), asns — "AS123, 456".
-pub fn add_profile(
-    zdir: &Path,
-    name: &str,
-    networks: &str,
-    route: &str,
-    domains: &[String],
-    asns: &[u32],
-    preset: Option<&str>,
-) -> Res<Profile> {
-    let _g = locked();
-    add_profile_at(&d(), zdir, name, networks, route, domains, asns, preset, &asn_fetch)
+/// Что добавить: домены — по одному, подсети — текстом из формы.
+#[derive(Debug, Clone, Default)]
+pub struct NewProfile {
+    pub name: String,
+    pub route: String,
+    pub networks: String,
+    pub domains: Vec<String>,
+    pub asns: Vec<u32>,
+    pub programs: Vec<String>,
+    pub preset: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn add_profile_at(
-    d: &Path,
-    zdir: &Path,
-    name: &str,
-    networks: &str,
-    route: &str,
-    domains: &[String],
-    asns: &[u32],
-    preset: Option<&str>,
-    fetch: Fetch,
-) -> Res<Profile> {
-    let name = clip(name, 60);
+pub fn add_profile(zdir: &Path, new: &NewProfile) -> Res<Profile> {
+    let _g = locked();
+    add_profile_at(&d(), zdir, new, &asn_fetch)
+}
+
+pub(crate) fn add_profile_at(d: &Path, zdir: &Path, new: &NewProfile, fetch: Fetch) -> Res<Profile> {
+    let (route, preset) = (new.route.as_str(), new.preset.as_deref());
+    let name = clip(&new.name, 60);
     if name.is_empty() {
         bail!("нужно название");
     }
@@ -1556,9 +1577,10 @@ pub(crate) fn add_profile_at(
     let mut p = new_profile(name.clone(), slugify(preset.unwrap_or(&name), &taken));
     p.route = route.into();
     p.created_by_app = true;
-    p.domains = clean_domains(domains)?;
-    p.asns = clean_asns(asns)?;
-    p.preset = preset.map(str::to_owned);
+    p.domains = clean_domains(&new.domains)?;
+    p.asns = clean_asns(&new.asns)?;
+    p.programs = clean_programs(&new.programs)?;
+    p.preset = new.preset.clone();
     if let Some(pr) = preset {
         if st.profiles.iter().any(|x| x.preset.as_deref() == Some(pr)) {
             bail!("профиль «{name}» уже добавлен");
@@ -1569,7 +1591,7 @@ pub(crate) fn add_profile_at(
             fetch_asn_with(d, asn, fetch)?;
         }
     }
-    write_profile_networks(zdir, &p, networks)?;
+    write_profile_networks(zdir, &p, &new.networks)?;
     st.profiles.push(p.clone());
     apply_state(d, zdir, &mut st, None, true)?;
     Ok(p)
@@ -1582,6 +1604,7 @@ pub struct ProfilePatch {
     pub networks: Option<String>,
     pub domains: Option<Vec<String>>,
     pub asns: Option<Vec<u32>>,
+    pub programs: Option<Vec<String>>,
 }
 
 pub fn update_profile(zdir: &Path, profile_id: &str, patch: &ProfilePatch) -> Res<Profile> {
@@ -1607,6 +1630,9 @@ pub(crate) fn update_profile_at(d: &Path, zdir: &Path, profile_id: &str, patch: 
     }
     if let Some(domains) = &patch.domains {
         p.domains = clean_domains(domains)?;
+    }
+    if let Some(programs) = &patch.programs {
+        p.programs = clean_programs(programs)?;
     }
     if let Some(asns) = &patch.asns {
         p.asns = clean_asns(asns)?;
@@ -1743,6 +1769,13 @@ fn render(d: &Path, zdir: &Path, st: &State) -> Vec<(&'static str, String)> {
     }
     ip_direct.extend(geo_direct_networks(d, zdir, st));
     let ip_direct = dedup(ip_direct);
+    let apps = |route: &str| {
+        let own = st.rules.iter().filter(|r| r.enabled && r.kind == "app" && r.route == route).map(|r| r.value.clone());
+        dedup(own.chain(st.profiles.iter().filter(|p| p.route == route).flat_map(|p| p.programs.iter().cloned())))
+    };
+    let through = apps("zapret");
+    let direct = apps("direct").into_iter().filter(|x| !through.contains(x)).collect(); // как у доменов: включение сильнее
+    let [apps_direct, apps_through] = Programs { direct, through }.files();
     let or_placeholder = |v: Vec<String>| if v.is_empty() { PLACEHOLDER_DOMAIN.to_owned() } else { v.join("\n") };
     let mut excl = vec![PLACEHOLDER_IP.to_owned()];
     excl.extend(ip_direct);
@@ -1752,6 +1785,8 @@ fn render(d: &Path, zdir: &Path, st: &State) -> Vec<(&'static str, String)> {
         // без комментариев: ipset-файлы держим максимально простыми; заглушка гарантирует,
         // что файл не пустой (пустой ipset = «все адреса» = исключить всё)
         ("ipset-exclude-user.txt", excl.join("\n") + "\n"),
+        apps_direct,
+        apps_through,
     ]
 }
 
@@ -1852,7 +1887,8 @@ fn apply_state(d: &Path, zdir: &Path, st: &mut State, ipset_mode: Option<&str>, 
     let mut written = Vec::new();
     for (name, text) in render(d, zdir, st) {
         let path = lists_dir(zdir).join(name);
-        if same_text(&path, &text) {
+        // списки программ нужны не всем: пока правил нет, файлов не заводим
+        if same_text(&path, &text) || (text.is_empty() && !path.exists()) {
             continue;
         }
         write_text_atomic(&path, &text)?;
@@ -2013,6 +2049,10 @@ mod tests {
 
     fn no_net(url: &str) -> Res<String> {
         panic!("в тестах сеть не трогаем: {url}")
+    }
+
+    fn game(name: &str, networks: &str, route: &str) -> NewProfile {
+        NewProfile { name: name.into(), networks: networks.into(), route: route.into(), ..Default::default() }
     }
 
     fn fx() -> Fx {
@@ -2209,7 +2249,7 @@ mod tests {
         for after_064 in [false, true] {
             let f = first_run(after_064);
             f.refused(add_rule_at(&f.d, &f.z, "example.com", "zapret", "", None, &no_net, false));
-            f.refused(add_profile_at(&f.d, &f.z, "Игра", "1.2.3.0/24", "zapret", &[], &[32590], None, &no_net));
+            f.refused(add_profile_at(&f.d, &f.z, &NewProfile { asns: vec![32590], ..game("Игра", "1.2.3.0/24", "zapret") }, &no_net));
             f.refused(set_ipset_mode_at(&f.d, &f.z, "loaded"));
             assert!(after_064 || !f.z.exists());
         }
@@ -2247,7 +2287,7 @@ mod tests {
         let f = first_run(false);
         put_flowseal(&f.z);
         std::fs::remove_file(lists_dir(&f.z).join("ipset-all.txt.backup")).unwrap();
-        add_profile_at(&f.d, &f.z, "Игра", "5.6.7.0/24", "zapret", &[], &[], None, &no_net).unwrap();
+        add_profile_at(&f.d, &f.z, &game("Игра", "5.6.7.0/24", "zapret"), &no_net).unwrap();
         f.add("example.com", "zapret");
         assert_eq!(f.snap().base_size, 0);
     }
@@ -2427,7 +2467,7 @@ mod tests {
         fetch_asn_with(&f.d, 64500, &|_| Ok(payload.to_owned())).unwrap(); // кеш AS64500
         let domains = parse_domains("ea.com\nhttps://www.respawn.com/x").unwrap();
         let asns = parse_asns("AS64500").unwrap();
-        let p = add_profile_at(&f.d, &f.z, "Apex", "", "zapret", &domains, &asns, None, &no_net).unwrap();
+        let p = add_profile_at(&f.d, &f.z, &NewProfile { domains, asns, ..game("Apex", "", "zapret") }, &no_net).unwrap();
         assert_eq!(p.domains, s(&["ea.com", "www.respawn.com"]));
         assert!(f.lines("ipset-all.txt").contains(&"45.0.0.0/22".to_owned()));
         assert!(f.lines("list-general-user.txt").contains(&"ea.com".to_owned()));
@@ -2620,16 +2660,45 @@ mod tests {
     #[test]
     fn custom_profile() {
         let f = fx();
-        assert!(add_profile_at(&f.d, &f.z, "ACC", "1.2.3.0/24\nмусор", "off", &[], &[], None, &no_net).is_err());
-        add_profile_at(&f.d, &f.z, "Assetto Corsa", "1.2.3.0/24\n# comment\n", "direct", &[], &[], None, &no_net).unwrap();
+        assert!(add_profile_at(&f.d, &f.z, &game("ACC", "1.2.3.0/24\nмусор", "off"), &no_net).is_err());
+        add_profile_at(&f.d, &f.z, &game("Assetto Corsa", "1.2.3.0/24\n# comment\n", "direct"), &no_net).unwrap();
         let prof = f.snap().profiles.into_iter().find(|p| p.profile.name == "Assetto Corsa").unwrap();
         assert_eq!(prof.file, "ipset-assetto-corsa.txt");
         assert_eq!(prof.networks, s(&["1.2.3.0/24"]));
         assert!(f.lines("ipset-exclude-user.txt").contains(&"1.2.3.0/24".to_owned()));
         delete_profile_at(&f.d, &f.z, &prof.profile.id).unwrap();
         assert!(!f.z.join("lists").join("ipset-assetto-corsa.txt").exists());
-        assert!(add_profile_at(&f.d, &f.z, "  ", "", "off", &[], &[], None, &no_net).is_err());
-        assert!(add_profile_at(&f.d, &f.z, "iRacing 2", "", "off", &[], &[], Some("iracing"), &no_net).is_err());
+        assert!(add_profile_at(&f.d, &f.z, &game("  ", "", "off"), &no_net).is_err());
+        assert!(add_profile_at(&f.d, &f.z, &NewProfile { preset: Some("iracing".into()), ..game("iRacing 2", "", "off") }, &no_net).is_err());
+    }
+
+    #[test]
+    fn programs_go_to_their_own_lists() {
+        let f = fx();
+        f.snap();
+        apply_at(&f.d, &f.z, None, None, true).unwrap();
+        let list = |name: &str| f.z.join("lists").join(name);
+        assert!(!list("apps-exclude-user.txt").exists() && !list("apps-general-user.txt").exists(), "без правил файлов нет");
+
+        let add = |v: &str, r: &str| add_rule_at(&f.d, &f.z, v, r, "", None, &no_net, false).unwrap();
+        let vpn = add(r#""C:\Program Files\Happ\Xray.exe""#, "direct");
+        assert_eq!((vpn.kind.as_str(), vpn.value.as_str()), ("app", "xray.exe"));
+        add("Discord.exe", "zapret");
+        let programs = parse_programs("My Game.exe, launcher.exe;\nmy game.exe").unwrap();
+        let p = add_profile_at(&f.d, &f.z, &NewProfile { programs, ..game("Игра", "", "zapret") }, &no_net).unwrap();
+        assert_eq!(p.programs, s(&["my game.exe", "launcher.exe"]));
+        let now = || Programs::read(&f.z);
+        assert_eq!(now(), Programs { direct: s(&["xray.exe"]), through: s(&["discord.exe", "my game.exe", "launcher.exe"]) });
+
+        f.upd_profile(&p.id, route("off")).unwrap();
+        update_rule_at(&f.d, &f.z, &vpn.id, &RulePatch { enabled: Some(false), ..Default::default() }).unwrap();
+        assert_eq!(now(), Programs { direct: vec![], through: s(&["discord.exe"]) });
+        // один и тот же exe в обе стороны: включение сильнее, как у доменов
+        f.upd_profile(&p.id, ProfilePatch { route: Some("direct".into()), programs: Some(s(&["discord.exe", "a.exe"])), ..Default::default() }).unwrap();
+        assert_eq!(now(), Programs { direct: s(&["a.exe"]), through: s(&["discord.exe"]) });
+
+        assert!(parse_programs("game").unwrap_err().0.contains("game.exe"));
+        assert!(!f.lines("list-general-user.txt").iter().any(|l| l.contains(".exe")), "в списки сайтов программы не попали");
     }
 
     #[test]

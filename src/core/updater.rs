@@ -673,6 +673,7 @@ pub fn update_ipset(job: &Job, zdir: &Path) -> Res<usize> {
             Err(e) => job.warn(e.0),
         }
     }
+    let programs = zapret::status(zdir).programs_problem.is_none();
     for p in &st.profiles {
         for asn in &p.asns {
             let old = split::asn_networks(*asn);
@@ -681,7 +682,7 @@ pub fn update_ipset(job: &Job, zdir: &Path) -> Res<usize> {
                 Err(e) => job.warn(e.0),
             }
         }
-        if let Some(d) = p.preset.as_deref().and_then(|id| super::presets::drift(id, &p.domains, &p.asns, &split::profile_file_networks(zdir, p))) {
+        if let Some(d) = super::presets::drift(p, &split::profile_file_networks(zdir, p), programs) {
             job.warn(format!("{}: в каталоге новый список игры ({}) — нажмите «Обновить» в её карточке во вкладке «Игры»", p.name, d.summary));
         }
     }

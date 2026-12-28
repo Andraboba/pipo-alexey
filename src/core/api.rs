@@ -13,8 +13,8 @@ use std::sync::{RwLock, TryLockError};
 use super::jobs::{self, Job, Kind, Output};
 use super::lists::{Lists, Way};
 use super::{
-    autorun, dnscheck, dnsset, doctor, evolve, gamecheck, gamelink, hosts, lights, logfile, netwatch, presets, scan, selfupdate, settings, split,
-    suspend, tgproxy, transfer, updater, winutil, zapret, Error, Res,
+    autorun, dnscheck, dnsset, doctor, evolve, gamecheck, gamelink, hosts, lights, logfile, netwatch, presets, programs, scan, selfupdate,
+    settings, split, suspend, tgproxy, transfer, updater, winutil, zapret, Error, Res,
 };
 use crate::bail;
 
@@ -155,7 +155,16 @@ pub fn split_get() -> Res<split::Snapshot> {
 
 /// Ответ изменений сплита: снимок и «запрет работает, нужен перезапуск».
 fn split_resp() -> Res<(split::Snapshot, bool)> {
+    // программы записаны в самой команде службы, а при входе в Windows её запускаем не мы. Не вышло — скажем при запуске
+    if let Err(e) = zapret::refresh_command(&zdir()) {
+        logfile::info(&format!("команда службы осталась прежней: {e}"));
+    }
     Ok((split::snapshot(&zdir())?, running()))
+}
+
+/// Программы, которые сейчас ходят в сеть: для кого завести правило.
+pub fn programs_online() -> Res<Vec<programs::Online>> {
+    Ok(programs::online())
 }
 
 pub fn rule_add(value: &str, route: &str, note: &str, kind: Option<&str>) -> Res<(split::Snapshot, bool)> {
@@ -184,11 +193,9 @@ pub fn rule_delete(rule_id: &str) -> Res<(split::Snapshot, bool)> {
 }
 
 /// Свой профиль игры (из формы).
-pub fn profile_add(name: &str, networks: &str, route: &str, domains: &str, asns: &str) -> Res<(split::Snapshot, bool)> {
+pub fn profile_add(new: &split::NewProfile) -> Res<(split::Snapshot, bool)> {
     change()?;
-    let domains = split::parse_domains(domains)?;
-    let asns = split::parse_asns(asns)?;
-    split::add_profile(&zdir(), name, networks, route, &domains, &asns, None)?;
+    split::add_profile(&zdir(), new)?;
     split_resp()
 }
 
@@ -196,9 +203,17 @@ pub fn profile_add(name: &str, networks: &str, route: &str, domains: &str, asns:
 pub fn preset_add(preset_id: &str, route: Option<&str>) -> Res<(split::Snapshot, bool)> {
     change()?;
     let Some(pr) = presets::get(preset_id) else { bail!("нет такого пресета") };
-    let domains: Vec<String> = pr.domains.iter().map(|d| d.to_string()).collect();
-    let asns: Vec<u32> = pr.asns.iter().map(|a| a.asn).collect();
-    split::add_profile(&zdir(), pr.name, &pr.networks.join("\n"), route.unwrap_or(pr.default_route), &domains, &asns, Some(preset_id))?;
+    let own = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+    let new = split::NewProfile {
+        name: pr.name.into(),
+        route: route.unwrap_or(pr.default_route).into(),
+        networks: pr.networks.join("\n"),
+        domains: own(pr.domains),
+        asns: pr.asns.iter().map(|a| a.asn).collect(),
+        programs: own(pr.programs),
+        preset: Some(preset_id.into()),
+    };
+    split::add_profile(&zdir(), &new)?;
     split_resp()
 }
 
@@ -583,7 +598,7 @@ pub fn dns_run(domains: &str) -> Res<dnscheck::Report> {
     for raw in domains.replace(',', " ").split_whitespace() {
         let (kind, value) = split::normalize(raw)?;
         if kind != "domain" {
-            bail!("{raw}: нужен домен, а не IP");
+            bail!("{raw}: нужен домен");
         }
         extra.push(value);
     }

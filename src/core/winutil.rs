@@ -1,7 +1,8 @@
 //! Обёртки над Windows: утилиты без окон, права, процессы, ping, curl, версии exe, реестр.
 //! Перенесено из app/winutil.py; процессы — через Toolhelp32, а не tasklist/taskkill.
 
-use std::ffi::{OsStr, OsString};
+use std::collections::HashSet;
+use std::ffi::{c_void, OsStr, OsString};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -12,12 +13,13 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_SUCCESS, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Globalization::{GetOEMCP, MultiByteToWideChar};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetBestInterface, GetBestRoute2, GetIfEntry2, GetIpInterfaceTable, Icmp6CreateFile, Icmp6SendEcho2, IcmpCloseHandle,
-    IcmpCreateFile, IcmpSendEcho, ICMPV6_ECHO_REPLY_LH, ICMP_ECHO_REPLY, MIB_IF_ROW2, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
+    FreeMibTable, GetBestInterface, GetBestRoute2, GetExtendedTcpTable, GetExtendedUdpTable, GetIfEntry2, GetIpInterfaceTable,
+    Icmp6CreateFile, Icmp6SendEcho2, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho, ICMPV6_ECHO_REPLY_LH, ICMP_ECHO_REPLY, MIB_IF_ROW2,
+    MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW, TCP_TABLE_OWNER_PID_CONNECTIONS, UDP_TABLE_OWNER_PID,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET};
@@ -378,6 +380,36 @@ pub(crate) fn processes() -> Vec<(u32, String)> {
         }
         CloseHandle(snap);
     }
+    out
+}
+
+/// Процессы, у которых сейчас есть соединения TCP или открыт порт UDP. Разговоры внутри компьютера не в счёт.
+pub(crate) fn pids_online() -> HashSet<u32> {
+    // строка таблицы — числа по 4 байта: адреса, порты и последним — номер процесса
+    let rows = |len: usize, ask: &dyn Fn(*mut c_void, *mut u32) -> u32| -> Vec<Vec<u32>> {
+        let mut size = 16 * 1024u32;
+        for _ in 0..5 {
+            let mut buf = vec![0u32; size as usize / 4 + 1];
+            size = buf.len() as u32 * 4;
+            match ask(buf.as_mut_ptr().cast(), &mut size) {
+                ERROR_SUCCESS => return buf[1..].chunks_exact(len).take(buf[0] as usize).map(<[u32]>::to_vec).collect(),
+                ERROR_INSUFFICIENT_BUFFER => size += 4096, // пока спрашивали, соединений прибавилось
+                _ => break,
+            }
+        }
+        Vec::new()
+    };
+    let (v4, v6) = (u32::from(AF_INET), u32::from(AF_INET6));
+    let tcp = |family| move |p, n: *mut u32| unsafe { GetExtendedTcpTable(p, n, 0, family, TCP_TABLE_OWNER_PID_CONNECTIONS, 0) };
+    let udp = |family| move |p, n: *mut u32| unsafe { GetExtendedUdpTable(p, n, 0, family, UDP_TABLE_OWNER_PID, 0) };
+    let own4 = |ip: u32| ip.to_ne_bytes()[0] == 127;
+    let own6 = |ip: &[u32]| ip[..3] == [0; 3] && ip[3] == u32::from_ne_bytes([0, 0, 0, 1]);
+    let mut out = HashSet::new();
+    let mut take = |rows: Vec<Vec<u32>>, own: &dyn Fn(&[u32]) -> bool| out.extend(rows.iter().filter(|r| !own(r)).filter_map(|r| r.last()));
+    take(rows(6, &tcp(v4)), &|r| own4(r[3])); // состояние, свой адрес и порт, чужой адрес и порт
+    take(rows(14, &tcp(v6)), &|r| own6(&r[6..10]));
+    take(rows(3, &udp(v4)), &|r| own4(r[0]));
+    take(rows(7, &udp(v6)), &|r| own6(&r[..4]));
     out
 }
 

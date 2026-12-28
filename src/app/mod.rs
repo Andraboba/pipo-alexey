@@ -14,7 +14,7 @@ use crate::core::autopilot::Autopilot;
 use crate::core::jobs::{self, Job, Kind, Output, State};
 use crate::core::{api, logfile, settings, split, updater, Res};
 use crate::ui::gfx::{Color, Icon, Rect};
-use crate::ui::ui::{id, id2, Btn, Ui};
+use crate::ui::ui::{id, id2, Btn, Id, Ui};
 
 // ---------- почтовый ящик фоновых задач ----------
 
@@ -72,6 +72,11 @@ pub const TABS: [(Tab, &str, Icon); 10] = [
     (Tab::Updates, "Обновления", Icon::Updates),
     (Tab::Settings, "Настройки", Icon::Settings),
 ];
+
+/// Ключ, под которым помнится прокрутка вкладки.
+pub fn page_id(t: Tab) -> Id {
+    id2(id("page"), tab_label(t))
+}
 
 pub fn tab_label(t: Tab) -> &'static str {
     TABS.iter().find(|x| x.0 == t).map(|x| x.1).unwrap_or("")
@@ -518,7 +523,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     let max_w = ui.px(1280.0);
     let cw = (content.w - 2 * pad_x).min(max_w);
     let cx = content.x + (content.w - cw) / 2;
-    let sid = id2(id("page"), tab_label(app.tab));
+    let sid = page_id(app.tab);
     let off = *ui.st.scroll.get(&sid).unwrap_or(&0);
     let y0 = content.y + ui.px(24.0) - off;
     let end = if app.status.is_some() {

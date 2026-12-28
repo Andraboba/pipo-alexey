@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::app::{App, Tab};
+use crate::app::{page_id, App, Tab};
 use crate::core::api::{self, EvolveInfo};
 use crate::core::evolve::{Summary, Top};
 use crate::core::jobs::{Job, Kind, Output, State as JState};
@@ -30,6 +30,8 @@ pub struct State {
     picture: lineage::State,
     /// показаны все лучшие, а не только первые
     all_leaders: bool,
+    /// на сколько прокрутить страницу до настроек нового поиска; 0 — они и так наверху
+    setup: i32,
 }
 
 /// Сколько лучших видно сразу: дальше картина эволюции.
@@ -69,7 +71,7 @@ fn hm(sec: f64) -> String {
 }
 
 pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
-    let gap = ui.px(GAP);
+    let (gap, start) = (ui.px(GAP), y);
     if app.pages.evolve.info.is_none() {
         let y = intro(ui, x, y, w, "Эволюция стратегий", "") + ui.px(12.0);
         let f = ui.font(14.0, false);
@@ -109,6 +111,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
             hint(ui, x, y, w, "Готовлюсь. На время поиска запрет остановится, потом вернётся")
         }) + gap;
     }
+    let below = res.is_some();
     if let Some(res) = res {
         let j = job.clone().filter(|_| running);
         let picture = |app: &mut App, ui: &mut Ui, y: i32| {
@@ -140,6 +143,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         return y - gap;
     }
     // настройки нового поиска — под итогом прошлого: утром открывают вкладку ради него
+    app.pages.evolve.setup = if below { y - start } else { 0 };
     let two = two_cols(ui, w);
     let (c1, _) = cols2(ui, w);
     let mut col_y = [y, y];
@@ -209,7 +213,12 @@ fn bar(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let can_resume = st.info.as_ref().is_some_and(|i| i.can_resume);
     let f = ui.font(14.0, false);
     let bh = ui.btn_h(false);
-    ui.text(x, y + (bh - ui.lh(f)) / 2, f, ui.th.text, &format!("{n} {} · до {hours} ч", plural(n, "цель", "цели", "целей")));
+    let sw = ui.text(x, y + (bh - ui.lh(f)) / 2, f, ui.th.text, &format!("{n} {} · до {hours} ч", plural(n, "цель", "цели", "целей")));
+    let by = y + (bh - ui.btn_h(true)) / 2;
+    if st.setup > 0 && ui.button(id("evo-setup"), x + sw + ui.px(12.0), by, "Изменить", Btn::Normal, true, true).1 {
+        ui.set_scroll(page_id(Tab::Evolve), st.setup);
+        ui.st.again = true;
+    }
     let admin = app.status.as_ref().is_some_and(|s| s.admin);
     let free = admin && !app.job_running();
     let sw = ui.btn_w("Начать поиск", false);

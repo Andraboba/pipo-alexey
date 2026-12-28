@@ -3,6 +3,8 @@
 //! Ошибки — человеческие строки по-русски: их показывают пользователю как есть.
 
 pub mod api;
+pub mod autopilot;
+pub mod autorun;
 pub mod dnscheck;
 pub mod evolve;
 pub mod gamecheck;

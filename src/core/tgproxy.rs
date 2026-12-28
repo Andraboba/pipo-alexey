@@ -162,12 +162,14 @@ pub fn status() -> Status {
     let exe = exe.as_deref();
     let cfg = read_config(exe);
     let (host, port) = host_port(&cfg);
+    let running = running(exe);
     Status {
         installed: exe.is_some(),
         exe: exe.map(|e| e.display().to_string()),
         version: local_version(exe),
-        running: running(exe),
-        listening: winutil::port_open(&host, port, Duration::from_millis(400)),
+        running,
+        // закрытый порт Windows проверяет все 400 мс, а не работает прокси — и слушать некому
+        listening: running && winutil::port_open(&host, port, Duration::from_millis(400)),
         link: proxy_link(&cfg),
         autostart: autostart_enabled(exe),
         config_dir: config_dir(exe).display().to_string(),

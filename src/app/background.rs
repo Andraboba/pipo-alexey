@@ -1,0 +1,126 @@
+//! Жизнь без окна: программа переключает запрет вслед за VPN, следит за ним и говорит о важном уведомлением Windows.
+
+use std::time::Duration;
+
+use super::{pages, App, Tab};
+use crate::core::autopilot::{Event, Sight};
+use crate::core::jobs::{self, Kind};
+use crate::core::{api, logfile, updater};
+
+/// О чём сказать, даже когда окна не видно.
+pub struct Notice {
+    pub text: String,
+    /// какую вкладку открыть по щелчку
+    pub tab: Tab,
+}
+
+/// Как часто сами смотрим, не вышли ли обновления. Не вышло посмотреть — пробуем чаще.
+const UPDATES_EVERY: Duration = Duration::from_secs(12 * 3600);
+const UPDATES_RETRY: Duration = Duration::from_secs(3600);
+/// Сразу после входа в Windows сети часто ещё нет.
+const UPDATES_DELAY: Duration = Duration::from_secs(60);
+
+impl App {
+    /// Сказать о событии: в окне — как обычно, а если его не видно — уведомлением Windows.
+    pub fn announce(&mut self, tab: Tab, text: impl Into<String>, error: bool) {
+        let text = text.into();
+        self.notify(tab, text.clone());
+        self.push_toast(text, error);
+    }
+
+    /// Только уведомление Windows. Окно перед глазами — трей его не покажет.
+    pub(super) fn notify(&mut self, tab: Tab, text: String) {
+        if self.settings.notify {
+            self.notices.push(Notice { text, tab });
+        }
+    }
+
+    /// Пришло свежее состояние системы, открыто окно или нет. was_vpn — работал ли VPN в прошлый раз.
+    pub(super) fn on_status(&mut self, was_vpn: Option<bool>) {
+        pages::lights::on_status(self);
+        let Some(s) = &self.status else { return };
+        if was_vpn.is_some_and(|was| was != s.scene.vpn) {
+            logfile::info(if s.scene.vpn { "VPN включился" } else { "VPN выключился" });
+        }
+        let on = s.zapret.service.as_deref() == Some("running") || s.zapret.winws_running;
+        let sight = Sight {
+            vpn: s.scene.vpn,
+            running: s.zapret.service.as_ref().map(|_| on),
+            busy: self.job_running() || self.zapret_busy(),
+            follow: self.settings.vpn_switch && s.admin,
+        };
+        match self.autopilot.look(sight) {
+            Some(Event::Start) => self.switch(api::ZAction::Start, "VPN выключен, запрет снова работает"),
+            Some(Event::Stop) => self.switch(api::ZAction::Stop, "VPN включён, запрет выключен"),
+            Some(Event::Died) => self.announce(Tab::Panel, "Запрет остановился. Запустить его снова можно на «Пульте»", true),
+            None => {}
+        }
+        self.look_for_updates();
+    }
+
+    fn switch(&mut self, act: api::ZAction, done: &'static str) {
+        self.run("lamp", move || api::zapret_action(act), move |app, z| {
+            app.set_zapret(z);
+            app.toast(done); // без уведомления: пользователь сам только что переключил VPN, а лампу видно в трее
+        });
+    }
+
+    fn look_for_updates(&mut self) {
+        let failed = self.updates.as_ref().is_some_and(updater::Updates::failed);
+        let every = if failed { UPDATES_RETRY } else { UPDATES_EVERY };
+        let due = match self.updates_asked {
+            Some(at) => at.elapsed() >= every,
+            None => self.started.elapsed() >= UPDATES_DELAY,
+        };
+        if due && !self.job_running() {
+            self.check_updates(false);
+        }
+    }
+
+    /// Пришёл ответ о версиях. О каждой новой говорим один раз.
+    pub(super) fn on_updates(&mut self, u: updater::Updates) {
+        let news = u.news();
+        self.updates = Some(u);
+        let fresh: Vec<String> = news.iter().filter(|n| !self.settings.told.contains(n)).cloned().collect();
+        if fresh.is_empty() {
+            return;
+        }
+        self.notify(Tab::Updates, format!("Вышло обновление: {}", fresh.join(", ")));
+        self.settings.told = news.clone();
+        self.save_ui(move |s| s.told = news);
+    }
+
+    /// Чем кончилась задача, одной строкой.
+    pub(super) fn outcome(job: &jobs::Job) -> String {
+        let title = job.kind().title();
+        if job.cancelled() {
+            return format!("{title}: остановлено");
+        }
+        let best = matches!(job.kind(), Kind::Scan | Kind::Evolve)
+            .then(|| job.lock().log.iter().rev().find(|l| l.level == jobs::Level::Ok).map(|l| l.text.clone()))
+            .flatten();
+        match best {
+            Some(best) => format!("{title}: готово. {best}"),
+            None => format!("{title}: готово"),
+        }
+    }
+
+    /// Подсказка значка в трее: что сейчас происходит.
+    pub fn tray_tip(&self) -> String {
+        let mut out = vec!["Пипо Алексей".to_string()];
+        if let Some(s) = &self.status {
+            let v = super::zapret_view(&s.zapret);
+            let vpn = self.settings.vpn_switch && s.scene.vpn && !v.on && s.zapret.service.is_some();
+            out.push(match self.job.as_ref().filter(|_| self.job_running()) {
+                Some(j) => format!("Идёт {}", j.kind().busy_name()),
+                None if vpn => "Запрет выключен: работает VPN".into(),
+                None if v.on => format!("Запрет работает: {}", s.zapret.strategy.as_deref().unwrap_or("запущен из .bat")),
+                None => format!("Запрет: {}", v.label.to_lowercase()),
+            });
+            if s.tg.installed {
+                out.push(format!("Прокси Telegram: {}", super::tg_view(&s.tg).label.to_lowercase()));
+            }
+        }
+        out.join("\n")
+    }
+}

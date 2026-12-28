@@ -4,11 +4,13 @@
 //! Всё, что ходит в систему или сеть, выполняется в фоновом потоке (`App::run`), а результат
 //! возвращается в поток окна через почтовый ящик (`post`).
 
+mod background;
 pub mod pages;
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::core::autopilot::Autopilot;
 use crate::core::jobs::{self, Job, Kind, Output, State};
 use crate::core::{api, logfile, settings, split, updater, Res};
 use crate::ui::gfx::{Color, Icon, Rect};
@@ -121,10 +123,32 @@ pub struct App {
     pub lights: pages::lights::State,
     pub tour: Option<usize>,
     status_inflight: bool,
+    /// запрет поменяли мы: состояние, снятое до этого, уже не про него
+    epoch: u64,
+    pub autopilot: Autopilot,
+    /// события для трея: покажет уведомлением Windows, если окна не видно
+    pub notices: Vec<background::Notice>,
+    updates_asked: Option<Instant>,
+    started: Instant,
     /// окно открыто: заполняются кеши вкладок
     pub window_open: bool,
     /// нужно перерисовать окно
     pub dirty: bool,
+}
+
+/// Действия, которые запускают или останавливают запрет: с «Пульта», из полосы вверху, из меню лампы или трея и с
+/// карточки связи.
+const ZAPRET_KEYS: [&str; 4] = ["zapret", "restart", "lamp", "cover-games"];
+
+/// Где смотреть, чем кончилась задача.
+fn tab_of(kind: Kind) -> Tab {
+    match kind {
+        Kind::Scan => Tab::Scan,
+        Kind::Evolve => Tab::Evolve,
+        Kind::Zapret | Kind::Kinlay0 | Kind::Tg | Kind::Ipset => Tab::Updates,
+        Kind::Asn | Kind::GameCheck | Kind::GameLink => Tab::Games,
+        Kind::Recover | Kind::Migrate => Tab::Panel,
+    }
 }
 
 impl App {
@@ -149,6 +173,11 @@ impl App {
             lights: Default::default(),
             tour: None,
             status_inflight: false,
+            epoch: 0,
+            autopilot: Autopilot::new(false),
+            notices: Vec::new(),
+            updates_asked: None,
+            started: Instant::now(),
             window_open: false,
             dirty: true,
         }
@@ -176,6 +205,7 @@ impl App {
             let res = work();
             post(Box::new(move |app: &mut App| {
                 app.busy.retain(|k| *k != key);
+                app.epoch += u64::from(ZAPRET_KEYS.contains(&key));
                 match res {
                     Ok(v) => done(app, v),
                     Err(e) => app.toast_err(e.0),
@@ -189,8 +219,13 @@ impl App {
         self.push_toast(text.into(), false);
     }
 
+    /// Без окна ошибку было бы не видно: её покажет трей.
     pub fn toast_err(&mut self, text: impl Into<String>) {
-        self.push_toast(text.into(), true);
+        let text = text.into();
+        if !self.window_open {
+            self.notify(Tab::Panel, text.clone());
+        }
+        self.push_toast(text, true);
     }
 
     fn push_toast(&mut self, text: String, error: bool) {
@@ -218,10 +253,14 @@ impl App {
             return;
         }
         self.status_inflight = true;
-        spawn(|| {
+        let epoch = self.epoch;
+        spawn(move || {
             let s = api::status();
             post(Box::new(move |app: &mut App| {
                 app.status_inflight = false;
+                if app.epoch != epoch {
+                    return app.refresh_status(); // пока смотрели, запрет запустили или остановили
+                }
                 let running = s.zapret.service.as_deref() == Some("running") || s.zapret.winws_running;
                 if !running {
                     app.restart_needed = false;
@@ -229,8 +268,9 @@ impl App {
                 if app.status.as_ref().is_none_or(|old| !same_status(old, &s)) {
                     app.dirty = true;
                 }
+                let was_vpn = app.status.as_ref().map(|old| old.scene.vpn);
                 app.status = Some(s);
-                pages::lights::on_status(app);
+                app.on_status(was_vpn);
             }));
         });
     }
@@ -240,7 +280,8 @@ impl App {
     }
 
     pub fn check_updates(&mut self, force: bool) {
-        self.run("updates", move || Ok(api::updates(force)), |app, u| app.updates = Some(u));
+        self.updates_asked = Some(Instant::now());
+        self.run("updates", move || Ok(api::updates(force)), |app, u| app.on_updates(u));
     }
 
     /// Ответ изменений сплита: снимок и флаг «нужен перезапуск».
@@ -277,9 +318,9 @@ impl App {
         self.is_busy("cover-games") || self.job.as_ref().is_some_and(|j| j.state() == State::Running)
     }
 
-    /// Запрет сейчас запускают или останавливают: с «Пульта», из полосы вверху, из меню лампы или карточки связи.
+    /// Запрет сейчас запускают или останавливают.
     pub fn zapret_busy(&self) -> bool {
-        ["zapret", "restart", "lamp", "cover-games"].iter().any(|key| self.is_busy(key))
+        ZAPRET_KEYS.iter().any(|key| self.is_busy(key))
     }
 
     /// Задача изменилась (журнал, прогресс или конец).
@@ -294,19 +335,23 @@ impl App {
             return;
         }
         self.job_reported = Some(job.id());
+        self.epoch += 1;
         let kind = job.kind();
         // итог проверки связи и так перед глазами
         let seen = kind == Kind::GameLink && (job.cancelled() || self.window_open && self.tab == Tab::Games);
         if state == State::Done {
-            if !seen {
-                self.toast(format!("{}: готово", kind.title()));
+            // остановил сам — уведомлять не о чем
+            if job.cancelled() && !seen {
+                self.toast(Self::outcome(&job));
+            } else if !seen {
+                self.announce(tab_of(kind), Self::outcome(&job), false);
             }
             if matches!(job.lock().result, Some(Output::Update(_)) | Some(Output::Count(_))) {
                 self.check_updates(true);
             }
         } else {
             let last = job.lock().log.iter().rev().find(|l| l.level == jobs::Level::Error).map(|l| l.text.clone());
-            self.toast_err(format!("{}: {}", kind.title(), last.unwrap_or_else(|| "ошибка — подробности в журнале".into())));
+            self.announce(tab_of(kind), format!("{}: {}", kind.title(), last.unwrap_or_else(|| "ошибка — подробности в журнале".into())), true);
         }
         if self.window_open {
             self.load_split();
@@ -957,6 +1002,20 @@ mod perf_tests {
     use crate::ui::theme;
     use crate::ui::ui::{Input, Persist, Ui};
     use std::time::Instant;
+
+    /// Во что обходится взгляд на систему: без окна он повторяется каждые несколько секунд.
+    #[test]
+    #[ignore]
+    fn status_time() {
+        for _ in 0..5 {
+            let t = Instant::now();
+            let s = api::status();
+            let all = t.elapsed();
+            let t = Instant::now();
+            let scene = crate::core::lights::Scene::now();
+            eprintln!("состояние {all:?}, из них обстановка {:?}; стратегий {}, VPN {}", t.elapsed(), s.zapret.strategies.len(), scene.vpn);
+        }
+    }
 
     /// Время кадра вкладки «Сплит» на настоящих данных пользователя.
     #[test]

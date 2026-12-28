@@ -58,6 +58,20 @@ pub struct Updates {
     pub checked_at: f64,
 }
 
+impl Updates {
+    /// Что вышло для установленного: «Flowseal 2.1.0».
+    pub fn news(&self) -> Vec<String> {
+        let all = [("Flowseal", &self.zapret), ("kinlay0", &self.kinlay0), ("TG WS Proxy", &self.tg)];
+        let new = all.into_iter().filter(|(_, c)| c.installed && c.newer);
+        new.filter_map(|(name, c)| Some(format!("{name} {}", c.latest.as_deref()?))).collect()
+    }
+
+    /// Проверить не вышло хотя бы одно.
+    pub fn failed(&self) -> bool {
+        [&self.zapret, &self.kinlay0, &self.tg].iter().any(|c| c.error.is_some())
+    }
+}
+
 // ---------- релизы GitHub ----------
 
 #[derive(Debug, Clone, PartialEq, Default)]

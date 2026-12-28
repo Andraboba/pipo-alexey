@@ -1,4 +1,4 @@
-//! «Настройки»: папки запрета и прокси, тема, масштаб, гайд, версия.
+//! «Настройки»: работа в фоне, папки запрета и прокси, тема, масштаб, гайд, версия.
 
 use crate::app::App;
 use crate::core::api;
@@ -11,6 +11,8 @@ use super::{card, hint, intro, kv, label, row_btn, title, Row, GAP};
 #[derive(Default)]
 pub struct State {
     loaded: bool,
+    /// запускает ли Windows программу при входе; None — ещё не узнали
+    autorun: Option<bool>,
     zdir: String,
     z2dir: String,
     tg: String,
@@ -18,7 +20,8 @@ pub struct State {
 
 pub fn load(app: &mut App) {
     let s = &app.settings;
-    app.pages.settings = State { loaded: true, zdir: s.zapret_dir.clone(), z2dir: s.zapret2_dir.clone(), tg: s.tg_exe.clone().unwrap_or_default() };
+    app.pages.settings = State { loaded: true, autorun: None, zdir: s.zapret_dir.clone(), z2dir: s.zapret2_dir.clone(), tg: s.tg_exe.clone().unwrap_or_default() };
+    app.run("autorun", || Ok(api::autorun()), |app, on| app.pages.settings.autorun = Some(on));
 }
 
 pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
@@ -27,6 +30,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     }
     let gap = ui.px(GAP);
     let y = intro(ui, x, y, w, "Настройки", "") + ui.px(16.0);
+    let y = card(app, ui, x, y, w, background) + gap;
     let y = card(app, ui, x, y, w, paths) + gap;
     let y = card(app, ui, x, y, w, look) + gap;
     card(app, ui, x, y, w, |app, ui, x, y, w| {
@@ -43,6 +47,47 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         }
         row.bottom()
     })
+}
+
+/// Что программа делает, когда окно закрыто.
+fn background(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
+    let y = title(ui, x, y, "Работа в фоне", "") + ui.px(12.0);
+    let admin = app.status.as_ref().is_some_and(|s| s.admin);
+    let (autorun, busy) = (app.pages.settings.autorun, app.is_busy("autorun"));
+    let (y, v) = option(ui, x, y, w, "s-autorun", autorun == Some(true), autorun.is_some() && admin && !busy, "Запускать вместе с Windows",
+        "Окно не откроется, появится только значок в трее. Прав администратора при входе не спросит");
+    if let Some(on) = v {
+        app.run("autorun", move || api::autorun_set(on), |app, on| {
+            app.pages.settings.autorun = Some(on);
+            app.toast(if on { "Пипо Алексей будет запускаться вместе с Windows" } else { "Запуск вместе с Windows выключен" });
+        });
+    }
+    let (y, v) = option(ui, x, y, w, "s-vpn", app.settings.vpn_switch, admin, VPN_SWITCH,
+        "VPN включился — запрет выключится, VPN выключился — запустится снова: вместе они мешают друг другу. Работает, пока программа запущена, хотя бы в трее");
+    if let Some(on) = v {
+        follow_vpn(app, on);
+    }
+    let (y, v) = option(ui, x, y, w, "s-notify", app.settings.notify, true, "Уведомления Windows",
+        "Когда закончился подбор, остановился запрет или вышло обновление. Только если окна программы не видно");
+    if let Some(on) = v {
+        app.settings.notify = on;
+        app.save_ui(move |s| s.notify = on);
+    }
+    y - ui.px(20.0)
+}
+
+pub const VPN_SWITCH: &str = "Переключать запрет вслед за VPN";
+
+pub fn follow_vpn(app: &mut App, on: bool) {
+    app.settings.vpn_switch = on;
+    app.save_ui(move |s| s.vpn_switch = on);
+}
+
+/// Переключатель с пояснением под ним. → (низ с отступом, новое значение)
+#[allow(clippy::too_many_arguments)]
+fn option(ui: &mut Ui, x: i32, y: i32, w: i32, key: &str, on: bool, enabled: bool, name: &str, about: &str) -> (i32, Option<bool>) {
+    let (r, v) = ui.switch(id(key), x, y, on, enabled, name);
+    (hint(ui, x, r.b(), w, about) + ui.px(8.0), v)
 }
 
 fn field(ui: &mut Ui, key: &str, x: i32, y: i32, w: i32, text: &mut String, placeholder: &str) -> i32 {

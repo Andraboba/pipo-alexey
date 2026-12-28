@@ -6,7 +6,7 @@ use crate::core::zapret::KINLAY_TAG;
 use crate::ui::gfx::{Icon, Rect};
 use crate::ui::ui::{id, Btn, Item, Ui};
 
-use super::{card, card_pair, cols2, domains, fmt, hint, inline_banner, kv, label, lights, nets, title, two_cols, GAP};
+use super::{card, card_pair, cols2, domains, fmt, hint, inline_banner, kv, label, lights, nets, settings, title, two_cols, GAP};
 
 #[derive(Default)]
 pub struct State {
@@ -146,7 +146,18 @@ fn engine(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
             app.toast(if on { "Автозапуск запрета включён" } else { "Автозапуск запрета выключен" });
         });
     }
-    let right_b = hint(ui, ax, ay2 + ui.px(28.0), c2, if z.autostart { "Запрет запускается вместе с Windows" } else { "Запрет стартует только по кнопке «Запустить»" });
+    let ay = hint(ui, ax, ay2 + ui.px(28.0), c2, if z.autostart { "Запрет запускается вместе с Windows" } else { "Запрет стартует только по кнопке «Запустить»" }) + ui.px(4.0);
+    let (follow, vpn) = (app.settings.vpn_switch, app.status.as_ref().is_some_and(|s| s.scene.vpn));
+    let (r, sw) = ui.switch(id("follow-vpn"), ax, ay, follow, installed, settings::VPN_SWITCH);
+    if let Some(on) = sw {
+        settings::follow_vpn(app, on);
+    }
+    let about = if follow && vpn && !view.on {
+        "Сейчас работает VPN, поэтому запрет выключен. Выключите VPN, и он запустится сам"
+    } else {
+        "VPN включился — запрет выключится, VPN выключился — запустится снова. Пипо Алексей при этом должен быть запущен, хотя бы в трее"
+    };
+    let right_b = hint(ui, ax, r.b(), c2, about);
     y = if two { left_b.max(right_b) } else { right_b };
     for why in [&z.lists_problem, &z.youtube_ws_problem].into_iter().flatten() {
         y = inline_banner(ui, x, y, w, why, th.red_soft) + ui.px(GAP);

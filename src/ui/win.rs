@@ -20,17 +20,16 @@ use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_SHIFT,
 };
-use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
-};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{self, tg_view, zapret_view, App, Tab};
-use crate::core::{api, jobs};
+use crate::core::autopilot::Autopilot;
+use crate::core::{api, autorun, jobs};
 
 use super::gfx::{self, Cmd, Fonts};
 use super::popup::{self, Row};
 use super::theme;
+use super::tray::{self, Look, Tray};
 use super::ui::{Cursor, Input, Key, Persist, Ui};
 
 const HIDDEN_CLASS: &str = "PipoAlexeyHidden";
@@ -44,6 +43,10 @@ const WM_APP_TRAY: u32 = WM_APP + 4;
 const TIMER_WAKE: usize = 1;
 const TIMER_BLINK: usize = 2;
 const TIMER_STATUS: usize = 3;
+
+/// Как часто смотрим на систему, мс: с окном и без него.
+const LOOK_OPEN: u32 = 3000;
+const LOOK_CLOSED: u32 = 5000;
 
 static HIDDEN: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(null_mut());
 static JOB_POSTED: AtomicBool = AtomicBool::new(false);
@@ -84,7 +87,9 @@ struct Main {
     app: App,
     win: Option<Win>,
     icon: HICON,
-    taskbar_created: u32,
+    tray: Tray,
+    /// что открыть по щелчку на уведомлении
+    told: Option<Tab>,
 }
 
 thread_local! {
@@ -146,10 +151,12 @@ pub fn run() {
         let hw = CreateWindowExW(0, hidden_cls.as_ptr(), title.as_ptr(), WS_OVERLAPPED, 0, 0, 0, 0, null_mut(), null_mut(), hinst, null_mut());
         HIDDEN.store(hw, Ordering::Release);
 
-        let tb = wide("TaskbarCreated");
-        let taskbar_created = RegisterWindowMessageW(tb.as_ptr());
-        MAIN.with(|m| *m.borrow_mut() = Some(Main { app: App::new(), win: None, icon, taskbar_created }));
-        tray_add(hw, icon_sm);
+        let quiet = std::env::args().any(|a| a == autorun::TRAY);
+        let mut app = App::new();
+        app.autopilot = Autopilot::new(quiet);
+        let tray = Tray::new(hw, WM_APP_TRAY, "Пипо Алексей");
+        MAIN.with(|m| *m.borrow_mut() = Some(Main { app, win: None, icon, tray, told: None }));
+        SetTimer(hw, TIMER_STATUS, LOOK_CLOSED, None);
         // только для отладки: сразу показать меню трея (снимок без щелчка по значку)
         #[cfg(debug_assertions)]
         if std::env::var_os("PIPO_DEMO_MENU").is_some() {
@@ -160,7 +167,7 @@ pub fn run() {
         jobs::set_notify(wake_job);
         // после аварийного завершения вернуть службу и списки как были
         app::spawn(|| {
-            api::log_start();
+            api::on_start();
             api::recover_after_crash();
             wake_job();
             match api::repair_blob_names() {
@@ -173,7 +180,9 @@ pub fn run() {
             }
         });
 
-        if !std::env::args().any(|a| a == "--tray") {
+        if quiet {
+            with(|m| m.app.refresh_status());
+        } else {
             open_window();
         }
 
@@ -182,38 +191,33 @@ pub fn run() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        tray_remove(hw);
+        with(|m| m.tray.remove());
     }
 }
 
 // ---------- трей ----------
 
-fn tray_data(hw: HWND) -> NOTIFYICONDATAW {
-    let mut d: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
-    d.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-    d.hWnd = hw;
-    d.uID = 1;
-    d
-}
-
-fn tray_add(hw: HWND, icon: HICON) {
-    let mut d = tray_data(hw);
-    d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-    d.uCallbackMessage = WM_APP_TRAY;
-    d.hIcon = icon;
-    for (i, c) in "Пипо Алексей".encode_utf16().take(127).enumerate() {
-        d.szTip[i] = c;
+/// Значок показывает, что с запретом сейчас, и уведомляет о том, чего без окна не увидеть.
+fn tray_update(m: &mut Main) {
+    let th = theme::DARK; // панель задач бывает и светлой, но лампы тёмной темы видны на обеих
+    let lamp = m.app.status.as_ref().map(|s| match zapret_view(&s.zapret).lamp {
+        "green" => th.green,
+        "amber" => th.amber,
+        "red" => th.red,
+        _ => th.faint,
+    });
+    m.tray.show(Look { lamp, tip: m.app.tray_tip() });
+    let seen = m.win.as_ref().is_some_and(|w| unsafe { GetForegroundWindow() } == w.hwnd);
+    for n in std::mem::take(&mut m.app.notices) {
+        if !seen {
+            m.tray.say("Пипо Алексей", &n.text, m.icon);
+            m.told = Some(n.tab);
+        }
     }
-    unsafe { Shell_NotifyIconW(NIM_ADD, &d) };
-}
-
-fn tray_remove(hw: HWND) {
-    let d = tray_data(hw);
-    unsafe { Shell_NotifyIconW(NIM_DELETE, &d) };
 }
 
 fn tray_menu() {
-    // свежее состояние — пока окно закрыто, его никто не опрашивает
+    // свежее состояние: последнему взгляду может быть уже несколько секунд
     let s = api::status();
     let (z, t) = (zapret_view(&s.zapret), tg_view(&s.tg));
     with(|m| m.app.status = Some(s.clone()));
@@ -264,8 +268,8 @@ fn tray_menu() {
 
 fn exit() {
     let hwnd = with(|m| m.win.as_ref().map(|w| w.hwnd)).flatten();
+    with(|m| m.tray.remove());
     unsafe {
-        tray_remove(hidden());
         if let Some(h) = hwnd {
             DestroyWindow(h);
         }
@@ -307,6 +311,14 @@ unsafe extern "system" fn hidden_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             match (lp & 0xFFFF) as u32 {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => open_window(),
                 WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(),
+                tray::CLICKED => {
+                    with(|m| {
+                        if let Some(tab) = m.told.take() {
+                            m.app.go(tab);
+                        }
+                    });
+                    open_window();
+                }
                 _ => {}
             }
             0
@@ -316,10 +328,8 @@ unsafe extern "system" fn hidden_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             0
         }
         _ => {
-            if msg != 0 && with(|m| m.taskbar_created) == Some(msg) {
-                // перезапустился проводник — вернуть значок
-                let sm = unsafe { LoadImageW(GetModuleHandleW(null_mut()), 1 as _, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR) } as HICON;
-                tray_add(hw, sm);
+            if msg >= 0xC000 && msg == tray::taskbar_created() {
+                with(|m| m.tray.restore());
                 return 0;
             }
             unsafe { DefWindowProcW(hw, msg, wp, lp) }
@@ -327,8 +337,9 @@ unsafe extern "system" fn hidden_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     }
 }
 
-/// Состояние поменялось: перерисовать окно, если оно открыто.
+/// Состояние поменялось: обновить значок и перерисовать окно, если оно открыто.
 fn after_change(m: &mut Main) {
+    tray_update(m);
     if m.app.dirty {
         if m.win.is_some() {
             frame(m);
@@ -385,7 +396,7 @@ fn open_window() {
             m.app.on_open();
             frame(m);
         });
-        SetTimer(hidden(), TIMER_STATUS, 3000, None);
+        SetTimer(hidden(), TIMER_STATUS, LOOK_OPEN, None);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
     }
@@ -398,7 +409,7 @@ fn on_destroyed() {
         m.app.on_close();
     });
     unsafe {
-        KillTimer(hidden(), TIMER_STATUS);
+        SetTimer(hidden(), TIMER_STATUS, LOOK_CLOSED, None);
         HeapCompact(GetProcessHeap(), 0);
         SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }

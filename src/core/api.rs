@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{RwLock, TryLockError};
 
 use super::jobs::{self, Job, Kind, Output};
-use super::{dnscheck, evolve, gamecheck, gamelink, hosts, lights, logfile, net, netwatch, presets, scan, settings, split, suspend, tgproxy, updater, winutil, zapret, Error, Res};
+use super::{autorun, dnscheck, evolve, gamecheck, gamelink, hosts, lights, logfile, net, netwatch, presets, scan, settings, split, suspend, tgproxy, updater, winutil, zapret, Error, Res};
 use crate::bail;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -573,6 +573,17 @@ pub fn settings_save(zapret_dir: &str, zapret2_dir: &str, tg_exe: &str) -> Res<(
     Ok((saved, split::will_replace_lists(Path::new(zd))))
 }
 
+/// Запускает ли Windows программу при входе.
+pub fn autorun() -> bool {
+    autorun::enabled()
+}
+
+pub fn autorun_set(on: bool) -> Res<bool> {
+    need_admin()?;
+    autorun::set(on)?;
+    Ok(autorun::enabled())
+}
+
 /// Показать журнал в Проводнике: его присылают, когда просят помочь.
 pub fn show_log() {
     winutil::show_file(&logfile::path());
@@ -580,8 +591,8 @@ pub fn show_log() {
 
 // ---------- запуск ----------
 
-/// Первая строка журнала: с чем запустились.
-pub fn log_start() {
+/// Программа запустилась: первая строка журнала — с чем; переложили exe — поправить автозапуск.
+pub fn on_start() {
     let s = status();
     let z = &s.zapret;
     let packs: Vec<String> = z.packs.iter().filter(|p| p.installed).map(|p| format!("{} {}", p.title, p.version.as_deref().unwrap_or("без версии"))).collect();
@@ -596,6 +607,11 @@ pub fn log_start() {
         z.game_filter.mode,
         if s.scene.vpn { "включён" } else { "нет" },
     ));
+    if s.admin {
+        if let Err(e) = autorun::repair() {
+            logfile::add(jobs::Level::Warn, &e.0);
+        }
+    }
 }
 
 /// Служба и «PIPO EVO N», сохранённые в 0.6.1 и раньше, просили фейки игр и Discord под именами, которых нет

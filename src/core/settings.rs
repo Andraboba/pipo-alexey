@@ -42,6 +42,12 @@ pub struct Settings {
     pub ui_scale: String,
     pub ui_tour_done: bool,
     pub ui_nav_collapsed: bool,
+    /// выключать запрет, когда включается VPN, и включать обратно
+    pub vpn_switch: bool,
+    /// уведомления Windows, когда окна не видно
+    pub notify: bool,
+    /// о каких новых версиях уже сказали
+    pub told: Vec<String>,
 }
 
 impl Default for Settings {
@@ -54,6 +60,9 @@ impl Default for Settings {
             ui_scale: "1".into(),
             ui_tour_done: false,
             ui_nav_collapsed: false,
+            vpn_switch: false,
+            notify: true,
+            told: Vec::new(),
         }
     }
 }
@@ -78,12 +87,17 @@ impl Settings {
         if let Some(v) = str_of("ui_scale").filter(|v| SCALES.contains(&v.as_str())) {
             s.ui_scale = v;
         }
-        if let Some(v) = raw.get("ui_tour_done").and_then(Value::as_bool) {
-            s.ui_tour_done = v;
+        let switches = [
+            ("ui_tour_done", &mut s.ui_tour_done),
+            ("ui_nav_collapsed", &mut s.ui_nav_collapsed),
+            ("vpn_switch", &mut s.vpn_switch),
+            ("notify", &mut s.notify),
+        ];
+        for (key, field) in switches {
+            *field = raw.get(key).and_then(Value::as_bool).unwrap_or(*field);
         }
-        if let Some(v) = raw.get("ui_nav_collapsed").and_then(Value::as_bool) {
-            s.ui_nav_collapsed = v;
-        }
+        let told = raw.get("told").and_then(Value::as_array).into_iter().flatten();
+        s.told = told.filter_map(Value::as_str).map(str::to_owned).collect();
         s
     }
 
@@ -96,6 +110,9 @@ impl Settings {
             "ui_scale": self.ui_scale,
             "ui_tour_done": self.ui_tour_done,
             "ui_nav_collapsed": self.ui_nav_collapsed,
+            "vpn_switch": self.vpn_switch,
+            "notify": self.notify,
+            "told": self.told,
         })
     }
 
@@ -190,5 +207,24 @@ mod tests {
         assert_eq!(s.zapret_dir, "D:\\Z");
         assert_eq!(s.ui_scale, "1");
         assert_eq!(s.tg_exe, None);
+        assert!(s.notify && !s.vpn_switch);
+    }
+
+    /// update() пишет файл целиком: забытое в to_json поле пропало бы при первом же сохранении.
+    #[test]
+    fn everything_survives_saving() {
+        let s = Settings {
+            zapret_dir: "D:\\Z".into(),
+            zapret2_dir: "D:\\Z2".into(),
+            tg_exe: Some("D:\\tg.exe".into()),
+            ui_theme: "light".into(),
+            ui_scale: "1.25".into(),
+            ui_tour_done: true,
+            ui_nav_collapsed: true,
+            vpn_switch: true,
+            notify: false,
+            told: vec!["Flowseal 2.1.0".into()],
+        };
+        assert_eq!(Settings::from_json(s.to_json().as_object().unwrap()), s);
     }
 }

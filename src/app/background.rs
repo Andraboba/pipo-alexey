@@ -38,6 +38,12 @@ impl App {
     /// Пришло свежее состояние системы, открыто окно или нет. was_vpn — работал ли VPN в прошлый раз.
     pub(super) fn on_status(&mut self, was_vpn: Option<bool>) {
         pages::lights::on_status(self);
+        let strategy = self.status.as_ref().and_then(|s| s.zapret.strategy.clone());
+        if let Some(now) = strategy.filter(|now| self.settings.saw_strategy(now)) {
+            self.save_ui(move |s| {
+                s.saw_strategy(&now);
+            });
+        }
         let Some(s) = &self.status else { return };
         if was_vpn.is_some_and(|was| was != s.scene.vpn) {
             logfile::info(if s.scene.vpn { "VPN включился" } else { "VPN выключился" });
@@ -77,9 +83,16 @@ impl App {
             return self.announce(Tab::Scan, text, true);
         }
         let done = format!("Сеть «{net}»: включена её стратегия «{name}»");
+        self.switch_strategy(name, move |app| app.announce(Tab::Panel, done, false));
+    }
+
+    /// Перевести службу на другую стратегию и, если запрет работал, запустить с ней.
+    pub fn switch_strategy(&mut self, name: String, done: impl FnOnce(&mut App) + Send + 'static) {
         self.run("lamp", move || api::zapret_switch(&name), move |app, z| {
+            app.restart_needed = false; // запрет только что запущен заново
             app.set_zapret(z);
-            app.announce(Tab::Panel, done, false);
+            app.pages.panel.strategy.clear(); // в списке стратегий — та, что теперь в службе
+            done(app);
         });
     }
 

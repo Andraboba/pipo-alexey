@@ -11,7 +11,7 @@ use super::{card, card_pair, cols2, domains, fmt, hint, inline_banner, kv, label
 #[derive(Default)]
 pub struct State {
     /// выбранная в списке стратегия (пусто — установленная или первая)
-    strategy: String,
+    pub strategy: String,
 }
 
 pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
@@ -136,6 +136,8 @@ fn engine(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         });
     }
     let left_b = hint(ui, x, by + ui.px(36.0) + ui.px(4.0), c1, "Не знаете, какую выбрать? «Подбор» проверит все стратегии на нужных сайтах");
+    let old = app.settings.strategy_before.clone().filter(|s| installed && z.strategy.as_ref() != Some(s) && z.strategies.contains(s));
+    let left_b = old.map_or(left_b, |old| previous(app, ui, x, left_b, c1, old, !busy));
     let (ax, ay) = if two { (x + c1 + ui.px(GAP), y) } else { (x, left_b) };
     let ay2 = label(ui, ax, ay, "Автозапуск запрета");
     let sw_label = if !installed { "Служба не установлена" } else if z.autostart { "Включён" } else { "Выключен" };
@@ -200,6 +202,19 @@ fn engine(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         }
     }
     y + row_h
+}
+
+/// Стратегия, которая стояла до нынешней: новая могла оказаться хуже.
+fn previous(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, old: String, can: bool) -> i32 {
+    let (f, l) = (ui.font(13.0, false), "Вернуть прежнюю");
+    let (bw, bh) = (ui.btn_w(l, true), ui.btn_h(true));
+    let about = format!("До этого стояла {old}");
+    let tw = ui.tw(f, &about).min(w - bw - ui.px(12.0));
+    ui.text_fit(x, y + (bh - ui.lh(f)) / 2, tw, f, ui.th.muted, &about);
+    if ui.button(id("previous"), x + tw + ui.px(12.0), y, l, Btn::Normal, can, true).1 {
+        app.switch_strategy(old.clone(), move |app| app.toast(format!("Снова стоит {old}")));
+    }
+    y + bh + ui.px(16.0)
 }
 
 // ---------- маршруты ----------

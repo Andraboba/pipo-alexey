@@ -116,6 +116,9 @@ pub struct Settings {
     /// своя стратегия для каждой сети и сами сети
     pub by_network: bool,
     pub places: Places,
+    /// стратегия, которая стоит в службе, и та, что стояла до неё
+    pub strategy: Option<String>,
+    pub strategy_before: Option<String>,
     /// сайты, которые «Пульт» проверяет вместе с YouTube и Discord
     pub sites: Vec<String>,
     /// о каких новых версиях уже сказали
@@ -136,6 +139,8 @@ impl Default for Settings {
             notify: true,
             by_network: false,
             places: Places::default(),
+            strategy: None,
+            strategy_before: None,
             sites: vec!["store.steampowered.com".into()],
             told: Vec::new(),
         }
@@ -170,6 +175,7 @@ impl Settings {
             *field = raw.get(key).and_then(Value::as_bool).unwrap_or(*field);
         }
         s.places = raw.get("places").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        (s.strategy, s.strategy_before) = (str_of("strategy"), str_of("strategy_before"));
         let list = |k: &str| raw.get(k).and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(str::to_owned).collect());
         s.sites = list("sites").unwrap_or(s.sites);
         s.told = list("told").unwrap_or_default();
@@ -189,6 +195,8 @@ impl Settings {
             "notify": self.notify,
             "by_network": self.by_network,
             "places": self.places,
+            "strategy": self.strategy,
+            "strategy_before": self.strategy_before,
             "sites": self.sites,
             "told": self.told,
         })
@@ -196,6 +204,17 @@ impl Settings {
 
     pub fn scale(&self) -> f32 {
         self.ui_scale.parse().unwrap_or(1.0)
+    }
+
+    /// В службе стоит стратегия now. true — это новость: прежнюю запомнили, чтобы к ней можно было вернуться.
+    pub fn saw_strategy(&mut self, now: &str) -> bool {
+        if self.strategy.as_deref() == Some(now) {
+            return false;
+        }
+        if let Some(old) = self.strategy.replace(now.to_owned()) {
+            self.strategy_before = Some(old);
+        }
+        true
     }
 }
 
@@ -282,6 +301,20 @@ mod tests {
     /// Прежняя установка: данные в профиле, наборы где угодно.
     fn usual() -> Place {
         Place { data: r"C:\Users\я\AppData\Local\PipoAlexey".into(), home: r"C:\Users\я\Downloads".into(), portable: false }
+    }
+
+    #[test]
+    fn previous_strategy_is_remembered() {
+        let mut s = Settings::default();
+        let was = |s: &Settings| s.strategy_before.clone();
+        assert!(s.saw_strategy("general"));
+        assert_eq!(was(&s), None, "что стояло раньше, неизвестно");
+        assert!(!s.saw_strategy("general"));
+        assert!(s.saw_strategy("ALT11"));
+        assert!(!s.saw_strategy("ALT11"));
+        assert_eq!(was(&s).as_deref(), Some("general"));
+        assert!(s.saw_strategy("general"));
+        assert_eq!(was(&s).as_deref(), Some("ALT11"), "вернулись — и можно вернуться обратно");
     }
 
     #[test]
@@ -390,6 +423,8 @@ mod tests {
             notify: false,
             by_network: true,
             places,
+            strategy: Some("general".into()),
+            strategy_before: Some("general (ALT11)".into()),
             sites: vec!["example.com".into()],
             told: vec!["Flowseal 2.1.0".into()],
         };

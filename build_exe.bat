@@ -10,6 +10,8 @@ cd /d "%~dp0"
 where cargo >nul 2>&1 || (echo Нужен Rust: https://rustup.rs & goto :fail)
 
 echo Сборка...
+rem библиотеки оставляют в exe пути к своим исходникам, а в них имя пользователя Windows — вместо папки профиля пишем ~
+set "CARGO_ENCODED_RUSTFLAGS=--remap-path-prefix=%USERPROFILE%=~"
 cargo build --release || goto :fail
 if not exist dist mkdir dist
 rem запущенный exe нельзя перезаписать, но можно переименовать — сборка не ждёт выхода из программы

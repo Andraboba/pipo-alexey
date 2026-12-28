@@ -832,8 +832,9 @@ impl Engine<'_, '_> {
     }
 
     fn run_one(&mut self, k: &str) {
+        let Some(&i) = self.index.get(k) else { return };
+        self.show(i);
         loop {
-            let Some(&i) = self.index.get(k) else { return };
             let genome = self.pool[i].1.genome.clone();
             let r = (self.p.evaluate)(&genome);
             self.evals_done += 1;
@@ -874,7 +875,7 @@ impl Engine<'_, '_> {
         self.p.names.get(id).cloned().unwrap_or_else(|| id.clone())
     }
 
-    fn summary(&mut self, phase: &str) -> Summary {
+    fn summary(&mut self, phase: &str, testing: Option<usize>) -> Summary {
         let r = self.ranked();
         let b = self.grader.blocked();
         let date = today();
@@ -906,7 +907,7 @@ impl Engine<'_, '_> {
         Summary {
             phase: phase.into(),
             generation: self.gen,
-            evaluated: self.pool.len(),
+            evaluated: r.len(),
             started: self.started,
             elapsed,
             deadline: self.p.deadline,
@@ -916,20 +917,25 @@ impl Engine<'_, '_> {
             blocked_count: b.len(),
             best: top,
             history: self.history[hist_from..].to_vec(),
-            tree: Arc::new(Tree::grow(&self.pool, &self.grader, self.gen)),
+            tree: Arc::new(Tree { testing, ..Tree::grow(&self.pool, &self.grader, self.gen) }),
         }
     }
 
+    /// Показать окну, что уже найдено и какой вариант проверяется.
+    fn show(&mut self, testing: usize) {
+        let spent = (self.now() - self.t_begin) / (self.p.deadline - self.t_begin).max(1.0);
+        self.job.set_progress(Some(spent.min(0.99)));
+        let s = self.summary("running", Some(testing));
+        self.job.set_result(Output::Evolve(s));
+    }
+
+    /// Записать поиск на диск. О новом поколении окно узнаёт от show, отсюда — только о конце.
     fn persist(&mut self, phase: &str) -> Res<()> {
-        let progress = if phase == "done" {
-            1.0
-        } else {
-            let n = self.now();
-            ((n - self.t_begin) / (self.p.deadline - self.t_begin).max(1.0)).min(0.99)
-        };
-        self.job.set_progress(Some(progress));
-        self.last = self.summary(phase);
-        self.job.set_result(Output::Evolve(self.last.clone()));
+        self.last = self.summary(phase, None);
+        if phase == "done" {
+            self.job.set_progress(Some(1.0));
+            self.job.set_result(Output::Evolve(self.last.clone()));
+        }
         if self.p.save.is_some() {
             let elapsed = self.now() - self.started;
             let text = serde_json::to_string(&StateView { e: self, elapsed })?;
@@ -2200,6 +2206,32 @@ mod tests {
             }
         }
         assert!(widest > 1, "скрещиваний не было");
+    }
+
+    #[test]
+    fn window_sees_who_is_being_checked_and_his_parents() {
+        let j = job();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let (window, log) = (j.clone(), seen.clone());
+        let watched = move |g: &[Step]| {
+            let inner = window.lock();
+            let Some(Output::Evolve(s)) = &inner.result else { panic!("окно ещё ничего не знает") };
+            let node = &s.tree.nodes[s.tree.testing.expect("не сказано, кого проверяем")];
+            assert_eq!(node.steps, g.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+            assert_eq!(s.evaluated, s.tree.nodes.iter().filter(|n| n.score.is_some()).count());
+            assert!(node.from.iter().flatten().all(|&p| s.tree.nodes[p].score.is_some()), "родители уже проверены");
+            assert!(inner.progress.is_some_and(|p| p < 1.0));
+            log.borrow_mut().push((node.score.is_some(), node.from.is_some()));
+            toy_dpi(g)
+        };
+        let mut p = params(watched, 11, Some(120));
+        p.stop_when_ideal = false;
+        let done = evolve(&j, p).unwrap();
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 120);
+        // готовые, потомки и перепроверка лучших
+        assert!([(false, false), (false, true), (true, false)].iter().all(|kind| seen.contains(kind)), "{seen:?}");
+        assert_eq!((done.tree.testing, done.phase.as_str(), j.lock().progress), (None, "done", Some(1.0)));
     }
 
     #[test]

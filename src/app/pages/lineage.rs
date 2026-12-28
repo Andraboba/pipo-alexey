@@ -20,6 +20,12 @@ pub struct State {
     played: Option<Instant>,
     /// вариант, на строку которого навели в родословной
     pointed: Option<usize>,
+    /// новичок, который ждёт результата
+    waiting: Option<usize>,
+    /// проверенный новичок взлетает на свою ступень с этого момента
+    flight: Option<(usize, Instant)>,
+    /// ширина и самая большая высота «Сейчас проверяется»: место под ним держим, чтобы картина не прыгала
+    room: (i32, i32),
 }
 
 /// Поперечник точки и шаг между точками.
@@ -27,43 +33,62 @@ const DOT: f32 = 6.0;
 const PITCH: f32 = 8.0;
 /// Сколько последних предков видно сразу.
 const LAST: usize = 10;
+/// Сколько секунд проверенный новичок взлетает на свою ступень.
+const FLIGHT: f32 = 0.7;
 
 pub fn draw(st: &mut State, ui: &mut Ui, x: i32, y: i32, w: i32, tree: &Tree, running: bool) -> i32 {
-    st.picked = st.picked.filter(|&i| tree.nodes.get(i).is_some_and(|n| n.score.is_some()) && Some(i) != tree.best());
-    let Some(hero) = st.picked.or(tree.best()) else { return y };
-    let line = tree.line(hero, usize::MAX);
+    let tested = |i: usize| tree.nodes.get(i).is_some_and(|n| n.score.is_some());
+    st.picked = st.picked.filter(|&i| tested(i) && Some(i) != tree.best());
+    let hero = st.picked.or(tree.best()).filter(|_| tree.goal > 0);
+    let line = hero.map(|i| tree.line(i, usize::MAX)).unwrap_or_default();
+    let next = tree.testing.filter(|_| running);
     let shown = playing(st, ui, tree.generation).filter(|_| !running);
+    let newcomer = next.filter(|&i| !tested(i));
+    if let Some(i) = st.waiting.filter(|&i| Some(i) != newcomer && tested(i)) {
+        st.flight = Some((i, Instant::now()));
+    }
+    st.waiting = newcomer;
 
     let head = if running { "Как идёт эволюция" } else { "Как шла эволюция" };
     let sub = shown.map(|g| format!("поколение {}", g as u32)).unwrap_or_default();
     let mut top = title(ui, x, y, head, &sub);
-    if !running {
+    if !running && hero.is_some() && tree.generation > 0 {
         let (label, icon) = if shown.is_some() { ("Остановить", Icon::Pause) } else { ("Проиграть", Icon::Play) };
         let bx = x + w - ui.icon_btn_w(label, true);
         if ui.icon_button(id("kin-play"), bx, y - ui.px(3.0), icon, label, Btn::Normal, true, true).1 {
             st.played = if shown.is_some() { None } else { Some(Instant::now()) };
         }
     }
-    let about = format!(
-        "Точка — вариант стратегии: чем выше, тем больше целей он открыл. {POP} лучших становятся родителями следующего поколения, остальные отсеиваются. Нажмите на точку, чтобы увидеть её предков"
-    );
-    top = hint(ui, x, top, w, &about);
-    top = ladder(st, ui, x, top, w, tree, &line, hero, shown);
-
-    if let Some(i) = tree.testing.filter(|_| running) {
-        let again = tree.nodes[i].score.is_some();
-        let sub = if again { "лучших проверяю по нескольку раз: сеть шумит" } else { "" };
-        top = title(ui, x, top + ui.px(20.0), if again { "Перепроверяется" } else { "Сейчас проверяется" }, sub);
-        let bottom = table(st, ui, x, top, w, tree, &tree.line(i, 1), 0, None);
-        // у мутации один родитель, у скрещивания два: место держим одно, чтобы картина не прыгала
-        let rows = if tree.nodes[i].born > 0 { 3 } else { 1 };
-        top = bottom.max(top + ui.px(ROW) * rows + ui.px(28.0));
+    if let Some(hero) = hero {
+        let about = format!(
+            "Точка — вариант стратегии: чем выше, тем больше целей он открыл. {POP} лучших становятся родителями следующего поколения, остальные отсеиваются. Нажмите на точку, чтобы увидеть её предков"
+        );
+        top = hint(ui, x, top, w, &about);
+        top = ladder(st, ui, x, top, w, tree, &line, hero, shown);
+    } else {
+        top = hint(ui, x, top, w, "Ни один вариант ещё ничего не открыл");
     }
 
+    let hidden = if line.len() > LAST + 2 && !st.whole { line.len() - LAST } else { 0 };
+    let next = next.map(|i| (i, tree.line(i, 1)));
+    // у обеих таблиц столбцы на одних местах; у скрещивания дорожек две
+    let wide = lanes(&line[hidden..]).max(if next.is_some() { 2 } else { 1 });
+    if let Some((i, rows)) = &next {
+        let again = tested(*i);
+        let sub = if again { "лучших проверяю по нескольку раз: сеть шумит" } else { "" };
+        top = title(ui, x, top + ui.px(20.0), if again { "Перепроверяется" } else { "Сейчас проверяется" }, sub);
+        let bottom = Table { tree, rows, lanes: wide, until: None, plain: true }.draw(st, ui, x, top, w);
+        let tall = if st.room.0 == w { st.room.1 } else { 0 };
+        st.room = (w, tall.max(bottom - top));
+        top += st.room.1;
+    }
+
+    let Some(hero) = hero else { return top };
     let whose = if st.picked.is_some() { format!("Родословная варианта {}", number(hero)) } else { "Родословная лучшего варианта".into() };
     let y = top + ui.px(20.0);
     let older = line.len() - 1;
-    top = title(ui, x, y, &whose, &format!("{older} {}", plural(older, "предок", "предка", "предков")));
+    let sub = if older > 0 { format!("{older} {}", plural(older, "предок", "предка", "предков")) } else { String::new() };
+    top = title(ui, x, y, &whose, &sub);
     let mut right = x + w;
     if st.picked.is_some() {
         right -= ui.btn_w("К лучшему", true);
@@ -72,7 +97,6 @@ pub fn draw(st: &mut State, ui: &mut Ui, x: i32, y: i32, w: i32, tree: &Tree, ru
         }
         right -= ui.px(16.0);
     }
-    let hidden = if line.len() > LAST + 2 && !st.whole { line.len() - LAST } else { 0 };
     if line.len() > LAST + 2 {
         let label = if st.whole { "Только последние".to_string() } else { format!("Показать ещё {hidden}") };
         let f = ui.font(13.0, true);
@@ -87,7 +111,7 @@ pub fn draw(st: &mut State, ui: &mut Ui, x: i32, y: i32, w: i32, tree: &Tree, ru
         w,
         "Фейки — поддельные пакеты для DPI, разрез — где делится настоящий. Скрещивание берёт фейки у одного родителя, а разрез у другого; мутация меняет что-то одно. Яркое появилось на этом шаге, зачёркнутое ушло, кружок — досталось от второго родителя",
     );
-    top = table(st, ui, x, top, w, tree, &line, hidden, shown.map(|g| g as u32));
+    top = Table { tree, rows: &line[hidden..], lanes: wide, until: shown.map(|g| g as u32), plain: false }.draw(st, ui, x, top, w);
     if tree.guessed {
         top = hint(ui, x, top + ui.px(4.0), w, "Прежние версии родителей не записывали. Здесь они найдены по совпадению фейков и разрезов, местами возможны неточности");
     }
@@ -141,17 +165,32 @@ struct Ladder {
     /// когда отдельным точкам тесно: столбик и сколько вариантов он значит
     bars: Vec<(Rect, usize)>,
     bottom: i32,
+    /// отсюда проверенный новичок взлетает на свою ступень
+    wait: i32,
 }
 
 impl Ladder {
-    /// own — кого показать точкой в любой тесноте.
+    /// own — кого показать точкой в любой тесноте. Когда поколений много, их столбцы шире, а пустые сжаты.
     fn new(tree: &Tree, own: impl Fn(usize) -> bool, x: i32, y: i32, w: i32, px: impl Fn(f32) -> i32) -> Ladder {
         let gens = tree.nodes.iter().map(|n| n.born).max().unwrap_or(0) as usize;
         let ready = (w / 8).clamp(px(72.0), px(120.0));
-        let col = ((w - ready) as f32 / gens.max(1) as f32).min(px(64.0) as f32);
-        let columns: Vec<i32> = once(x).chain((0..=gens).map(|g| x + ready + (g as f32 * col) as i32)).collect();
-        let crowded = gens > 0 && col < px(22.0) as f32;
+        let (room, roomy) = ((w - ready) as f32, px(22.0) as f32);
+        let even = room / gens.max(1) as f32;
+        let crowded = even < roomy;
+        let mut busy = vec![false; gens + 1];
+        (0..tree.nodes.len()).filter(|&i| crowded && own(i)).for_each(|i| busy[tree.nodes[i].born as usize] = true);
+        let n = busy[1..].iter().filter(|b| **b).count() as f32;
+        let wide = (room * 0.6 / n.max(1.0)).clamp(even, roomy.max(even));
+        let narrow = if crowded { (room - n * wide) / (gens as f32 - n).max(1.0) } else { even.min(px(64.0) as f32) };
+        let mut edge = (x + ready) as f32;
+        let mut columns = vec![x, x + ready];
+        for b in &busy[1..] {
+            edge += if *b { wide } else { narrow };
+            columns.push(edge.round() as i32);
+        }
         let (dot, pitch) = (px(DOT), px(PITCH));
+        // столбики одной толщины, иначе широкий казался бы важнее
+        let thin = (narrow as i32 - 1).max(1);
         let per: Vec<usize> = columns.windows(2).map(|c| ((c[1] - c[0] - px(4.0)) / pitch).max(1) as usize).collect();
 
         // кто на какой ступени в каком поколении, лучшие первыми
@@ -166,21 +205,22 @@ impl Ladder {
             }
         }
 
-        let mut out = Ladder { steps: Vec::new(), columns, spots: vec![None; tree.nodes.len()], bars: Vec::new(), bottom: y };
+        let mut out = Ladder { steps: Vec::new(), columns, spots: vec![None; tree.nodes.len()], bars: Vec::new(), bottom: y, wait: y };
         for (row, &(lo, hi)) in cells.iter().zip(&levels) {
-            let rows = row.iter().enumerate().map(|(g, c)| c.len().div_ceil(per[g])).max().unwrap_or(0) as i32;
-            let h = if crowded { px(28.0) } else { (rows * pitch + px(10.0)).max(px(26.0)) };
+            let dotted = if crowded { 1 } else { gens + 1 };
+            let rows = row[..dotted].iter().zip(&per).map(|(c, per)| c.len().div_ceil(*per)).max().unwrap_or(0) as i32;
+            let h = (rows * pitch + px(10.0)).max(px(if crowded { 28.0 } else { 26.0 }));
             let floor = out.bottom + h - px(5.0);
             for (g, cell) in row.iter().enumerate() {
                 let left = out.columns[g];
                 if crowded && g > 0 {
-                    let wide = out.columns[g + 1] - left;
+                    let middle = (left + out.columns[g + 1]) / 2;
                     if !cell.is_empty() {
                         let tall = (px(20.0) * cell.len() as i32 / POP as i32).clamp(px(2.0), px(20.0));
-                        out.bars.push((Rect::new(left, floor - tall, (wide - 1).max(1), tall), cell.len()));
+                        out.bars.push((Rect::new(middle - thin / 2, floor - tall, thin, tall), cell.len()));
                     }
                     for (k, &i) in cell.iter().filter(|&&i| own(i)).enumerate() {
-                        out.spots[i] = Some((left + wide / 2, floor - dot / 2 - k.min(2) as i32 * pitch));
+                        out.spots[i] = Some((middle, floor - dot / 2 - k.min(2) as i32 * pitch));
                     }
                 } else {
                     // точки стоят посередине столбца, над номером поколения
@@ -197,15 +237,24 @@ impl Ladder {
             out.steps.push((label, out.bottom, h));
             out.bottom += h;
         }
-        // новичок ждёт результата под лестницей
-        if let Some(i) = tree.testing.filter(|&i| tree.nodes[i].score.is_none()) {
+        // новичок ждёт результата под лестницей; строка остаётся и на время перепроверки, чтобы картина не прыгала
+        out.wait = out.bottom;
+        if let Some(i) = tree.testing {
             let h = px(26.0);
-            let g = tree.nodes[i].born as usize;
-            out.spots[i] = Some(((out.columns[g] + out.columns[g + 1]) / 2, out.bottom + h / 2));
+            out.wait += h / 2;
+            if tree.nodes[i].score.is_none() {
+                out.spots[i] = Some((out.middle(tree.nodes[i].born), out.wait));
+            }
             out.steps.push(("проверяется".into(), out.bottom, h));
             out.bottom += h;
         }
         out
+    }
+
+    /// Середина столбца поколения.
+    fn middle(&self, born: u32) -> i32 {
+        let g = born as usize;
+        (self.columns[g] + self.columns[g + 1]) / 2
     }
 }
 
@@ -216,9 +265,21 @@ fn ladder(st: &mut State, ui: &mut Ui, x: i32, y: i32, w: i32, tree: &Tree, line
     let now = shown.map_or(tree.generation, |g| g as u32);
     let mut own = vec![false; tree.nodes.len()];
     line.iter().for_each(|r| own[r.node] = true);
+    let living = tree.kin();
     let labels = ui.tw(fs, if tree.testing.is_some() { "проверяется" } else { "31 — все" }) + ui.px(12.0);
     let (gx, gw, s) = (x + labels, w - labels, ui.s);
-    let l = Ladder::new(tree, |i| own[i] || tree.nodes[i].out.is_none(), gx, y, gw, |v| (v * s).round() as i32);
+    let mut l = Ladder::new(tree, |i| own[i] || living[i], gx, y, gw, |v| (v * s).round() as i32);
+    if let Some((i, since)) = st.flight {
+        let k = since.elapsed().as_secs_f32() / FLIGHT;
+        if k >= 1.0 {
+            st.flight = None;
+        } else if let Some((cx, cy)) = l.spots[i] {
+            let k = k * k * (3.0 - 2.0 * k);
+            let between = |a: i32, b: i32| a + ((b - a) as f32 * k) as i32;
+            l.spots[i] = Some((between(l.middle(tree.nodes[i].born), cx), between(l.wait, cy)));
+            ui.st.wake_ms = Some(15);
+        }
+    }
 
     for (label, top, h) in &l.steps {
         ui.text_right(gx - ui.px(12.0), top + (h - ui.lh(fs)) / 2, fs, th.faint, label);
@@ -230,8 +291,12 @@ fn ladder(st: &mut State, ui: &mut Ui, x: i32, y: i32, w: i32, tree: &Tree, line
     let every = [1, 2, 5, 10, 20, 50, 100].into_iter().find(|e| gens == 0 || (l.columns[gens + 1] - l.columns[1]) * e / gens as i32 >= ui.px(28.0)).unwrap_or(200);
     let marks: Vec<(usize, Rect)> = (1..=gens).filter(|g| *g as i32 % every == 0).map(|g| (g, under(g))).collect();
     ui.text_center(ready, fs, th.faint, "готовые");
+    let mut free = ready.r();
     for (g, r) in marks {
-        ui.text_center(r, fs, th.faint, &g.to_string());
+        let left = r.x + (r.w - ui.tw(fs, &g.to_string())) / 2;
+        if left >= free {
+            free = left + ui.text(left, axis, fs, th.faint, &g.to_string()) + ui.px(8.0);
+        }
     }
 
     // показ открывает картину слева направо
@@ -249,11 +314,11 @@ fn ladder(st: &mut State, ui: &mut Ui, x: i32, y: i32, w: i32, tree: &Tree, line
             }
         }
     };
-    if l.bars.is_empty() {
-        (0..tree.nodes.len()).for_each(|i| kin(ui, i, 1.0, th.text.with_alpha(0.05)));
-    }
     for (bar, _) in &l.bars {
-        ui.rect(*bar, th.text.with_alpha(0.16));
+        ui.rect(*bar, th.text.with_alpha(0.28));
+    }
+    for (i, lives) in living.iter().enumerate() {
+        kin(ui, i, 1.0, th.text.with_alpha(if *lives { 0.16 } else { 0.05 }));
     }
     for (i, spot) in l.spots.iter().enumerate().filter(|(i, _)| !own[*i]) {
         if let Some((cx, cy)) = *spot {
@@ -279,6 +344,9 @@ fn ladder(st: &mut State, ui: &mut Ui, x: i32, y: i32, w: i32, tree: &Tree, line
     }
     if let Some(i) = tree.testing {
         kin(ui, i, 1.0, th.text.with_alpha(0.6));
+        if let Some((cx, cy)) = l.spots[i].filter(|_| tree.nodes[i].score.is_none()) {
+            ui.circle(cx, cy, r + ui.px(1.0), th.text);
+        }
     }
 
     // под мышкой: ближайшая точка, а в тесноте — поколение
@@ -326,12 +394,12 @@ fn ladder(st: &mut State, ui: &mut Ui, x: i32, y: i32, w: i32, tree: &Tree, line
     let ly = axis + ui.lh(fs) + ui.px(10.0);
     let whose = if hero == best { "его предки".into() } else { format!("{} и его предки", number(hero)) };
     let keys = [
-        (th.green, "лучший".into()),
-        (th.text, whose),
-        (th.text.with_alpha(0.6), format!("сейчас среди {POP} лучших")),
-        (th.text.with_alpha(0.2), "отсеялись".into()),
+        (true, th.green, "лучший".into()),
+        (hero != best || line.len() > 1, th.text, whose),
+        (true, th.text.with_alpha(0.6), format!("сейчас среди {POP} лучших")),
+        (tree.nodes.iter().any(|n| n.out.is_some()), th.text.with_alpha(0.2), "отсеялись".into()),
     ];
-    for (c, label) in keys {
+    for (_, c, label) in keys.into_iter().filter(|(here, ..)| *here) {
         ui.circle(lx + r, ly + ui.lh(fs) / 2, r, c);
         lx += 2 * r + ui.px(8.0);
         lx += ui.text(lx, ly, fs, th.muted, &label) + ui.px(20.0);
@@ -391,121 +459,141 @@ fn birth(tree: &Tree, i: usize) -> [String; 2] {
 /// Самая низкая строка.
 const ROW: f32 = 46.0;
 
-/// Родословная строками: слева линии родства, дальше из чего собран вариант и сколько открыл. Первые hidden строк
-/// спрятаны, а варианты моложе until ещё не показаны.
-#[allow(clippy::too_many_arguments)]
-fn table(st: &mut State, ui: &mut Ui, x: i32, y: i32, w: i32, tree: &Tree, rows: &[Row], hidden: usize, until: Option<u32>) -> i32 {
-    let th = ui.th;
-    let (f, fs, fb) = (ui.font(13.0, false), ui.font(12.0, false), ui.font(13.0, true));
-    let seen = &rows[hidden..];
-    let lanes = seen.iter().flat_map(|r| once(r.lane).chain(r.links.iter().map(|l| l.lane))).max().unwrap_or(0) as i32 + 1;
-    let lane_w = ui.px(16.0).min(ui.px(112.0) / lanes);
-    let first_x = x + ui.px(8.0);
-    let lane_x = |lane: usize| first_x + lane as i32 * lane_w;
-    let name_x = lane_x(0) + lanes * lane_w + ui.px(4.0);
-    let (name_w, score_w) = (ui.px(150.0), ui.px(76.0));
-    let part_w = (x + w - score_w - name_x - name_w) / 3;
-    let part_x = |k: usize| name_x + name_w + k as i32 * part_w;
-    for (k, head) in ["Фейк 1", "Фейк 2", "Разрез"].into_iter().enumerate() {
-        ui.text(part_x(k), y, fs, th.faint, head);
-    }
-    ui.text_right(x + w, y, fs, th.faint, "Открывает");
-    let top = y + ui.lh(fs) + ui.px(8.0);
+/// Сколько дорожек занимают линии родства.
+fn lanes(rows: &[Row]) -> i32 {
+    rows.iter().flat_map(|r| once(r.lane).chain(r.links.iter().map(|l| l.lane))).max().map_or(1, |l| l as i32 + 1)
+}
 
-    // высоты строк: сколько места займут слова
-    let gap = ui.px(16.0);
-    let parts: Vec<[Part; 3]> = seen.iter().map(|r| tree.parts(r.node)).collect();
-    let mut tops = vec![top];
-    for p in &parts {
-        let words = p.iter().enumerate().map(|(k, p)| words(ui, None, part_w - gap, p, k)).max().unwrap_or(0);
-        tops.push(tops[tops.len() - 1] + (words + ui.px(16.0)).max(ui.px(ROW)));
-    }
-    let middle = |k: usize| (tops[k] + tops[k + 1]) / 2;
-    let there = |node: usize| seen.iter().position(|r| r.node == node);
-    let visible = |node: usize| until.is_none_or(|g| tree.nodes[node].born <= g);
+/// Родословная строками: слева линии родства, дальше из чего собран вариант и сколько открыл.
+struct Table<'a> {
+    tree: &'a Tree,
+    rows: &'a [Row],
+    lanes: i32,
+    /// варианты моложе этого поколения ещё не показаны
+    until: Option<u32>,
+    /// у предков сами гены и счёт, без пометок, что поменялось
+    plain: bool,
+}
 
-    let pointed = seen.iter().enumerate().find(|(k, r)| visible(r.node) && ui.hover(Rect::new(x, tops[*k], w, tops[k + 1] - tops[*k])));
-    let pointed = pointed.map(|(k, r)| {
-        ui.rrect(Rect::new(x - ui.px(8.0), tops[k], w + ui.px(16.0), tops[k + 1] - tops[k]), 8.0, th.text.with_alpha(0.04), None);
-        r.node
-    });
-    if pointed.is_some() || st.pointed.is_some_and(|p| there(p).is_some()) {
-        ui.st.again |= st.pointed != pointed;
-        st.pointed = pointed;
-    }
+impl Table<'_> {
+    fn draw(&self, st: &mut State, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
+        let Table { tree, rows: seen, lanes, until, plain } = *self;
+        let th = ui.th;
+        let (f, fs, fb) = (ui.font(13.0, false), ui.font(12.0, false), ui.font(13.0, true));
+        let lane_w = ui.px(16.0).min(ui.px(112.0) / lanes);
+        let first_x = x + ui.px(8.0);
+        let lane_x = |lane: usize| first_x + lane as i32 * lane_w;
+        let name_x = lane_x(0) + lanes * lane_w + ui.px(4.0);
+        let (name_w, score_w) = (ui.px(150.0), ui.px(76.0));
+        let part_w = (x + w - score_w - name_x - name_w) / 3;
+        let part_x = |k: usize| name_x + name_w + k as i32 * part_w;
+        for (k, head) in ["Фейк 1", "Фейк 2", "Разрез"].into_iter().enumerate() {
+            ui.text(part_x(k), y, fs, th.faint, head);
+        }
+        ui.text_right(x + w, y, fs, th.faint, "Открывает");
+        let top = y + ui.lh(fs) + ui.px(8.0);
 
-    // линии: сперва боковые, главная поверх
-    let t = ui.px(2.0);
-    let turn = ui.px(28.0);
-    let links = seen.iter().enumerate().flat_map(|(k, r)| r.links.iter().map(move |l| (k, r, l)));
-    let mut links: Vec<_> = links.filter(|(_, r, _)| visible(r.node)).collect();
-    links.sort_by_key(|(_, _, l)| std::cmp::Reverse(l.lane));
-    for (k, r, l) in links {
-        let c = if l.lane == 0 { th.text } else { th.text.with_alpha(0.4) };
-        let (via, to) = (lane_x(l.lane), (lane_x(r.lane), middle(k)));
-        let from = there(l.parent).map(|p| (lane_x(seen[p].lane), middle(p))).unwrap_or((via, top));
-        let half = (to.1 - from.1) / 2;
-        let leaves = if from.0 == via { from.1 } else { from.1 + turn.min(half) };
-        let comes = if to.0 == via { to.1 } else { to.1 - turn.min(half) };
-        if from.0 != via && to.0 != via && half <= turn {
-            ui.flow(from, to, 2.0, c, true);
-            continue;
+        // высоты строк: сколько места займут слова
+        let gap = ui.px(16.0);
+        let mut parts: Vec<[Part; 3]> = seen.iter().map(|r| tree.parts(r.node)).collect();
+        for p in parts.iter_mut().rev().skip(1).flatten().filter(|_| plain) {
+            p.second = false;
+            p.words.retain(|(_, mark)| *mark != Mark::Gone);
+            p.words.iter_mut().for_each(|(_, mark)| *mark = Mark::Kept);
         }
-        if leaves > from.1 {
-            ui.flow(from, (via, leaves), 2.0, c, true);
+        let mut tops = vec![top];
+        for p in &parts {
+            let words = p.iter().enumerate().map(|(k, p)| words(ui, None, part_w - gap, p, k)).max().unwrap_or(0);
+            tops.push(tops[tops.len() - 1] + (words + ui.px(16.0)).max(ui.px(ROW)));
         }
-        ui.rect(Rect::new(via - t / 2, leaves, t, comes - leaves), c);
-        if comes < to.1 {
-            ui.flow((via, comes), to, 2.0, c, true);
-        }
-    }
+        let middle = |k: usize| (tops[k] + tops[k + 1]) / 2;
+        let there = |node: usize| seen.iter().position(|r| r.node == node);
+        let visible = |node: usize| until.is_none_or(|g| tree.nodes[node].born <= g);
 
-    for (k, (r, parts)) in seen.iter().zip(&parts).enumerate() {
-        if !visible(r.node) {
-            continue;
+        let pointed = seen.iter().enumerate().find(|(k, r)| visible(r.node) && ui.hover(Rect::new(x, tops[*k], w, tops[k + 1] - tops[*k])));
+        let pointed = pointed.map(|(k, r)| {
+            ui.rrect(Rect::new(x - ui.px(8.0), tops[k], w + ui.px(16.0), tops[k + 1] - tops[k]), 8.0, th.text.with_alpha(0.04), None);
+            r.node
+        });
+        if pointed.is_some() || st.pointed.is_some_and(|p| there(p).is_some()) {
+            ui.st.again |= st.pointed != pointed;
+            st.pointed = pointed;
         }
-        let (n, mid) = (&tree.nodes[r.node], middle(k));
-        ui.hline(name_x, tops[k], x + w - name_x, th.line);
-        knot(ui, (lane_x(r.lane), mid), if Some(r.node) == tree.best() { th.green } else { th.text }, r.lane == 0);
-        // строка из двух частей: главное и подпись под ним
-        let pair = |ui: &mut Ui, main: &str, c: Color, more: &str, mc: Color, right: bool| {
-            let two = ui.lh(f) + if more.is_empty() { 0 } else { ui.lh(fs) };
-            let at = mid - two / 2;
-            if right {
-                ui.text_right(x + w, at, f, c, main);
-                ui.text_right(x + w, at + ui.lh(f), fs, mc, more);
-            } else {
-                ui.text_fit(name_x, at, name_w - ui.px(12.0), fb, c, main);
-                ui.text_fit(name_x, at + ui.lh(f), name_w - ui.px(12.0), fs, mc, more);
+
+        // линии: сперва боковые, главная поверх
+        let t = ui.px(2.0);
+        let turn = ui.px(28.0);
+        let links = seen.iter().enumerate().flat_map(|(k, r)| r.links.iter().map(move |l| (k, r, l)));
+        let mut links: Vec<_> = links.filter(|(_, r, _)| visible(r.node)).collect();
+        links.sort_by_key(|(_, _, l)| std::cmp::Reverse(l.lane));
+        for (k, r, l) in links {
+            let c = if l.lane == 0 { th.text } else { th.text.with_alpha(0.4) };
+            let (via, to) = (lane_x(l.lane), (lane_x(r.lane), middle(k)));
+            let from = there(l.parent).map(|p| (lane_x(seen[p].lane), middle(p))).unwrap_or((via, top));
+            let half = (to.1 - from.1) / 2;
+            let leaves = if from.0 == via { from.1 } else { from.1 + turn.min(half) };
+            let comes = if to.0 == via { to.1 } else { to.1 - turn.min(half) };
+            if from.0 != via && to.0 != via && half <= turn {
+                ui.flow(from, to, 2.0, c, true);
+                continue;
             }
-        };
-        let [what, more] = birth(tree, r.node);
-        pair(ui, &what, th.text, &more, th.faint, false);
-        ui.tooltip(node_id("kin-name", r.node), Rect::new(name_x, tops[k], name_w - gap, tops[k + 1] - tops[k]), &about(tree, r.node));
-        for (i, p) in parts.iter().enumerate() {
-            let h = words(ui, None, part_w - gap, p, i);
-            words(ui, Some((part_x(i), mid - h / 2)), part_w - gap, p, i);
-            if !p.raw.is_empty() {
-                let cell = Rect::new(part_x(i), tops[k], part_w - gap, tops[k + 1] - tops[k]);
-                ui.tooltip(id2(node_id("kin-part", r.node), &i.to_string()), cell, &p.raw);
+            if leaves > from.1 {
+                ui.flow(from, (via, leaves), 2.0, c, true);
+            }
+            ui.rect(Rect::new(via - t / 2, leaves, t, comes - leaves), c);
+            if comes < to.1 {
+                ui.flow((via, comes), to, 2.0, c, true);
             }
         }
-        match n.score {
-            None => pair(ui, if tree.testing == Some(r.node) { "проверяю…" } else { "ждёт" }, th.muted, "", th.faint, true),
-            Some(_) if n.refused() => pair(ui, "не запустился", th.muted, "", th.faint, true),
-            Some(s) => {
-                let before = tree.parents(r.node).0.and_then(|p| tree.nodes[p].score).map_or(s.fixed, |p| p.fixed);
-                let (more, c) = match s.fixed.cmp(&before) {
-                    _ if s.broke > 0 => (format!("ломает {}", s.broke), th.red),
-                    std::cmp::Ordering::Greater => (format!("+{}", s.fixed - before), th.green),
-                    std::cmp::Ordering::Less => (format!("−{}", before - s.fixed), th.faint),
-                    std::cmp::Ordering::Equal => (String::new(), th.faint),
-                };
-                pair(ui, &format!("{} из {}", s.fixed, tree.goal), th.text, &more, c, true);
+
+        for (k, (r, parts)) in seen.iter().zip(&parts).enumerate() {
+            if !visible(r.node) {
+                continue;
+            }
+            let (n, mid) = (&tree.nodes[r.node], middle(k));
+            ui.hline(name_x, tops[k], x + w - name_x, th.line);
+            knot(ui, (lane_x(r.lane), mid), if Some(r.node) == tree.best() { th.green } else { th.text }, r.lane == 0);
+            // строка из двух частей: главное и подпись под ним
+            let pair = |ui: &mut Ui, main: &str, c: Color, more: &str, mc: Color, right: bool| {
+                let two = ui.lh(f) + if more.is_empty() { 0 } else { ui.lh(fs) };
+                let at = mid - two / 2;
+                if right {
+                    ui.text_right(x + w, at, f, c, main);
+                    ui.text_right(x + w, at + ui.lh(f), fs, mc, more);
+                } else {
+                    ui.text_fit(name_x, at, name_w - ui.px(12.0), fb, c, main);
+                    ui.text_fit(name_x, at + ui.lh(f), name_w - ui.px(12.0), fs, mc, more);
+                }
+            };
+            let [what, more] = birth(tree, r.node);
+            pair(ui, &what, th.text, &more, th.faint, false);
+            ui.tooltip(node_id("kin-name", r.node), Rect::new(name_x, tops[k], name_w - gap, tops[k + 1] - tops[k]), &about(tree, r.node));
+            for (i, p) in parts.iter().enumerate() {
+                let h = words(ui, None, part_w - gap, p, i);
+                words(ui, Some((part_x(i), mid - h / 2)), part_w - gap, p, i);
+                if !p.raw.is_empty() {
+                    let cell = Rect::new(part_x(i), tops[k], part_w - gap, tops[k + 1] - tops[k]);
+                    ui.tooltip(id2(node_id("kin-part", r.node), &i.to_string()), cell, &p.raw);
+                }
+            }
+            match n.score {
+                None => pair(ui, if tree.testing == Some(r.node) { "проверяю…" } else { "ждёт" }, th.muted, "", th.faint, true),
+                Some(_) if n.refused() => pair(ui, "не запустился", th.muted, "", th.faint, true),
+                Some(s) => {
+                    let parent = tree.parents(r.node).0.filter(|_| !plain || k + 1 == seen.len());
+                    let before = parent.and_then(|p| tree.nodes[p].score).map_or(s.fixed, |p| p.fixed);
+                    let (more, c) = match s.fixed.cmp(&before) {
+                        _ if s.broke > 0 => (format!("ломает {}", s.broke), th.red),
+                        std::cmp::Ordering::Greater => (format!("+{}", s.fixed - before), th.green),
+                        std::cmp::Ordering::Less => (format!("−{}", before - s.fixed), th.faint),
+                        std::cmp::Ordering::Equal => (String::new(), th.faint),
+                    };
+                    pair(ui, &format!("{} из {}", s.fixed, tree.goal), th.text, &more, c, true);
+                }
             }
         }
+        tops[seen.len()]
     }
-    tops[seen.len()]
 }
 
 /// Узел родословной: на главной линии точка, на боковой колечко.
@@ -533,36 +621,53 @@ fn words(ui: &mut Ui, at: Option<(i32, i32)>, w: i32, part: &Part, index: usize)
     };
     let absent = [(none.to_string(), Mark::Kept)];
     let from_second = part.second && (index != 1 || !part.words.is_empty());
-    let mut cx = if from_second { ui.px(16.0) } else { 0 };
-    let mut line = 0;
-    let mut struck: Option<(i32, i32)> = None; // где кончилось зачёркнутое слово: строка и место
-    if let (Some((x, y)), true) = (at, from_second) {
-        ui.circle(x + ui.px(5.0), y + lh / 2, ui.px(4.0), th.muted);
-        ui.circle(x + ui.px(5.0), y + lh / 2, ui.px(2.0), th.panel);
-    }
-    for (text, mark) in if part.words.is_empty() { &absent[..] } else { &part.words[..] } {
-        for word in text.split(' ') {
-            let ww = ui.tw(f, word);
-            if cx > 0 && cx + ww > w {
-                (cx, line) = (0, line + 1);
-            }
-            if let Some((x, y)) = at {
+    let first = if from_second { ui.px(16.0) } else { 0 };
+    let lines = wrap(if part.words.is_empty() { &absent } else { &part.words }, first, w, space, |s| ui.tw(f, s));
+    if let Some((x, y)) = at {
+        if from_second {
+            ui.circle(x + ui.px(5.0), y + lh / 2, ui.px(4.0), th.muted);
+            ui.circle(x + ui.px(5.0), y + lh / 2, ui.px(2.0), th.panel);
+        }
+        for (k, line) in lines.iter().enumerate() {
+            let y = y + k as i32 * lh;
+            for (cx, text, mark) in line {
                 let c = match mark {
                     Mark::New => th.text,
                     Mark::Kept if from_second => th.muted,
                     _ => th.faint,
                 };
-                ui.text(x + cx, y + line * lh, f, c, word);
+                let ww = ui.text(x + cx, y, f, c, text);
                 if *mark == Mark::Gone {
-                    let start = struck.filter(|(l, _)| *l == line).map_or(cx, |(_, end)| end);
-                    ui.hline(x + start, y + line * lh + lh / 2 + ui.px(1.0), cx + ww - start, th.faint);
+                    ui.hline(x + cx, y + lh / 2 + ui.px(1.0), ww, th.faint);
                 }
             }
-            struck = (*mark == Mark::Gone).then_some((line, cx + ww));
-            cx += ww + space;
         }
     }
-    (line + 1) * lh
+    lines.len() as i32 * lh
+}
+
+/// Слова по строкам шириной w, первая начинается с first. Соседние с одной пометкой идут цельным куском: его место,
+/// текст и пометка.
+fn wrap(words: &[(String, Mark)], first: i32, w: i32, space: i32, tw: impl Fn(&str) -> i32) -> Vec<Vec<(i32, String, Mark)>> {
+    let mut lines = vec![Vec::<(i32, String, Mark)>::new()];
+    for (word, mark) in words.iter().flat_map(|(text, mark)| text.split(' ').map(move |word| (word, *mark))) {
+        let line = lines.last_mut().unwrap();
+        let mut at = first;
+        if let Some((x, text, m)) = line.last_mut() {
+            let longer = format!("{text} {word}");
+            if *m == mark && *x + tw(&longer) <= w {
+                *text = longer;
+                continue;
+            }
+            at = *x + tw(text) + space;
+        }
+        if at > 0 && at + tw(word) > w {
+            lines.push(vec![(0, word.into(), mark)]);
+        } else {
+            line.push((at, word.into(), mark));
+        }
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -582,6 +687,22 @@ mod tests {
             let s = steps(goal);
             assert!((0..=goal).all(|v| s.iter().filter(|(lo, hi)| (*lo..=*hi).contains(&v)).count() == 1), "{goal}: {s:?}");
         }
+    }
+
+    #[test]
+    fn words_of_one_mark_stay_together_and_wrap_at_the_edge() {
+        // каждый знак шириной 10, строка вмещает 12 знаков
+        let wrap = |words: &[(&str, Mark)], first| {
+            let words: Vec<_> = words.iter().map(|(t, m)| (t.to_string(), *m)).collect();
+            let lines = super::wrap(&words, first, 120, 10, |s| 10 * s.chars().count() as i32);
+            lines.into_iter().map(|l| l.into_iter().map(|(x, t, _)| format!("{x} {t}")).collect::<Vec<_>>().join("|")).collect::<Vec<_>>()
+        };
+        use Mark::{Gone, Kept, New};
+        assert_eq!(wrap(&[("STUN", Kept), ("×6", Kept)], 0), ["0 STUN ×6"]);
+        assert_eq!(wrap(&[("STUN", Kept), ("×6", Gone), ("×4", New)], 0), ["0 STUN|50 ×6|80 ×4"]);
+        assert_eq!(wrap(&[("STUN", Kept), ("с чужим номером", Kept)], 0), ["0 STUN с чужим", "0 номером"]);
+        assert_eq!(wrap(&[("без", Kept), ("разреза", Kept)], 20), ["20 без", "0 разреза"]);
+        assert_eq!(wrap(&[("оченьдлинноеслово", New), ("и", Kept)], 0), ["0 оченьдлинноеслово", "0 и"]);
     }
 
     /// Поиск, где в каждом из gens поколений по 12 вариантов, а потомки понемногу открывают всё больше.

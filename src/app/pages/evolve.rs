@@ -95,11 +95,18 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         Some(Output::Evolve(s)) => Some(s.clone()),
         _ => None,
     });
-    let res = live.or_else(|| app.pages.evolve.info.as_ref().and_then(|i| i.last.clone()));
+    // пока новый поиск ничего не сообщил, прошлый под его заголовком сбивал бы с толку
+    let res = if running { live } else { app.pages.evolve.info.as_ref().and_then(|i| i.last.clone()) };
+    if let (None, true, Some(j)) = (&res, running, &job) {
+        y = card(app, ui, x, y, w, |_, ui, x, y, w| {
+            let y = under_way(ui, x, y, w, j);
+            hint(ui, x, y, w, "Готовлюсь: останавливаю запрет и смотрю, что открывается без него")
+        }) + gap;
+    }
     if let Some(res) = res {
         let j = job.clone().filter(|_| running);
         let picture = |app: &mut App, ui: &mut Ui, y: i32| {
-            if res.tree.goal == 0 || res.tree.best().is_none() {
+            if res.tree.best().or(res.tree.testing).is_none() {
                 return y;
             }
             card(app, ui, x, y, w, |app, ui, x, y, w| lineage::draw(&mut app.pages.evolve.picture, ui, x, y, w, &res.tree, running)) + gap
@@ -303,12 +310,17 @@ fn grouped(names: &[String]) -> String {
 fn target_names(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summary) -> i32 {
     let th = ui.th;
     let f = ui.font(13.0, false);
-    let mut line = format!("Чиним {} {}", res.blocked.len(), plural(res.blocked.len(), "цель", "цели", "целей"));
+    let mut line = match res.blocked.len() {
+        0 => "Ни одна закрытая цель ещё не открылась".to_string(),
+        n => format!("Чиним {n} {}", plural(n, "цель", "цели", "целей")),
+    };
     if !res.controls.is_empty() {
         line += &format!(", следим, чтобы не сломать ещё {}", res.controls.len());
     }
-    if !res.dead.is_empty() {
-        line += &format!(". Не открываются нигде и не учитываются: {}", res.dead.len());
+    if !res.dead.is_empty() && !res.blocked.is_empty() {
+        // до конца первого поколения судить рано
+        let what = if res.generation == 0 { "Пока не открылись ни разу" } else { "Не открываются нигде и не учитываются" };
+        line += &format!(". {what}: {}", res.dead.len());
     }
     let open = app.pages.evolve.names_open;
     let l = if open { "Скрыть список" } else { "Показать список" };
@@ -333,27 +345,32 @@ fn target_names(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summar
     y
 }
 
+/// Заголовок идущего поиска: кнопка «Остановить» и полоса.
+fn under_way(ui: &mut Ui, x: i32, y: i32, w: i32, j: &Job) -> i32 {
+    let y = title(ui, x, y, "Идёт поиск", "");
+    let cancelled = j.cancelled();
+    let l = if cancelled { "Останавливаю…" } else { "Остановить" };
+    if ui.button(id("evo-stop"), x + w - ui.btn_w(l, false), y - ui.px(33.0), l, Btn::Normal, !cancelled, false).1 {
+        j.cancel();
+    }
+    ui.progress(Rect::new(x, y + ui.px(8.0), w, ui.px(6.0)), j.lock().progress);
+    y + ui.px(22.0)
+}
+
 /// Сколько прошло и сколько проверено.
 fn progress(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summary, job: Option<&Job>) -> i32 {
     let th = ui.th;
-    let head = if job.is_some() { "Идёт поиск" } else if res.phase == "done" { "Результат" } else { "Прошлый поиск (прерван)" };
-    let mut y = title(ui, x, y, head, "");
-    if let Some(j) = job {
-        let cancelled = j.cancelled();
-        let l = if cancelled { "Останавливаю…" } else { "Остановить" };
-        if ui.button(id("evo-stop"), x + w - ui.btn_w(l, false), y - ui.px(26.0), l, Btn::Normal, !cancelled, false).1 {
-            j.cancel();
-        }
-        ui.progress(Rect::new(x, y + ui.px(8.0), w, ui.px(6.0)), j.lock().progress);
-        y += ui.px(22.0);
-    }
+    let mut y = match job {
+        Some(j) => under_way(ui, x, y, w, j),
+        None => title(ui, x, y, if res.phase == "done" { "Результат" } else { "Прошлый поиск (прерван)" }, ""),
+    };
     // цифры
     let now = crate::core::now();
     let left = res.deadline - now;
     let mut stats = vec![
         (res.generation.to_string(), "поколение"),
         (res.evaluated.to_string(), "вариантов проверено"),
-        (res.blocked_count.to_string(), "заблокировано без запрета"),
+        ((res.blocked_count + res.dead.len()).to_string(), "заблокировано без запрета"),
         (hm(if job.is_some() { now - res.started } else { res.elapsed }), if job.is_some() { "идёт" } else { "искали" }),
     ];
     if job.is_some() && left > 0.0 {
@@ -369,7 +386,7 @@ fn progress(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summary, j
         sx += vw.max(ui.tw(fs, l)) + ui.px(32.0);
     }
     y += ui.lh(fb) + ui.lh(fs) + ui.px(8.0);
-    if !res.blocked.is_empty() {
+    if !res.blocked.is_empty() || !res.dead.is_empty() {
         y = target_names(app, ui, x, y + ui.px(4.0), w, res);
     }
     y

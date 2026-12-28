@@ -117,6 +117,17 @@ impl Tree {
         }
     }
 
+    /// Ветви, которые не оборвались: те, кто сейчас среди родителей, и все их предки.
+    pub fn kin(&self) -> Vec<bool> {
+        let mut kin: Vec<bool> = (0..self.nodes.len()).map(|i| self.alive(i, u32::MAX)).collect();
+        for i in (0..kin.len()).rev().filter(|&i| self.nodes[i].from.is_some()) {
+            if kin[i] {
+                self.nodes[i].from.iter().flatten().for_each(|&p| kin[p] = true);
+            }
+        }
+        kin
+    }
+
     /// Предки варианта не дальше depth колен и он сам, от старших к младшим, разложенные по дорожкам.
     pub fn line(&self, i: usize, depth: usize) -> Vec<Row> {
         let mut kin = BTreeSet::from([i]);
@@ -445,6 +456,12 @@ mod tests {
         assert_eq!(t.nodes[4].out, Some(1));
         assert_eq!(t.nodes[21].out, Some(1), "слабый потомок отсеялся сразу");
         assert!(!t.alive(20, 0), "ещё не родился");
+        // ветвь слабейшего из готовых не оборвалась: от него родился живой
+        pool.push(cand("multisplit:pos=3", GOAL, "мутация", 2, Some([0, 0])));
+        let t = grow(&pool);
+        let kin = t.kin();
+        assert!(kin[0] && !kin[1] && kin[22], "{kin:?}");
+        assert_eq!(kin.iter().filter(|k| **k).count(), POP + 1);
     }
 
     #[test]

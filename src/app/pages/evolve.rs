@@ -386,12 +386,17 @@ fn progress(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32, res: &Summary, j
     let fs = ui.font(12.0, false);
     let mut sx = x;
     y += ui.px(8.0);
+    let row = ui.lh(fb) + ui.lh(fs) + ui.px(8.0);
     for (v, l) in &stats {
-        let vw = ui.text(sx, y, fb, th.text, v);
+        let cell = ui.tw(fb, v).max(ui.tw(fs, l));
+        if sx + cell > x + w {
+            (sx, y) = (x, y + row);
+        }
+        ui.text(sx, y, fb, th.text, v);
         ui.text(sx, y + ui.lh(fb), fs, th.faint, l);
-        sx += vw.max(ui.tw(fs, l)) + ui.px(32.0);
+        sx += cell + ui.px(32.0);
     }
-    y += ui.lh(fb) + ui.lh(fs) + ui.px(8.0);
+    y += row;
     if !res.blocked.is_empty() || !res.dead.is_empty() {
         y = target_names(app, ui, x, y + ui.px(4.0), w, res);
     }

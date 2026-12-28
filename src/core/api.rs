@@ -11,10 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{RwLock, TryLockError};
 
 use super::jobs::{self, Job, Kind, Output};
-use super::{autorun, dnscheck, evolve, gamecheck, gamelink, hosts, lights, logfile, net, netwatch, presets, scan, settings, split, suspend, tgproxy, updater, winutil, zapret, Error, Res};
+use super::{autorun, dnscheck, evolve, gamecheck, gamelink, hosts, lights, logfile, net, netwatch, presets, scan, selfupdate, settings, split, suspend, tgproxy, updater, winutil, zapret, Error, Res};
 use crate::bail;
 
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = selfupdate::VERSION;
 
 #[derive(Clone, Default)]
 pub struct Status {
@@ -337,6 +337,7 @@ pub fn updates(force: bool) -> updater::Updates {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UpdateTarget {
+    Program,
     Zapret,
     Kinlay0,
     Tg,
@@ -348,6 +349,7 @@ pub fn update_run(target: UpdateTarget, version: Option<String>) -> Res<Job> {
     change()?;
     let z = zdir();
     match target {
+        UpdateTarget::Program => jobs::start(Kind::Program, move |j| Ok(Output::Update(updater::update_program(j, version.as_deref())?))),
         UpdateTarget::Zapret => jobs::start(Kind::Zapret, move |j| Ok(Output::Update(updater::update_pack(j, "zapret", version.as_deref())?))),
         UpdateTarget::Kinlay0 => jobs::start(Kind::Kinlay0, move |j| Ok(Output::Update(updater::update_pack(j, "kinlay0", version.as_deref())?))),
         UpdateTarget::Tg => jobs::start(Kind::Tg, move |j| Ok(Output::Update(updater::update_tg(j, version.as_deref())?))),
@@ -584,6 +586,13 @@ pub fn autorun_set(on: bool) -> Res<bool> {
     Ok(autorun::enabled())
 }
 
+/// Открыть страницу в браузере пользователя.
+pub fn open_page(url: &str) {
+    if url.starts_with("https://") {
+        winutil::open_url(url);
+    }
+}
+
 /// Показать журнал в Проводнике: его присылают, когда просят помочь.
 pub fn show_log() {
     winutil::show_file(&logfile::path());
@@ -591,7 +600,7 @@ pub fn show_log() {
 
 // ---------- запуск ----------
 
-/// Программа запустилась: первая строка журнала — с чем; переложили exe — поправить автозапуск.
+/// Программа запустилась: первая строка журнала — с чем; убрать exe прежней версии; переложили exe — поправить автозапуск.
 pub fn on_start() {
     let s = status();
     let z = &s.zapret;
@@ -607,6 +616,7 @@ pub fn on_start() {
         z.game_filter.mode,
         if s.scene.vpn { "включён" } else { "нет" },
     ));
+    selfupdate::clean_up();
     if s.admin {
         if let Err(e) = autorun::repair() {
             logfile::add(jobs::Level::Warn, &e.0);

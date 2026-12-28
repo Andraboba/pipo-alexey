@@ -34,7 +34,8 @@ use windows_sys::Win32::System::Registry::{
     RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
 
@@ -336,6 +337,27 @@ pub fn kill_process(image: &str) {
     for (pid, n) in processes() {
         if pid != 0 && n.to_lowercase() == want {
             terminate_pid(pid);
+        }
+    }
+}
+
+/// Запустить программу с нашими правами, и пусть живёт сама по себе.
+pub fn spawn_detached(exe: &Path, args: &[&str]) -> Res<()> {
+    let start = |flags: u32| Command::new(exe).args(args).creation_flags(flags).spawn();
+    // выходим из задания, в котором могли запустить нас: его закрытие закрыло бы и её. Не разрешает — запускаем как есть
+    start(DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB)
+        .or_else(|_| start(DETACHED_PROCESS))
+        .map_err(|e| Error(format!("не удалось запустить {}: {e}", exe.display())))?;
+    Ok(())
+}
+
+/// Дождаться, пока процесс закроется. Его уже нет — сразу.
+pub fn wait_process(pid: u32, timeout: Duration) {
+    unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if !h.is_null() {
+            WaitForSingleObject(h, timeout.as_millis() as u32);
+            CloseHandle(h);
         }
     }
 }

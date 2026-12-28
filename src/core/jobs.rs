@@ -15,6 +15,8 @@ pub enum Kind {
     Zapret,
     Kinlay0,
     Tg,
+    /// новая версия самой программы
+    Program,
     Ipset,
     Asn,
     /// к каким серверам подключается игра
@@ -34,6 +36,7 @@ impl Kind {
             Kind::Zapret => "обновление zapret",
             Kind::Kinlay0 => "обновление стратегий kinlay0",
             Kind::Tg => "обновление TG WS Proxy",
+            Kind::Program => "обновление Пипо Алексея",
             Kind::Ipset => "обновление IPSet",
             Kind::Asn => "обновление подсетей по ASN",
             Kind::GameCheck => "проверка подсетей игры",
@@ -47,7 +50,7 @@ impl Kind {
     pub fn stops_zapret(self) -> bool {
         match self {
             Kind::Scan | Kind::Evolve | Kind::Zapret | Kind::Kinlay0 | Kind::Recover | Kind::Migrate => true,
-            Kind::Tg | Kind::Ipset | Kind::Asn | Kind::GameCheck | Kind::GameLink => false,
+            Kind::Tg | Kind::Program | Kind::Ipset | Kind::Asn | Kind::GameCheck | Kind::GameLink => false,
         }
     }
 
@@ -59,6 +62,7 @@ impl Kind {
             Kind::Zapret => "Обновление запрета",
             Kind::Kinlay0 => "Обновление стратегий kinlay0",
             Kind::Tg => "Обновление TG WS Proxy",
+            Kind::Program => "Обновление Пипо Алексея",
             Kind::Ipset => "Обновление списков",
             Kind::Asn => "Обновление подсетей игр",
             Kind::GameCheck => "Проверка подсетей",

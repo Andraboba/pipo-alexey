@@ -18,6 +18,7 @@ pub mod net;
 pub mod netwatch;
 pub mod presets;
 pub mod scan;
+pub mod selfupdate;
 pub mod settings;
 pub mod split;
 pub mod suspend;

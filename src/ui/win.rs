@@ -24,7 +24,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{self, tg_view, zapret_view, App, Tab};
 use crate::core::autopilot::Autopilot;
-use crate::core::{api, autorun, jobs};
+use crate::core::{api, autorun, jobs, selfupdate};
 
 use super::gfx::{self, Cmd, Fonts};
 use super::popup::{self, Row};
@@ -39,6 +39,7 @@ const WM_APP_MAIL: u32 = WM_APP + 1;
 const WM_APP_JOB: u32 = WM_APP + 2;
 const WM_APP_SHOW: u32 = WM_APP + 3;
 const WM_APP_TRAY: u32 = WM_APP + 4;
+const WM_APP_RELAUNCH: u32 = WM_APP + 5;
 
 const TIMER_WAKE: usize = 1;
 const TIMER_BLINK: usize = 2;
@@ -110,6 +111,7 @@ enum After {
 }
 
 pub fn run() {
+    selfupdate::wait_for_previous();
     unsafe {
         let name = wide("Local\\PipoAlexey");
         let _mutex = CreateMutexW(null_mut(), 0, name.as_ptr());
@@ -307,6 +309,19 @@ unsafe extern "system" fn hidden_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             open_window();
             0
         }
+        WM_APP_RELAUNCH => {
+            let quiet = with(|m| m.win.is_none()).unwrap_or(false);
+            match selfupdate::relaunch(quiet) {
+                Ok(()) => exit(),
+                Err(e) => {
+                    with(|m| {
+                        m.app.toast_err(format!("Новая версия установлена, но не запустилась: {e}. Закройте программу и откройте её сами"));
+                        after_change(m);
+                    });
+                }
+            }
+            0
+        }
         WM_APP_TRAY => {
             match (lp & 0xFFFF) as u32 {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => open_window(),
@@ -340,6 +355,9 @@ unsafe extern "system" fn hidden_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 /// Состояние поменялось: обновить значок и перерисовать окно, если оно открыто.
 fn after_change(m: &mut Main) {
     tray_update(m);
+    if std::mem::take(&mut m.app.relaunch) {
+        unsafe { PostMessageW(hidden(), WM_APP_RELAUNCH, 0, 0) }; // не отсюда: состояние сейчас занято
+    }
     if m.app.dirty {
         if m.win.is_some() {
             frame(m);

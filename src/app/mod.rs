@@ -130,6 +130,8 @@ pub struct App {
     pub notices: Vec<background::Notice>,
     updates_asked: Option<Instant>,
     started: Instant,
+    /// на месте программы уже новая версия — перезапуститься
+    pub relaunch: bool,
     /// окно открыто: заполняются кеши вкладок
     pub window_open: bool,
     /// нужно перерисовать окно
@@ -145,7 +147,7 @@ fn tab_of(kind: Kind) -> Tab {
     match kind {
         Kind::Scan => Tab::Scan,
         Kind::Evolve => Tab::Evolve,
-        Kind::Zapret | Kind::Kinlay0 | Kind::Tg | Kind::Ipset => Tab::Updates,
+        Kind::Zapret | Kind::Kinlay0 | Kind::Tg | Kind::Program | Kind::Ipset => Tab::Updates,
         Kind::Asn | Kind::GameCheck | Kind::GameLink => Tab::Games,
         Kind::Recover | Kind::Migrate => Tab::Panel,
     }
@@ -178,6 +180,7 @@ impl App {
             notices: Vec::new(),
             updates_asked: None,
             started: Instant::now(),
+            relaunch: false,
             window_open: false,
             dirty: true,
         }
@@ -340,6 +343,7 @@ impl App {
         // итог проверки связи и так перед глазами
         let seen = kind == Kind::GameLink && (job.cancelled() || self.window_open && self.tab == Tab::Games);
         if state == State::Done {
+            self.relaunch |= kind == Kind::Program;
             // остановил сам — уведомлять не о чем
             if job.cancelled() && !seen {
                 self.toast(Self::outcome(&job));
@@ -397,7 +401,7 @@ impl App {
     }
 
     pub fn has_update(&self) -> bool {
-        self.updates.as_ref().is_some_and(|u| u.zapret.newer || (u.kinlay0.installed && u.kinlay0.newer) || u.tg.newer)
+        self.updates.as_ref().is_some_and(|u| u.zapret.newer || !u.news().is_empty())
     }
 
     pub fn save_ui(&mut self, f: impl FnOnce(&mut settings::Settings) + Send + 'static) {

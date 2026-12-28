@@ -1,4 +1,4 @@
-//! «Обновления»: запрет Flowseal, стратегии kinlay0, TG WS Proxy и списки.
+//! «Обновления»: сама программа, запрет Flowseal, стратегии kinlay0, TG WS Proxy и списки.
 
 use crate::app::App;
 use crate::core::api::{self, UpdateTarget};
@@ -6,7 +6,7 @@ use crate::core::jobs::Kind;
 use crate::core::updater::Check;
 use crate::ui::ui::{id, Btn, Ui};
 
-use super::{card, fmt, hint, job_console, nets, title, GAP};
+use super::{card, fmt, hint, job_console, nets, row_btn, title, Row, GAP};
 
 #[derive(Default)]
 pub struct State;
@@ -29,13 +29,48 @@ fn message(d: Option<&Check>, tg: bool, pack: bool) -> String {
         return format!("Не установлен. Кнопка ниже скачает запрет в {}", d.dir.as_deref().unwrap_or("папку запрета"));
     }
     if d.newer {
-        let date = d.published.as_deref().and_then(|p| p.get(..10)).map(|p| {
-            let v: Vec<&str> = p.split('-').collect();
-            if v.len() == 3 { format!(" · {}.{}.{}", v[2], v[1], v[0]) } else { String::new() }
-        });
-        return format!("Вышла новая версия{}. Установится только после вашего подтверждения", date.unwrap_or_default());
+        let date = released(d).map(|d| format!(" · {d}")).unwrap_or_default();
+        return format!("Вышла новая версия{date}. Установится только после вашего подтверждения");
     }
     "У вас последняя версия".into()
+}
+
+/// Когда вышла: «28.12.2026».
+fn released(d: &Check) -> Option<String> {
+    let v: Vec<&str> = d.published.as_deref()?.get(..10)?.split('-').collect();
+    (v.len() == 3).then(|| format!("{}.{}.{}", v[2], v[1], v[0]))
+}
+
+/// Номер новой версии без «v» из имени выпуска.
+fn number(d: &Check) -> &str {
+    d.latest.as_deref().unwrap_or("").trim_start_matches('v')
+}
+
+/// Сама программа.
+fn own(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
+    let d = app.updates.as_ref().map(|u| u.own.clone());
+    let y = title(ui, x, y, "Пипо Алексей", &format!("у вас {}", api::VERSION));
+    let newer = d.as_ref().is_some_and(|d| d.newer);
+    let text = match &d {
+        None => "Проверяю…".to_string(),
+        Some(Check { error: Some(e), .. }) => e.clone(),
+        Some(d) if newer => {
+            let date = released(d).map(|d| format!(" от {d}")).unwrap_or_default();
+            format!("Вышла {}{date}. Программа скачает её, проверит и перезапустится сама. Настройки, правила и запрет останутся как есть", number(d))
+        }
+        Some(_) => "Это последняя версия".into(),
+    };
+    let y = hint(ui, x, y, w, &text);
+    let Some(d) = d else { return y - ui.px(12.0) };
+    let busy = app.job_running() || app.is_busy("update");
+    let mut row = Row::new(ui, x, y, w);
+    if newer && row_btn(ui, &mut row, id("upd-own"), "Обновить и перезапустить", Btn::Solid, !busy) {
+        run(app, UpdateTarget::Program);
+    }
+    if let Some(page) = d.page.filter(|_| row_btn(ui, &mut row, id("upd-notes"), "Что нового", Btn::Normal, true)) {
+        api::open_page(&page);
+    }
+    row.bottom()
 }
 
 fn confirm_text(app: &App, t: UpdateTarget, d: &Check) -> (String, String, &'static str) {
@@ -43,6 +78,11 @@ fn confirm_text(app: &App, t: UpdateTarget, d: &Check) -> (String, String, &'sta
     let latest = d.latest.clone().unwrap_or_default();
     let local = d.local.clone().unwrap_or_else(|| "—".into());
     match t {
+        UpdateTarget::Program => (
+            format!("Обновить Пипо Алексея {local} → {}?", number(d)),
+            "• Скачаю PipoAlexey.exe с GitHub и проверю sha256.\n• Заменю программу и запущу её заново. Настройки, правила и служба запрета не изменятся.".into(),
+            "Обновить",
+        ),
         UpdateTarget::Zapret => {
             let title = if d.legacy {
                 format!("Перейти на zapret2: Flowseal {} → {latest}?", d.local.as_deref().unwrap_or(""))
@@ -108,6 +148,7 @@ fn run(app: &mut App, t: UpdateTarget) {
         return;
     };
     let d = match t {
+        UpdateTarget::Program => u.own.clone(),
         UpdateTarget::Zapret | UpdateTarget::Ipset => u.zapret.clone(),
         UpdateTarget::Kinlay0 => u.kinlay0.clone(),
         UpdateTarget::Tg => u.tg.clone(),
@@ -139,7 +180,8 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
             y = hint(ui, x, y, w - bw - ui.px(16.0), &format!("Проверено в {h:02}:{mi:02}. Проверка только сравнивает номера версий, ничего не скачивается")) + ui.px(8.0);
         }
     }
-    let mut y = y.max(btn_b);
+    let y = y.max(btn_b);
+    let mut y = card(app, ui, x, y, w, own) + gap;
     let u = app.updates.clone();
     let busy = app.job_running() || app.is_busy("update");
     let cards: [(&str, String, Option<Check>, bool, bool, String, UpdateTarget); 3] = [

@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::jobs::{Job, Level};
-use super::{net, settings, split, suspend, tgproxy, zapret, Error, Res};
+use super::{net, selfupdate, settings, split, suspend, tgproxy, zapret, Error, Res};
 
 pub const TG_REPO: &str = "Flowseal/tg-ws-proxy";
 pub const IPSET_URL: &str =
@@ -52,6 +52,8 @@ pub struct Check {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Updates {
+    /// сама программа
+    pub own: Check,
     pub zapret: Check,
     pub kinlay0: Check,
     pub tg: Check,
@@ -61,14 +63,14 @@ pub struct Updates {
 impl Updates {
     /// Что вышло для установленного: «Flowseal 2.1.0».
     pub fn news(&self) -> Vec<String> {
-        let all = [("Flowseal", &self.zapret), ("kinlay0", &self.kinlay0), ("TG WS Proxy", &self.tg)];
+        let all = [("Пипо Алексей", &self.own), ("Flowseal", &self.zapret), ("kinlay0", &self.kinlay0), ("TG WS Proxy", &self.tg)];
         let new = all.into_iter().filter(|(_, c)| c.installed && c.newer);
-        new.filter_map(|(name, c)| Some(format!("{name} {}", c.latest.as_deref()?))).collect()
+        new.filter_map(|(name, c)| Some(format!("{name} {}", c.latest.as_deref()?.trim_start_matches('v')))).collect()
     }
 
     /// Проверить не вышло хотя бы одно.
     pub fn failed(&self) -> bool {
-        [&self.zapret, &self.kinlay0, &self.tg].iter().any(|c| c.error.is_some())
+        [&self.own, &self.zapret, &self.kinlay0, &self.tg].iter().any(|c| c.error.is_some())
     }
 }
 
@@ -124,7 +126,7 @@ pub fn latest_release(repo: &str) -> Res<Release> {
     parse_release(&serde_json::from_slice(&raw)?)
 }
 
-/// Маленький кеш: по записи на репозиторий (их три), живёт 30 минут.
+/// Маленький кеш: по записи на репозиторий (их четыре), живёт 30 минут.
 static CACHE: Mutex<Vec<(String, f64, Release)>> = Mutex::new(Vec::new());
 
 fn cache_lock() -> std::sync::MutexGuard<'static, Vec<(String, f64, Release)>> {
@@ -230,16 +232,25 @@ fn check_pack(pack: &str, force: bool) -> Check {
     }
 }
 
-/// Версии обоих наборов и TG WS Proxy. Кеш релизов 30 минут; force — мимо кеша.
+/// Версии программы, обоих наборов и TG WS Proxy. Кеш релизов 30 минут; force — мимо кеша.
 pub fn check(force: bool) -> Updates {
-    let zapret = check_pack("zapret", force);
-    let kinlay0 = check_pack("kinlay0", force);
     let exe = tgproxy::find_exe();
-    let tl = tgproxy::local_version(exe.as_deref());
-    let base = Check { local: tl.clone(), installed: exe.is_some(), ..Default::default() };
-    let tg = match cached_release(TG_REPO, force) {
+    let tg = check_exe(TG_REPO, exe.is_some(), tgproxy::local_version(exe.as_deref()), force);
+    Updates {
+        own: check_exe(selfupdate::REPO, true, Some(selfupdate::VERSION.into()), force),
+        zapret: check_pack("zapret", force),
+        kinlay0: check_pack("kinlay0", force),
+        tg,
+        checked_at: super::now(),
+    }
+}
+
+/// Программа из одного exe.
+fn check_exe(repo: &str, installed: bool, local: Option<String>, force: bool) -> Check {
+    let base = Check { local, installed, repo: Some(repo.into()), ..Default::default() };
+    match cached_release(repo, force) {
         Ok(rel) => Check {
-            newer: exe.is_some() && is_newer(Some(&rel.version), tl.as_deref()),
+            newer: installed && is_newer(Some(&rel.version), base.local.as_deref()),
             latest: Some(rel.version),
             published: rel.published,
             page: rel.page,
@@ -247,8 +258,16 @@ pub fn check(force: bool) -> Updates {
             ..base
         },
         Err(e) => Check { error: Some(format!("не удалось проверить: {e}")), ..base },
-    };
-    Updates { zapret, kinlay0, tg, checked_at: super::now() }
+    }
+}
+
+/// Поставить новую версию самой программы. expected — та, которую видел пользователь.
+pub fn update_program(job: &Job, expected: Option<&str>) -> Res<UpdateResult> {
+    let rel = cached_release(selfupdate::REPO, true)?;
+    if expected.is_some_and(|e| !e.is_empty() && e != rel.version) {
+        crate::bail!("на GitHub уже другая версия ({}), проверьте обновления ещё раз", rel.version);
+    }
+    selfupdate::install(job, &rel)
 }
 
 // ---------- файлы релиза ----------
@@ -787,6 +806,14 @@ mod tests {
     use std::io::Write;
 
     use crate::core::jobs::Kind;
+
+    #[test]
+    fn news_are_about_what_is_installed() {
+        let c = |installed, newer, latest: &str| Check { installed, newer, latest: Some(latest.into()), ..Default::default() };
+        let u = Updates { own: c(true, true, "v0.8.0"), zapret: c(true, false, "2.0.0"), kinlay0: c(false, true, "1.2.1"), tg: c(true, true, "v1.8"), checked_at: 0.0 };
+        assert_eq!(u.news(), ["Пипо Алексей 0.8.0", "TG WS Proxy 1.8"]);
+        assert!(!u.failed() && Updates { tg: Check { error: Some("нет сети".into()), ..Default::default() }, ..u }.failed());
+    }
 
     struct Tmp(PathBuf);
 

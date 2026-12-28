@@ -51,7 +51,12 @@ windows-sys = { version = "0.61", features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
 ] }
-windows = { version = "0.62", features = ["Win32_Graphics_DirectWrite", "Win32_Foundation"] }
+windows = { version = "0.62", features = [
+    "Win32_Graphics_DirectWrite",
+    "Win32_Foundation",
+    "Win32_Networking_NetworkListManager",
+    "Win32_System_Com",
+] }
 
 [build-dependencies]
 embed-resource = "3"

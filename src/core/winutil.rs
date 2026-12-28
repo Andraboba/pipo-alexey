@@ -715,6 +715,16 @@ pub fn cards_to(ip: Ipv4Addr) -> Vec<NetCard> {
     cards
 }
 
+/// Постоянный номер карты: порядковый у неё может смениться.
+pub fn card_id(index: u32) -> Option<u128> {
+    let mut row = MIB_IF_ROW2 { InterfaceIndex: index, ..Default::default() };
+    if unsafe { GetIfEntry2(&mut row) } != ERROR_SUCCESS {
+        return None;
+    }
+    let g = row.InterfaceGuid;
+    Some((u128::from(g.data1) << 96) | (u128::from(g.data2) << 80) | (u128::from(g.data3) << 64) | u128::from(u64::from_be_bytes(g.data4)))
+}
+
 /// Номер карты, через которую Windows сама отправит пакет к адресу.
 pub fn card_for(ip: Ipv4Addr) -> Option<u32> {
     let mut index = 0;

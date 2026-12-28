@@ -339,6 +339,15 @@ fn exit(cards: &[NetCard], best: Option<u32>) -> Option<Exit> {
     }
 }
 
+/// Карта, которой компьютер подключён к провайдеру: своя, а не нарисованная VPN.
+pub fn own_card(to: Ipv4Addr) -> Option<u32> {
+    let (cards, best) = (winutil::cards_to(to), winutil::card_for(to));
+    match exit(&cards, best)? {
+        Exit::Usual => best,
+        Exit::Past(ip) | Exit::Dialup(ip) => cards.iter().find(|c| c.ip == ip).map(|c| c.index),
+    }
+}
+
 /// Идёт ли к этому адресу через VPN всё, что Windows шлёт сейчас.
 pub fn through_vpn(ip: Ipv4Addr) -> bool {
     behind_vpn(&winutil::cards_to(ip), winutil::card_for(ip))

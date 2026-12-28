@@ -59,11 +59,19 @@ pub struct Taste {
     vpn_switch: bool,
     #[serde(default)]
     notify: bool,
+    #[serde(default)]
+    by_network: bool,
 }
 
 impl Taste {
     fn of(s: &settings::Settings) -> Taste {
-        Taste { ui_theme: s.ui_theme.clone(), ui_scale: s.ui_scale.clone(), vpn_switch: s.vpn_switch, notify: s.notify }
+        Taste {
+            ui_theme: s.ui_theme.clone(),
+            ui_scale: s.ui_scale.clone(),
+            vpn_switch: s.vpn_switch,
+            notify: s.notify,
+            by_network: s.by_network,
+        }
     }
 
     pub fn put(&self, s: &mut settings::Settings) {
@@ -73,7 +81,7 @@ impl Taste {
         if settings::SCALES.contains(&self.ui_scale.as_str()) {
             s.ui_scale = self.ui_scale.clone();
         }
-        (s.vpn_switch, s.notify) = (self.vpn_switch, self.notify);
+        (s.vpn_switch, s.notify, s.by_network) = (self.vpn_switch, self.notify, self.by_network);
     }
 }
 

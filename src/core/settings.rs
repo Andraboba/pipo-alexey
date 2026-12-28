@@ -8,6 +8,7 @@ use std::sync::{Mutex, OnceLock};
 
 use serde_json::{Map, Value};
 
+use super::places::Places;
 use super::{winutil, Res};
 
 /// Где программа держит своё.
@@ -112,6 +113,9 @@ pub struct Settings {
     pub vpn_switch: bool,
     /// уведомления Windows, когда окна не видно
     pub notify: bool,
+    /// своя стратегия для каждой сети и сами сети
+    pub by_network: bool,
+    pub places: Places,
     /// о каких новых версиях уже сказали
     pub told: Vec<String>,
 }
@@ -128,6 +132,8 @@ impl Default for Settings {
             ui_nav_collapsed: false,
             vpn_switch: false,
             notify: true,
+            by_network: false,
+            places: Places::default(),
             told: Vec::new(),
         }
     }
@@ -155,10 +161,12 @@ impl Settings {
             ("ui_nav_collapsed", &mut s.ui_nav_collapsed),
             ("vpn_switch", &mut s.vpn_switch),
             ("notify", &mut s.notify),
+            ("by_network", &mut s.by_network),
         ];
         for (key, field) in switches {
             *field = raw.get(key).and_then(Value::as_bool).unwrap_or(*field);
         }
+        s.places = raw.get("places").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
         let told = raw.get("told").and_then(Value::as_array).into_iter().flatten();
         s.told = told.filter_map(Value::as_str).map(str::to_owned).collect();
         s
@@ -175,6 +183,8 @@ impl Settings {
             "ui_nav_collapsed": self.ui_nav_collapsed,
             "vpn_switch": self.vpn_switch,
             "notify": self.notify,
+            "by_network": self.by_network,
+            "places": self.places,
             "told": self.told,
         })
     }
@@ -361,6 +371,8 @@ mod tests {
     /// update() пишет файл целиком: забытое в to_json поле пропало бы при первом же сохранении.
     #[test]
     fn everything_survives_saving() {
+        let mut places = Places::default();
+        places.look(&super::super::places::Network { id: "1".into(), name: "Дом".into() }, "general (ALT4)");
         let s = Settings {
             zapret_dir: "D:\\Z".into(),
             zapret2_dir: "D:\\Z2".into(),
@@ -371,6 +383,8 @@ mod tests {
             ui_nav_collapsed: true,
             vpn_switch: true,
             notify: false,
+            by_network: true,
+            places,
             told: vec!["Flowseal 2.1.0".into()],
         };
         assert_eq!(Settings::from_json(s.to_json(&usual()).as_object().unwrap(), &usual()), s);

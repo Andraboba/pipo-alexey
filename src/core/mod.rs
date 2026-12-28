@@ -19,6 +19,7 @@ pub mod logfile;
 pub mod migrate;
 pub mod net;
 pub mod netwatch;
+pub mod places;
 pub mod presets;
 pub mod programs;
 pub mod scan;

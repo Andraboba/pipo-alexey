@@ -157,6 +157,7 @@ impl App {
     pub fn new() -> Self {
         let settings = settings::load();
         App {
+            autopilot: Autopilot::new(false, settings.places.clone()),
             settings,
             status: None,
             split: None,
@@ -176,7 +177,6 @@ impl App {
             tour: None,
             status_inflight: false,
             epoch: 0,
-            autopilot: Autopilot::new(false),
             notices: Vec::new(),
             updates_asked: None,
             started: Instant::now(),
@@ -419,7 +419,7 @@ impl App {
 }
 
 fn same_status(a: &api::Status, b: &api::Status) -> bool {
-    a.admin == b.admin && a.zapret == b.zapret && a.tg == b.tg && a.scene == b.scene
+    a.admin == b.admin && a.zapret == b.zapret && a.tg == b.tg && a.scene == b.scene && a.network == b.network
 }
 
 // ---------- человеческое состояние ----------

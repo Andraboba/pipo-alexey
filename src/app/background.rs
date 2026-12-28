@@ -48,14 +48,39 @@ impl App {
             running: s.zapret.service.as_ref().map(|_| on),
             busy: self.job_running() || self.zapret_busy(),
             follow: self.settings.vpn_switch && s.admin,
+            net: s.network.as_ref(),
+            strategy: s.zapret.strategy.as_deref(),
+            by_network: self.settings.by_network && s.admin,
         };
-        match self.autopilot.look(sight) {
+        let event = self.autopilot.look(sight);
+        if self.settings.by_network && self.settings.places != *self.autopilot.places() {
+            let places = self.autopilot.places().clone();
+            self.settings.places = places.clone();
+            self.save_ui(move |s| s.places = places);
+        }
+        match event {
+            Some(Event::Strategy(name)) => self.use_strategy(name),
             Some(Event::Start) => self.switch(api::ZAction::Start, "VPN выключен, запрет снова работает"),
             Some(Event::Stop) => self.switch(api::ZAction::Stop, "VPN включён, запрет выключен"),
             Some(Event::Died) => self.announce(Tab::Panel, "Запрет остановился. Запустить его снова можно на «Пульте»", true),
             None => {}
         }
         self.look_for_updates();
+    }
+
+    /// Компьютер вернулся в сеть, где выбирали другую стратегию.
+    fn use_strategy(&mut self, name: String) {
+        let Some(s) = &self.status else { return };
+        let net = s.network.as_ref().map(|n| n.name.clone()).unwrap_or_default();
+        if !s.zapret.strategies.contains(&name) {
+            let text = format!("В сети «{net}» работала стратегия «{name}», но в наборе её больше нет. Подберите другую");
+            return self.announce(Tab::Scan, text, true);
+        }
+        let done = format!("Сеть «{net}»: включена её стратегия «{name}»");
+        self.run("lamp", move || api::zapret_switch(&name), move |app, z| {
+            app.set_zapret(z);
+            app.announce(Tab::Panel, done, false);
+        });
     }
 
     fn switch(&mut self, act: api::ZAction, done: &'static str) {

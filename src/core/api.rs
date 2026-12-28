@@ -13,7 +13,7 @@ use std::sync::{RwLock, TryLockError};
 use super::jobs::{self, Job, Kind, Output};
 use super::lists::{Lists, Way};
 use super::{
-    autorun, dnscheck, dnsset, doctor, evolve, gamecheck, gamelink, hosts, lights, logfile, netwatch, presets, programs, scan, selfupdate,
+    autorun, dnscheck, dnsset, doctor, evolve, gamecheck, gamelink, hosts, lights, logfile, netwatch, places, presets, programs, scan, selfupdate,
     settings, split, suspend, tgproxy, transfer, updater, winutil, zapret, Error, Res,
 };
 use crate::bail;
@@ -27,12 +27,14 @@ pub struct Status {
     pub tg: tgproxy::Status,
     /// от чего зависит светофор «Пульта»
     pub scene: lights::Scene,
+    /// сеть, к которой подключён компьютер
+    pub network: Option<places::Network>,
 }
 
 /// Состояние запрета и прокси. Обращается к службам и диску — не из потока окна.
 pub fn status() -> Status {
     let z = settings::zapret_dir();
-    Status { admin: winutil::is_admin(), zapret: zapret::status(&z), tg: tgproxy::status(), scene: lights::Scene::now() }
+    Status { admin: winutil::is_admin(), zapret: zapret::status(&z), tg: tgproxy::status(), scene: lights::Scene::now(), network: places::network() }
 }
 
 /// Что на самом деле работает сейчас. Только проверяет: ни прав, ни отсутствия задач не нужно.
@@ -81,6 +83,19 @@ pub fn zapret_install(strategy: &str, start: bool) -> Res<zapret::Status> {
     change()?;
     split::ensure_user_lists(&zdir());
     zapret::install_service(&zdir(), strategy, start, None)?;
+    Ok(zapret::status(&zdir()))
+}
+
+/// Перевести службу на другую стратегию. Запрет работал — продолжит с ней, стоял — останется стоять.
+pub fn zapret_switch(strategy: &str) -> Res<zapret::Status> {
+    change()?;
+    let on = running();
+    split::ensure_user_lists(&zdir());
+    zapret::install_service(&zdir(), strategy, false, None)?;
+    if on {
+        zapret::stop_all(false)?;
+        start_repaired()?;
+    }
     Ok(zapret::status(&zdir()))
 }
 

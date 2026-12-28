@@ -155,7 +155,7 @@ pub fn run() {
 
         let quiet = std::env::args().any(|a| a == autorun::TRAY);
         let mut app = App::new();
-        app.autopilot = Autopilot::new(quiet);
+        app.autopilot = Autopilot::new(quiet, app.settings.places.clone());
         let tray = Tray::new(hw, WM_APP_TRAY, "Пипо Алексей");
         MAIN.with(|m| *m.borrow_mut() = Some(Main { app, win: None, icon, tray, told: None }));
         SetTimer(hw, TIMER_STATUS, LOOK_CLOSED, None);

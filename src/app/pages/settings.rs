@@ -55,6 +55,17 @@ pub fn draw(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
 }
 
 /// Что программа делает, когда окно закрыто.
+/// Что программа помнит о сетях.
+fn by_network(app: &App) -> String {
+    let known = &app.settings.places.known;
+    if !app.settings.by_network || known.is_empty() {
+        return "Дома одна, на работе или с раздачей телефона другая. Программа запомнит, что вы выбрали в каждой сети, и вернёт сама".into();
+    }
+    let list: Vec<String> = known.iter().take(4).map(|p| format!("«{}» — {}", p.name, p.strategy)).collect();
+    let more = known.len().saturating_sub(list.len());
+    format!("{}{}. Чтобы поменять, выберите другую стратегию, пока подключены к этой сети", list.join(", "), if more > 0 { format!(" и ещё {more}") } else { String::new() })
+}
+
 fn background(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
     let y = title(ui, x, y, "Работа в фоне", "") + ui.px(12.0);
     let admin = app.status.as_ref().is_some_and(|s| s.admin);
@@ -71,6 +82,12 @@ fn background(app: &mut App, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
         "VPN включился — запрет выключится, VPN выключился — запустится снова: вместе они мешают друг другу. Работает, пока программа запущена, хотя бы в трее");
     if let Some(on) = v {
         follow_vpn(app, on);
+    }
+    let (y, v) = option(ui, x, y, w, "s-nets", app.settings.by_network, admin, "Своя стратегия для каждой сети", &by_network(app));
+    if let Some(on) = v {
+        app.settings.by_network = on;
+        app.save_ui(move |s| s.by_network = on);
+        app.refresh_status(); // запомнить нынешнюю сеть сразу
     }
     let (y, v) = option(ui, x, y, w, "s-notify", app.settings.notify, true, "Уведомления Windows",
         "Когда закончился подбор, остановился запрет или вышло обновление. Только если окна программы не видно");
